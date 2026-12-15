@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
-All notable releases of **tripo-prod-optimizer (`tripo-prod`)** are documented below in both English and Chinese.
+All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are documented below in both English and Chinese.
 
 ---
 

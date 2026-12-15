@@ -1,6 +1,6 @@
 <div align="center">
 
-# tripo-prod-optimizer (`tripo_prod` v0.6.2)
+# AI-3D-to-CAD: Convert AI 3D Meshes to STEP CAD, Multi-Part 3D Prints & Injection-Molding DFM
 
 **English** | [简体中文](README_CN.md)
 
@@ -8,11 +8,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
 [![Tests](https://img.shields.io/badge/tests-45%2F45%20passing-brightgreen.svg)](#unit-tests)
-[![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#tripo-35-full-stack-support)
+[![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#supported-ai-3d-generators--input-formats)
 
-Production-grade Tripo 3.5 AI 3D mesh optimizer: **7-stage remeshing**, **3D printing & Bambu Studio offline slicing**, **DFA multi-part joinery**, **3-tier NURBS/STEP CAD**, **factory injection-molding DFM**, and **JIS/ISO A3 2D engineering drawings**.
+Turn messy AI-generated 3D meshes (**Tripo 3.5**, **Hunyuan3D**, **Meshy**, **Hyper3D Rodin**, **TRELLIS**, `.glb`/`.stl`/`.obj`/`.3mf`) into **watertight printable parts**, **zero-interference multi-part assemblies**, **editable NURBS/B-Rep `STEP` solids**, **Bambu Studio `.gcode.3mf` slices**, and **injection-molding DFM + JIS/ISO A3 2D drawings**.
 
-*面向 Tripo 3.5（H3.5 / Texture v3.5 / P2）与通用三维网格的落地级产品重整、3D 打印摆盘切片、DFA 多部件机械装配、三层逆向 STEP 建模、工厂注塑模具 DFM 与 JIS/ISO A3 工程图纸引擎。*
+*将 AI 生成网格（Tripo 3.5、混元 Hunyuan3D、Meshy、Rodin、TRELLIS 等 GLB/STL/OBJ/3MF）一键重整为可编辑 **STEP/CAD 实体**、零干涉 **3D 打印自动拆件与拓竹切片**、及 **工厂注塑模具 DFM 与 JIS/ISO 2D 工程图纸**。*
 
 </div>
 
@@ -32,9 +32,18 @@ Production-grade Tripo 3.5 AI 3D mesh optimizer: **7-stage remeshing**, **3D pri
 
 ---
 
+## Supported AI 3D Generators & Input Formats
+
+| Generator / Source | Native Integration Highlights | Supported Engineering Deliverables |
+| --- | --- | --- |
+| **Tripo 3.5 Flagship** (`H3.5 v3.5-20261108`, `Texture v3.5 --delight`, `P2-20260801`) | Bundled `tripo-v35` cloud CLI (`generate`, `cloud-post`, `task`), `.task.json` SHA-256 ledger + `--auto-size` m→mm calibration, multi-part `Scene.graph` preservation, 1M–5M C++ pre-decimation, P2 quad recovery & 4-map + `COLOR_0` Cycles PBR baking | All 5 tracks (`GLB`/`BLEND`, `STL`/`3MF`/`.gcode.3mf`, `STEP`, `CadQuery`, Injection DFM + A3 2D drawings) |
+| **Hunyuan3D / Meshy / Hyper3D Rodin / TRELLIS / TripoSR / Scans** | Direct ingestion of any `.glb`, `.gltf`, `.stl`, `.obj`, or `.3mf` mesh: watertight C++ `manifold3d` repair, canonical leveling, symmetry enforcement, crease-preserving denoising & GlobFit analytical surface fitting | Render PBR bake, 3D-print orientation/hollowing/Bambu slicing, DFA auto-splitting & STEP joinery, Injection DFM & 2D drawings |
+
+---
+
 ## Key Capabilities & Five Delivery Tracks
 
-`tripo-prod-optimizer` turns raw AI-generated meshes (`.glb` / `.gltf` / `.3mf` / `.obj` / `.stl` — including **Tripo H3.5 `v3.5-20261108`**, **Texture v3.5 `v3.5-20260815` `--delight`**, and **Tripo P2 `P2-20260801`**) into verified engineering outputs across **five production tracks**:
+**AI-3D-to-CAD** (`ai-3d-to-cad` / `tripo_prod`) turns raw AI-generated meshes (`.glb` / `.gltf` / `.3mf` / `.obj` / `.stl` — from **Tripo 3.5** or any general 3D generator) into verified engineering outputs across **five production tracks**:
 
 1. **Render & Portfolio Grade (`.glb`, `.obj`, `.blend`)**
    - UV-seam welding, canonical leveling & origin centering, Nelder-Mead bilateral symmetry enforcement, scale-aware guided/bilateral normal denoising (`density_boost` + 2-hop/3-hop & chunked accumulation up to 5M faces), semantic part zoning, Smart UV unwrapping, Weighted Normals, and **Blender 5.3 Cycles Selected-to-Active 4-map PBR baking** (`BaseColor` with metallic isolation, `Roughness`, `Metallic`, `Normal`) **+ `COLOR_0` vertex-color baking** (`baked_from_vertex_colors`), with configurable Collapse render proxy (`--render-max-faces 150000`) and P2 quad recovery (`tris_convert_to_quads`).
@@ -71,13 +80,14 @@ Production-grade Tripo 3.5 AI 3D mesh optimizer: **7-stage remeshing**, **3D pri
 Python **3.11 – 3.13** is required:
 
 ```bash
-git clone https://github.com/SuijiFan/tripo-prod-optimizer.git
-cd tripo-prod-optimizer
+git clone https://github.com/SuijiFan/ai-3d-to-cad.git
+cd ai-3d-to-cad
 pip install -e .
 ```
 
-This installs both console entrypoints:
-- `tripo-prod` (`tripo_prod.cli:main`)
+This installs three console entrypoints (and exposes `import tripo_prod`):
+- `ai-3d-to-cad` (`tripo_prod.cli:main`, primary CLI)
+- `tripo-prod` (`tripo_prod.cli:main`, backward-compatible alias)
 - `tripo-v35` (`tripo_prod.tripo_v35:main`, standalone zero-dependency Tripo v3 CLI)
 
 ### 2. Optional External Backends & Environment Variables
@@ -117,37 +127,37 @@ Pure-Python / OpenCascade / `manifold3d` pipelines also run headless without Ble
 ### Available Presets (`--preset`)
 `auto`, `hard-surface`, `hybrid`, `organic`, `print-ready`, `cad-ready`, `tripo-h35`, `tripo-h35-parts`, `tripo-p2-quad`.
 
-### Common Workflows
+### Common Workflows (`ai-3d-to-cad` / `tripo-prod`)
 
 ```bash
 # 0. Headless Tripo 3.5 generation / cloud post-processing / task polling (preview or chain downstream)
-tripo-prod generate --mode multiview --front front.png --back back.png --recipe portfolio --dry-run
-tripo-prod generate --mode image --image lamp.png --recipe parts --task-json lamp.task.json -o lamp_h35.glb --then assemble --then-printer bambu_x1c
-tripo-prod cloud-post convert --task-id <TASK_ID> --format 3MF --flatten-bottom --pivot-to-center-bottom -o print_ready.3mf --then preview
-tripo-prod task download <TASK_ID> -o downloaded.glb --then optimize --then-preset tripo-h35
+ai-3d-to-cad generate --mode multiview --front front.png --back back.png --recipe portfolio --dry-run
+ai-3d-to-cad generate --mode image --image lamp.png --recipe parts --task-json lamp.task.json -o lamp_h35.glb --then assemble --then-printer bambu_x1c
+ai-3d-to-cad cloud-post convert --task-id <TASK_ID> --format 3MF --flatten-bottom --pivot-to-center-bottom -o print_ready.3mf --then preview
+ai-3d-to-cad task download <TASK_ID> -o downloaded.glb --then optimize --then-preset tripo-h35
 
 # 1. Fast 4-view Blender 5.3 Workbench Clay+Cavity contact sheet preview (supports .glb/.stl/.obj/.3mf)
-tripo-prod preview path/to/model_h35.glb -o out/preview
+ai-3d-to-cad preview path/to/model_h35.glb -o out/preview
 
-# 2. Diagnose raw mesh & inspect Tripo 3.5 ledger metadata + recommended command
-tripo-prod diagnose path/to/model.glb --tripo-task-json path/to/tripo-task.json
+# 2. Diagnose any AI GLB/STL/OBJ mesh & inspect Tripo 3.5 ledger metadata + recommended command
+ai-3d-to-cad diagnose path/to/model.glb --tripo-task-json path/to/tripo-task.json
 
 # 3. Full 7-stage optimize -> Render GLB/BLEND (with --delight PBR or COLOR_0 bake) + CAD STEP + STL
-tripo-prod optimize product.glb -o out/opt --preset tripo-h35 --preserve-textures auto --exports glb,stl,step,blend
+ai-3d-to-cad optimize product.glb -o out/opt --preset tripo-h35 --preserve-textures auto --exports glb,stl,step,blend
 
 # 4. 3D-printing orientation (slender-neck guard + --wall-loops), drain holes, tolerance coupon & Bambu slice
-tripo-prod print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 3.0 --open-bottom --wall-loops 4
+ai-3d-to-cad print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 3.0 --open-bottom --wall-loops 4
 
 # 5. DFA Multi-Part Assembly (H3.5 native parts or single mesh -> zero-interference STEP & Bambu G-code)
-tripo-prod assemble lamp_parts.glb -o out/asm --strategy native_parts --printer bambu_x1c --material PLA --joint-type dowel_keyed
+ai-3d-to-cad assemble lamp_parts.glb -o out/asm --strategy native_parts --printer bambu_x1c --material PLA --joint-type dowel_keyed
 
 # 6. Factory DFM Injection Enclosure -> drafted A/B cores, swept lip-groove, packaging, STEP & JIS A3 drawings
-tripo-prod factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 2.2 --pull-axis auto --projection third_angle --parting-mode silhouette --reveal v_groove --auto-packaging
+ai-3d-to-cad factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 2.2 --pull-axis auto --projection third_angle --parting-mode silhouette --reveal v_groove --auto-packaging
 
 # 7. Run built-in benchmark suites
-tripo-prod benchmark --suite synthetic
-tripo-prod benchmark --suite assembly
-tripo-prod benchmark --suite factory
+ai-3d-to-cad benchmark --suite synthetic
+ai-3d-to-cad benchmark --suite assembly
+ai-3d-to-cad benchmark --suite factory
 ```
 
 ### Python API Example

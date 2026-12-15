@@ -11,8 +11,8 @@ We welcome bug reports, DFM/3D-printing enhancements, CAD backend adapters, and 
 ### 1. Development Setup
 
 ```bash
-git clone https://github.com/SuijiFan/tripo-prod-optimizer.git
-cd tripo-prod-optimizer
+git clone https://github.com/SuijiFan/ai-3d-to-cad.git
+cd ai-3d-to-cad
 pip install -e .
 ```
 
@@ -45,8 +45,8 @@ python -u tests/test_factory_dfm.py
 ### 1. 本地开发环境搭建
 
 ```bash
-git clone https://github.com/SuijiFan/tripo-prod-optimizer.git
-cd tripo-prod-optimizer
+git clone https://github.com/SuijiFan/ai-3d-to-cad.git
+cd ai-3d-to-cad
 pip install -e .
 ```
 

@@ -3,25 +3,29 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tripo-prod"
+name = "ai-3d-to-cad"
 version = "0.6.2"
-description = "Production-grade Tripo 3.5 AI mesh optimizer: 7-stage remeshing, 3D printing & Bambu slicing, DFA assembly, NURBS/STEP CAD, injection-molding DFM & 2D drawings | 面向 Tripo 3.5 的落地级产品网格重整、3D打印切片、DFA装配、STEP逆向与注塑DFM工程图引擎"
+description = "Convert AI 3D meshes (Tripo 3.5, Hunyuan3D, Meshy, Trellis, GLB/STL) to STEP/B-Rep CAD, multi-part 3D prints, Bambu G-code & injection-molding DFM | AI 3D 模型转 STEP 实体、3D打印拆件切片与注塑 DFM 工程图引擎"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "SuijiFan" }]
 requires-python = ">=3.11"
 keywords = [
+    "ai-3d-to-cad",
+    "mesh-to-cad",
+    "mesh-to-step",
+    "stl-to-step",
+    "glb-to-step",
     "tripo3d",
-    "ai-3d",
+    "hunyuan3d",
+    "meshy",
+    "trellis",
     "3d-printing",
     "bambu-studio",
-    "cad",
-    "step",
+    "opencascade",
+    "cadquery",
     "dfm",
     "injection-molding",
-    "blender",
-    "cadquery",
-    "mesh-processing",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -49,12 +53,13 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/SuijiFan/tripo-prod-optimizer"
-Repository = "https://github.com/SuijiFan/tripo-prod-optimizer"
-Issues = "https://github.com/SuijiFan/tripo-prod-optimizer/issues"
-Changelog = "https://github.com/SuijiFan/tripo-prod-optimizer/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/SuijiFan/ai-3d-to-cad"
+Repository = "https://github.com/SuijiFan/ai-3d-to-cad"
+Issues = "https://github.com/SuijiFan/ai-3d-to-cad/issues"
+Changelog = "https://github.com/SuijiFan/ai-3d-to-cad/blob/main/CHANGELOG.md"
 
 [project.scripts]
+ai-3d-to-cad = "tripo_prod.cli:main"
 tripo-prod = "tripo_prod.cli:main"
 tripo-v35 = "tripo_prod.tripo_v35:main"
 

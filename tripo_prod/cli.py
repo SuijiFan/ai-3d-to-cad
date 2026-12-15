@@ -177,22 +177,22 @@ def _prepare_clean_mesh(args: argparse.Namespace) -> tuple[trimesh.Trimesh, obje
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="tripo-prod",
+        prog="ai-3d-to-cad",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Production-grade Tripo 3.5 AI product model optimizer, 3D-print slicer, DFA assembly, "
-            "STEP CAD & Factory DFM engine\n"
-            "面向 Tripo 3.5 的落地级产品网格重整、3D打印切片、DFA机械拆装、逆向STEP与工厂注塑DFM工程图引擎"
+            "Convert AI 3D meshes (Tripo 3.5, Hunyuan3D, Meshy, Trellis, GLB/STL) into STEP CAD, "
+            "multi-part 3D prints, Bambu G-code & injection-molding DFM drawings\n"
+            "AI 3D 模型转 STEP 实体 CAD、3D打印自动拆件切片与工厂注塑 DFM 工程图引擎（兼容 ai-3d-to-cad / tripo-prod 命令）"
         ),
         epilog=(
-            "Examples / 示例:\n"
-            "  tripo-prod diagnose model.glb --tripo-task-json tripo-task.json\n"
-            "  tripo-prod optimize model.glb -o out/opt --preset tripo-h35 --preserve-textures auto\n"
-            "  tripo-prod print-opt model.glb -o out/print --printer bambu_x1c --material PLA --slice-bambu\n"
-            "  tripo-prod assemble parts.glb -o out/asm --strategy native_parts --joint-type dowel_keyed\n"
-            "  tripo-prod factory-dfm shell.glb -o out/dfm --material PC_ABS --wall-mm 2.2 --auto-packaging\n"
+            "Examples / 示例 (commands `ai-3d-to-cad` and `tripo-prod` are aliases / 双命令等效):\n"
+            "  ai-3d-to-cad diagnose model.glb --tripo-task-json tripo-task.json\n"
+            "  ai-3d-to-cad optimize model.glb -o out/opt --preset tripo-h35 --preserve-textures auto\n"
+            "  ai-3d-to-cad print-opt model.glb -o out/print --printer bambu_x1c --material PLA\n"
+            "  ai-3d-to-cad assemble parts.glb -o out/asm --strategy native_parts --joint-type dowel_keyed\n"
+            "  ai-3d-to-cad factory-dfm shell.glb -o out/dfm --material PC_ABS --wall-mm 2.2 --auto-packaging\n"
             "\n"
-            "Docs / 文档: https://github.com/SuijiFan/tripo-prod-optimizer"
+            "Docs / 文档: https://github.com/SuijiFan/ai-3d-to-cad"
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)

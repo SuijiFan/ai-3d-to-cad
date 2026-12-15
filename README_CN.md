@@ -1,6 +1,6 @@
 <div align="center">
 
-# tripo-prod-optimizer (`tripo_prod` v0.6.2)
+# AI-3D-to-CAD：AI 3D 模型转 STEP 实体 CAD、3D 打印自动拆件切片与注塑 DFM 工程图引擎
 
 [English](README.md) | **简体中文**
 
@@ -8,11 +8,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
 [![Tests](https://img.shields.io/badge/tests-45%2F45%20passing-brightgreen.svg)](#单元测试与回归验证)
-[![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#tripo-35-全链路原生适配)
+[![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#支持的-ai-3d-生成器与输入格式)
 
-**面向 Tripo 3.5 与通用三维网格的工业落地级优化、3D 打印摆盘与拓竹切片、DFA 多部件机械装配、三层逆向 STEP 建模、工厂注塑 DFM 及 JIS/ISO A3 工程图纸引擎。**
+**将 AI 生成网格（Tripo 3.5、混元 Hunyuan3D、Meshy、Hyper3D Rodin、TRELLIS 等 `.glb`/`.stl`/`.obj`/`.3mf`）转换为水密可打印分件、零干涉机械装配体、可编辑 NURBS / B-Rep `STEP` 实体、拓竹 `.gcode.3mf` 切片与工厂注塑 DFM 及 JIS/ISO A3 工程图纸。**
 
-*Production-grade Tripo 3.5 AI 3D mesh optimizer: 7-stage remeshing, 3D printing & Bambu Studio slicing, DFA multi-part joinery, NURBS/STEP CAD, injection-molding DFM & JIS/ISO 2D engineering drawings.*
+*Turn AI-generated 3D meshes (Tripo 3.5, Hunyuan3D, Meshy, Rodin, TRELLIS, GLB/STL) into editable STEP CAD solids, zero-interference multi-part 3D prints, Bambu G-code slices, injection-molding DFM & 2D engineering drawings.*
 
 </div>
 
@@ -32,9 +32,18 @@
 
 ---
 
+## 支持的 AI 3D 生成器与输入格式
+
+| 模型 / 来源 | 原生协同能力 | 可直接生成的工程交付物 |
+| --- | --- | --- |
+| **Tripo 3.5 全链路旗舰适配**（`H3.5 v3.5-20261108`、`Texture v3.5 --delight`、`P2-20260801`） | 内置零依赖云端 CLI（`tripo-v35`：`generate` / `cloud-post` / `task`）、`.task.json` SHA-256 账本校验与 `--auto-size` 米→毫米缩放、`Scene.graph` 原生分件传递、1M–5M 超密 C++ 预降维、P2 四边面保护及 4 通道 + `COLOR_0` 顶点色 Cycles 烘焙 | 全部 5 条生产交付轨（`GLB`/`BLEND`、`STL`/`3MF`/`.gcode.3mf`、`STEP`、`CadQuery`、注塑 DFM 与 A3 工程图纸） |
+| **Hunyuan3D（混元 3D）/ Meshy / Rodin / TRELLIS / TripoSR / 三维扫描件** | 通用读取任意 `.glb` / `.gltf` / `.stl` / `.obj` / `.3mf` 网格：C++ `manifold3d` 水密流形修复、自动找正对称、保折角双边滤波去噪与 GlobFit 解析基元拟合 | 展示级重烘焙模型、3D 打印自动摆盘与拓竹切片、DFA 自动分件装配与 STEP、工厂注塑模具 DFM 与 2D 工程图 |
+
+---
+
 ## 核心能力与五大生产交付链路
 
-`tripo-prod-optimizer` 可将原生 Tripo AI 生成网格（`.glb` / `.gltf` / `.3mf` / `.obj` / `.stl` —— 完整支持 **Tripo H3.5 `v3.5-20261108`**、**Texture v3.5 `v3.5-20260815` `--delight`** 与 **Tripo P2 `P2-20260801` `--quad`**）转化为可落地的工程级交付物：
+**AI-3D-to-CAD**（`ai-3d-to-cad` / `tripo_prod`）可将 **Tripo 3.5** 或任意通用 3D 生成模型（`.glb` / `.gltf` / `.3mf` / `.obj` / `.stl`）转化为可落地的工程级交付物：
 
 1. **渲染与作品集展示级（`.glb`, `.obj`, `.blend`）**
    - 拓扑级 UV 接缝焊接、自动找正置平与原点归中、Nelder-Mead 双边对称校准、尺度感知双边去噪（`density_boost` + 2-hop/3-hop 及千万面分块累加）、凹凸感知语义分区、Smart UV 展平与加权法线。
@@ -72,13 +81,14 @@
 需 **Python 3.11 – 3.13** 环境：
 
 ```bash
-git clone https://github.com/SuijiFan/tripo-prod-optimizer.git
-cd tripo-prod-optimizer
+git clone https://github.com/SuijiFan/ai-3d-to-cad.git
+cd ai-3d-to-cad
 pip install -e .
 ```
 
-安装后全局提供两条 CLI 命令：
-- `tripo-prod`（主工程管线入口 `tripo_prod.cli:main`）
+安装后全局提供三条 CLI 命令（同时兼容 `import tripo_prod`）：
+- `ai-3d-to-cad`（主工程管线入口 `tripo_prod.cli:main`）
+- `tripo-prod`（兼容旧命令别名 `tripo_prod.cli:main`）
 - `tripo-v35`（内置无外部依赖 Tripo v3 CLI 入口 `tripo_prod.tripo_v35:main`）
 
 ### 2. 可选外部软件与环境变量配置
@@ -118,37 +128,37 @@ pip install -e .
 ### 内置预设（`--preset`）
 `auto`、`hard-surface`、`hybrid`、`organic`、`print-ready`、`cad-ready`、`tripo-h35`、`tripo-h35-parts`、`tripo-p2-quad`。
 
-### 常用指令示例
+### 常用指令示例（`ai-3d-to-cad` / `tripo-prod` 等效）
 
 ```bash
 # 0. 无头调用 Tripo 3.5 生成 / 云端后处理 / 任务状态与下载（支持 --dry-run 与 --then 下游流水线）
-tripo-prod generate --mode multiview --front front.png --back back.png --recipe portfolio --dry-run
-tripo-prod generate --mode image --image lamp.png --recipe parts --task-json lamp.task.json -o lamp_h35.glb --then assemble --then-printer bambu_x1c
-tripo-prod cloud-post convert --task-id <TASK_ID> --format 3MF --flatten-bottom --pivot-to-center-bottom -o print_ready.3mf --then preview
-tripo-prod task download <TASK_ID> -o downloaded.glb --then optimize --then-preset tripo-h35
+ai-3d-to-cad generate --mode multiview --front front.png --back back.png --recipe portfolio --dry-run
+ai-3d-to-cad generate --mode image --image lamp.png --recipe parts --task-json lamp.task.json -o lamp_h35.glb --then assemble --then-printer bambu_x1c
+ai-3d-to-cad cloud-post convert --task-id <TASK_ID> --format 3MF --flatten-bottom --pivot-to-center-bottom -o print_ready.3mf --then preview
+ai-3d-to-cad task download <TASK_ID> -o downloaded.glb --then optimize --then-preset tripo-h35
 
 # 1. Blender 5.3 Workbench 四向灰模快速审图（支持 .glb/.stl/.obj/.3mf 多部件场景树）
-tripo-prod preview path/to/model_h35.glb -o out/preview
+ai-3d-to-cad preview path/to/model_h35.glb -o out/preview
 
-# 2. 原始模型拓扑诊断与 Tripo 3.5 元数据检查
-tripo-prod diagnose path/to/model.glb --tripo-task-json path/to/tripo-task.json
+# 2. 任意 AI 模型拓扑诊断与 Tripo 3.5 元数据检查
+ai-3d-to-cad diagnose path/to/model.glb --tripo-task-json path/to/tripo-task.json
 
 # 3. 7 阶段产品级全量重整 -> 展示 GLB/BLEND（自动保留 --delight PBR 或 COLOR_0 顶点色）+ CAD STEP + STL
-tripo-prod optimize product.glb -o out/opt --preset tripo-h35 --preserve-textures auto --exports glb,stl,step,blend
+ai-3d-to-cad optimize product.glb -o out/opt --preset tripo-h35 --preserve-textures auto --exports glb,stl,step,blend
 
 # 4. 3D 打印摆盘（含细颈防断裂检测与 --wall-loops）、抽壳排液孔、公差测试块与拓竹离线切片
-tripo-prod print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 3.0 --open-bottom --wall-loops 4
+ai-3d-to-cad print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 3.0 --open-bottom --wall-loops 4
 
 # 5. DFA 多部件拆装（H3.5 原生分件直进或自动拆分 -> 零干涉 STEP 与拓竹切片）
-tripo-prod assemble lamp_parts.glb -o out/asm --strategy native_parts --printer bambu_x1c --material PLA --joint-type dowel_keyed
+ai-3d-to-cad assemble lamp_parts.glb -o out/asm --strategy native_parts --printer bambu_x1c --material PLA --joint-type dowel_keyed
 
 # 6. 工厂注塑外壳 DFM -> A/B 面真拔模、3D 扫掠止口、电子元器件堆叠、多实体 STEP 与 JIS A3 图纸
-tripo-prod factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 2.2 --pull-axis auto --projection third_angle --parting-mode silhouette --reveal v_groove --auto-packaging
+ai-3d-to-cad factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 2.2 --pull-axis auto --projection third_angle --parting-mode silhouette --reveal v_groove --auto-packaging
 
 # 7. 运行内建基准测试集
-tripo-prod benchmark --suite synthetic
-tripo-prod benchmark --suite assembly
-tripo-prod benchmark --suite factory
+ai-3d-to-cad benchmark --suite synthetic
+ai-3d-to-cad benchmark --suite assembly
+ai-3d-to-cad benchmark --suite factory
 ```
 
 ### Python API 调用示例
