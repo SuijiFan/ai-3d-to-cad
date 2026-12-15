@@ -4,10 +4,10 @@
 
 **English** | [简体中文](README_CN.md)
 
-[![Version](https://img.shields.io/badge/version-v0.7.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.8.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-51%2F51%20passing-brightgreen.svg)](#unit-tests)
+[![Tests](https://img.shields.io/badge/tests-57%2F57%20passing-brightgreen.svg)](#unit-tests)
 [![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#supported-ai-3d-generators--input-formats)
 
 Turn messy AI-generated 3D meshes (**Tripo 3.5**, **Hunyuan3D**, **Meshy**, **Hyper3D Rodin**, **TRELLIS**, `.glb`/`.stl`/`.obj`/`.3mf`) into **watertight printable parts**, **zero-interference multi-part assemblies**, **editable NURBS/B-Rep `STEP` solids**, **Bambu Studio `.gcode.3mf` slices**, and **injection-molding DFM + JIS/ISO A3 2D drawings**.
@@ -30,9 +30,10 @@ Turn messy AI-generated 3D meshes (**Tripo 3.5**, **Hunyuan3D**, **Meshy**, **Hy
 | <img src="docs/assets/factory_dfm_qa.png" width="460" alt="Factory Injection DFM QA" /> | <img src="docs/assets/jis_a3_drawing_preview.png" width="460" alt="JIS A3 Engineering Drawing Preview" /> |
 | **Dual-Cone B-Side Draft & Swept Lip-Groove**<br/>Continuous spherical erosion internal cavity, cored anti-sink ribs, drafted volcano bosses, free-beam snap-fits & internal electronics packaging. | **Vector PDF / SVG / DXF Drawings + `DETAIL B (5:1)`**<br/>JIS Third-Angle / ISO First-Angle projection, hatched Section A-A wall callouts, CTQ clamping tonnage, and port Z-datum dimensioning. |
 
-| High-Complexity Topologies & Assemblies (`v0.7.0`) | |
-| :---: | --- |
-| <img src="docs/assets/high_complexity_qa.png" width="460" alt="v0.7.0 High-Complexity Benchmark Showcase" /> | **v0.7.0 High-Complexity Topology & Assembly Engine**<br/>1. **Localized Collar-Disconnect** radial/oblique arm splitting without slicing hubs/opposite limbs.<br/>2. **Closed-Loop Multi-Axis Contacts & DBG** wave ordering (`deadlock_free_sequence`).<br/>3. **Multi-Layer Bridge Draft Preservation** (`U_d/L_d` + 3D tunnel EDT) & **Genus≥1 Inner Shut-Off Lip-Groove**.<br/>4. **Trapped SLA/SLS Internal Cavity Pruning** (`prune_trapped_internal_cavities`) & `320³` EDT.<br/>5. **Step `2a-cyl` Bore Extraction**, **Canonical Shared-Edge $C^0$ Bezier NURBS** & **`denoise_parts_seam_locked`**. |
+| High-Complexity Topologies (`v0.7.0`) | Organic & Class-A Surfaces (`v0.8.0`) |
+| :---: | :---: |
+| <img src="docs/assets/high_complexity_qa.png" width="460" alt="v0.7.0 High-Complexity Benchmark Showcase" /> | <img src="docs/assets/organic_v08_qa.png" width="460" alt="v0.8.0 Organic & Class-A Surface Showcase" /> |
+| **Multi-Branch, Closed-Loop & High-Genus Cavities**<br/>Localized Collar-Disconnect cuts, DBG deadlock-free closed-loop joints, Genus≥1 inner shut-off lip-grooves + bridge draft, `prune_trapped_internal_cavities`, `2a-cyl` bores, and `denoise_parts_seam_locked`. | **SubD $G^2$ NURBS, Curved Seams, Gyroid TPMS & 2K TPE Grips**<br/>Catmull-Clark $G^2/G^1$ Bezier STEP (`0.00°` smooth edge jump), fading-ridge + `--micro-detail`, `--seam-mode curved_valley` saddle cuts, adaptive wall + connected Gyroid, and `--overmold-grip` (`TPE_65A` + blind studs). |
 
 ---
 
@@ -117,12 +118,12 @@ Pure-Python / OpenCascade / `manifold3d` pipelines also run headless without Ble
 | --- | --- | --- |
 | **Tripo 3.5 Ingestion & Cloud CLI** | `tripo_v35.py`, `tripo_v35_adapter.py` | Zero-dep Tripo v3 REST CLI, secret redaction, `.task.json` SHA-256 discovery, `Scene.graph` extraction, `auto_size` scaling, P2 quad topology detector |
 | **0–2. Diagnostics, Preprocess & Align** | `diagnostics.py`, `preprocess.py`, `alignment.py` | Sampled diagnostics (`350k`), CSR components, `25k` bounded proximity proxy, lockstep multi-part manifold union, leveling & Nelder-Mead bilateral symmetry |
-| **3–4. Denoise, Primitives & Parts** | `denoising.py`, `primitives.py`, `parts.py` | Scale-aware bilateral filter (`320k` 2-hop guard, chunked step), `GlobFit` analytical fitting, concavity + H3.5 native part mapping |
-| **5. Engineering Conditioning** | `engineering.py`, `blender_backend.py` | SDF `open_bottom` shelling (Blender + continuous EDT fallback), flat ground micro-trim, deduplicated `punch_paired_drain_and_vent_holes`, DFM ray audit |
+| **3–4. Denoise, Primitives & Parts** | `denoising.py`, `primitives.py`, `parts.py` | Scale-aware + fading-ridge curvature-anisotropy filter (`320k` 2-hop guard, dual-band `--micro-detail`), `GlobFit` analytical fitting, concavity + H3.5 native part mapping |
+| **5. Engineering Conditioning** | `engineering.py`, `blender_backend.py` | SDF `open_bottom`, medial-radius `--adaptive-wall` & connected `--infill-lattice gyroid` TPMS + open plenums, `prune_trapped_internal_cavities`, deduplicated drain/vent holes |
 | **5B. 3D Printing & Slicing** | `print_profiles.py`, `print_optimizer.py` | `bambu_x1c`/`bambu_a1_mini`/`sla_resin`/`sls_nylon`, `PAHT_CF`/`PPS_CF`/`@BBL A1M`, oblique `45°`/`58°` & Z-neck fracture guards, `tolerance_coupon.stl`, Bambu CLI slicer |
-| **5C. DFA Multi-Part Assembly** | `assembly.py` | Functional & build-volume splitting, 4 `manifold3d` connectors, `seam_gap_mm` bridging, `0.85 mm` thin-wall pierce guard, sweep collision proof, multi-solid STEP |
-| **5D. Factory Injection DFM** | `mold_profiles.py`, `draft_mold.py`, `parting_line.py`, `injection_dfm.py`, `packaging.py`, `factory_pipeline.py` | Dual-cone B-side core, slider clustering, tonnage & `pull_axis` sync (`transform_packaging_spec`), non-convex IDW parting & swept lip-groove, cored ribs, volcano bosses, free-beam snaps |
-| **6–7. Exporters, 2D Drawings & QA** | `cad_exporter.py`, `drawing_2d.py`, `parametric_export.py`, `exporters.py`, `visual_qa.py`, `reporting.py` | 3-tier OCP STEP + CadQuery scripts, OCCT `HLRBRep_Algo` JIS/ISO A3 PDF/SVG/DXF, Cycles 4-map + `COLOR_0` PBR baking, Workbench 4-view `preview`, Clay/Zebra QA |
+| **5C. DFA Multi-Part Assembly** | `assembly.py` | Functional, localized Collar-Disconnect, `--seam-mode curved_valley` harmonic saddle & build-volume splitting, 4 `manifold3d` connectors, sweep proof, DBG sequencing, STEP |
+| **5D. Factory Injection & 2K DFM** | `mold_profiles.py`, `overmolding.py`, `draft_mold.py`, `parting_line.py`, `injection_dfm.py`, `packaging.py`, `factory_pipeline.py` | Dual-cone B-side core, slider clustering, tonnage & `pull_axis` sync, IDW parting & swept lip-groove, cored ribs, volcano bosses, free-beam snaps, 2K `TPE_65A`/`TPU_85A`/`TPV_70A` overmold grips + blind studs |
+| **6–7. Exporters, 2D Drawings & QA** | `cad_exporter.py`, `drawing_2d.py`, `parametric_export.py`, `exporters.py`, `visual_qa.py`, `reporting.py` | 3-tier OCP STEP (`g2_subd` Catmull-Clark SubD & `c0_pn` Bezier NURBS) + CadQuery scripts, OCCT `HLRBRep_Algo` JIS/ISO A3 PDF/SVG/DXF, Cycles 4-map + `COLOR_0` PBR baking, Clay/Zebra QA |
 
 ---
 
@@ -146,23 +147,24 @@ ai-3d-to-cad preview path/to/model_h35.glb -o out/preview
 # 2. Diagnose any AI GLB/STL/OBJ mesh & inspect Tripo 3.5 ledger metadata + recommended command
 ai-3d-to-cad diagnose path/to/model.glb --tripo-task-json path/to/tripo-task.json
 
-# 3. Full 7-stage optimize -> Render GLB/BLEND (with --delight PBR or COLOR_0 bake) + CAD STEP + STL
-ai-3d-to-cad optimize product.glb -o out/opt --preset tripo-h35 --preserve-textures auto --exports glb,stl,step,blend
+# 3. Full 7-stage optimize -> Render GLB/BLEND + G2 SubD NURBS STEP + Organic micro-detail & Gyroid wall
+ai-3d-to-cad optimize product.glb -o out/opt --preset organic --nurbs-continuity g2_subd --micro-detail 0.45 --preserve-textures auto --exports glb,stl,step,blend
 
-# 4. 3D-printing orientation (slender-neck guard + --wall-loops), drain holes, tolerance coupon & Bambu slice
-ai-3d-to-cad print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 3.0 --open-bottom --wall-loops 4
+# 4. 3D-printing orientation, adaptive variable wall + connected Gyroid TPMS lattice & Bambu slice
+ai-3d-to-cad print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 2.6 --adaptive-wall --infill-lattice gyroid --wall-loops 4
 
-# 5. DFA Multi-Part Assembly (H3.5 native parts or single mesh -> zero-interference STEP & Bambu G-code)
-ai-3d-to-cad assemble lamp_parts.glb -o out/asm --strategy native_parts --printer bambu_x1c --material PLA --joint-type dowel_keyed
+# 5. DFA Multi-Part Assembly (H3.5 native parts, planar or 3D curved concave-valley saddle seams -> STEP & Bambu G-code)
+ai-3d-to-cad assemble sculpture.glb -o out/asm --strategy auto --seam-mode curved_valley --printer bambu_a1_mini --material PLA --joint-type auto
 
-# 6. Factory DFM Injection Enclosure -> drafted A/B cores, swept lip-groove, packaging, STEP & JIS A3 drawings
-ai-3d-to-cad factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 2.2 --pull-axis auto --projection third_angle --parting-mode silhouette --reveal v_groove --auto-packaging
+# 6. Factory DFM Injection Enclosure + 2K TPE-65A Overmolding Grips -> STEP & JIS A3 drawings
+ai-3d-to-cad factory-dfm grip_housing.glb -o out/factory --material PC_ABS --wall-mm 2.4 --pull-axis z --parting-mode nonplanar --overmold-grip --overmold-material TPE_65A --overmold-depth-mm 0.9
 
 # 7. Run built-in benchmark suites
 ai-3d-to-cad benchmark --suite synthetic
 ai-3d-to-cad benchmark --suite assembly
 ai-3d-to-cad benchmark --suite factory
 ai-3d-to-cad benchmark --suite high-complexity
+ai-3d-to-cad benchmark --suite organic
 ```
 
 ### Python API Example
@@ -214,19 +216,31 @@ Evaluates multi-branch, closed-loop, high-genus, bridged, trapped-cavity, and mu
 | `dual_chamber_acoustic_horn` | Sealed internal resin/powder trap detection (`prune_trapped_internal_cavities`) | `1` trapped chamber sealed (`15,487.01 mm³` pruned), `0` residual traps, `watertight=True`, `21.23%` drained shell savings |
 | `multi_bore_actuator_manifold` | Step `2a-cyl` bore recovery, `parallel_cyl_axis_snaps` & `denoise_parts_seam_locked` | `2` analytical cylinder patches, `1` parallel axis snap, `181` seam-locked vertices, `step_valid=True` |
 
-### 4. Core Geometry & CAD Benchmarks
+### 4. Organic & Class-A Surface Suite (`benchmarks/organic_surface_suite.py`, v0.8.0)
+
+Evaluates Class-A SubD NURBS continuity, fading-ridge + micro-detail fairing, curved concave-valley saddle cuts, adaptive variable wall + connected Gyroid TPMS hollowing, and 2K soft-touch TPE overmolding (`ai-3d-to-cad benchmark --suite organic`):
+
+| Scenario | Organic / Class-A Focus | Verified Benchmark Result (`organic_surface_summary.json`) |
+| --- | --- | --- |
+| `class_a_subd_nurbs_torus` | Catmull-Clark $G^2/G^1$ SubD Bezier STEP (`_compute_catmull_clark_subd_bezier_nets`) | `100.0%` regular $G^2$ quads, smooth cross-edge normal jump **`0.291° → 0.00°`**, `max_c0_gap_mm=0.0`, **`828`** BSpline STEP faces (`step_valid=True`, `g2_catmull_clark_subd`) |
+| `fading_ridge_micro_handle` | Anisotropic fading-ridge lock + dual-band micro-detail re-injection | **`28`** fading-ridge protected vertices, `micro_detail_strength=0.65`, `mean_vertex_disp_mm=0.4333`, **`24.92%`** NNI noise reduction |
+| `curved_valley_sculpture` | Harmonic 3D curved concave-valley saddle cut (`--seam-mode curved_valley`) | **`2`** parts, `dowel_keyed` pin joint, `collision_free=True`, `max_collision_mm3=9.32e-18`, `step_valid=True` |
+| `adaptive_gyroid_vessel` | Medial-radius variable wall + connected Gyroid TPMS + open drainage plenums | Wall **`1.872–3.77 mm`** adaptive range, **`1`** connected solid component, **`64.2%`** volume saved, `watertight=True` |
+| `overmold_2k_ergo_grip` | 2K soft-touch `TPE_65A` elastomer grip synthesis (`synthesize_2k_overmold_grip`) | **`2`** recessed TPE pads (`4.94 g`), **`6`** blind interlock pins, `max_tpe_collision_mm3=0.0`, `all_watertight=True`, **`4`** STEP solids |
+
+### 5. Core Geometry & CAD Benchmarks
 
 - **Synthetic CAD (`benchmarks/synthetic_suite.py`)**: `smart_speaker_dock` (`-80.5%` NNI, `98.3%` analytical area, GT Chamfer `2.15 → 1.63 mm`), `ergonomic_vessel` (`surface_of_revolution` closed solid in **3 faces / `9.2 KB`**, `3.01 mm` wall, `H=159.09 mm`), `cantilever_stool` (`standing_stable=True`, GT Chamfer `7.93 → 4.83 mm`).
 - **500k Tripo Production GLBs**: chair (`502,052` full faces, NNI `3.59° → 2.58°`, `pn_quad_nurbs` closed solid **`1,607` BSplines / `7.2 MB`**), sculpture (`494,340` full faces, NNI `6.01° → 4.91°`, **`3.07 mm`** SDF wall, `71.4%` material saved).
 
 ---
 
-## Honest Engineering Boundaries (v0.7.0)
+## Honest Engineering Boundaries (v0.8.0)
 
 - **No Moldflow thermal/flow or structural FEA**: Gate positioning, weld-line thermal strength, cooling channels, shrinkage warpage, and fatigue life still require dedicated Moldflow/Moldex3D and FEA verification before steel mold cutting.
-- **Single-enclosure assumption for `factory-dfm`**: While `assemble` handles multi-part H3.5 GLBs (including seam-locked co-denoising, localized Collar-Disconnect branch splits, closed-loop contacts, and DBG wave sequencing), `factory-dfm` splits one unified outer housing (including `genus >= 1` inner shut-off loops and multi-layer macro bridges) into Upper/Lower mold halves; multi-part molded assemblies require running `factory-dfm` per molded part.
+- **Single-enclosure assumption for `factory-dfm`**: While `assemble` handles multi-part H3.5 GLBs (including seam-locked co-denoising, localized Collar-Disconnect branch splits, 3D curved concave-valley saddle seams, closed-loop contacts, and DBG wave sequencing), `factory-dfm` splits one unified outer housing (including `genus >= 1` inner shut-off loops, multi-layer macro bridges, and optional 2K TPE/TPU/TPV overmolding grip pads) into Upper/Lower mold halves (+ elastomer overmold bodies); multi-part molded assemblies require running `factory-dfm` per molded part.
 - **Deep undercuts are reported accurately, not silently erased**: Straight-pull dual-cone reconstruction drafts local blind pockets (`<= 5%` footprint) while preserving macro multi-layer arches (`bridge_pct > 5%`, gap `> max(15 mm, 25% Z)`) and grouping overhang cavities in `side_slider` / `angled_lifter` reports for tooling sign-off.
-- **Offline verification vs live Tripo API**: All 51 offline unit tests run locally (including real Blender 5.3 Cycles/Workbench & Bambu Studio X1C / `@BBL A1M` slicing); `generate`, `cloud-post`, and `task` endpoints are regression-tested offline via `--dry-run` / mocks without spending live API credits. Physical T1 shots remain mandatory prior to mass production.
+- **Offline verification vs live Tripo API**: All 57 offline unit tests run locally (including real Blender 5.3 Cycles/Workbench & Bambu Studio X1C / `@BBL A1M` slicing); `generate`, `cloud-post`, and `task` endpoints are regression-tested offline via `--dry-run` / mocks without spending live API credits. Physical T1 shots remain mandatory prior to mass production.
 
 ---
 
@@ -239,9 +253,10 @@ python -u tests/test_pipeline_stages.py
 python -u tests/test_print_and_assembly.py
 python -u tests/test_factory_dfm.py
 python -u tests/test_high_complexity_v07.py
+python -u tests/test_organic_v08.py
 ```
 
-Covers **51/51 passing offline tests** (`7 + 14 + 9 + 6 + 9 + 6`): Tripo v3 CLI guardrails & secret redaction, Tripo 3.5 `.task.json` SHA-256 discovery & expiry, `auto_size` m→mm scaling, C++ multi-part union & air-gap bridging pins, localized Collar-Disconnect splitting, closed-loop 4-part DBG sequence verification, `genus >= 1` inner shut-off lip-grooves & multi-layer bridge-preserving draft reconstruction, `prune_trapped_internal_cavities`, Step `2a-cyl` cylindrical bore extraction & canonical shared-edge $C^0$ Bezier control nets, seam-locked multi-part co-denoising, Blender 5.3 4-map PBR + `COLOR_0` vertex-color Cycles baking, `.3mf` Workbench 4-view preview, `25k`/`40k` bounded proximity speedups, exact `T_full` print orientation + `45°`/`58°` slender-neck Z-fracture guards, `@BBL A1M` slicing & hardware-material compatibility blocking, thin-wall blind-joint pierce protection, XY PCB basis preservation, and non-Z `pull_axis` `PackagingSpec` sync.
+Covers **57/57 passing offline tests** (`7 + 14 + 9 + 6 + 9 + 6 + 6`): Tripo v3 CLI guardrails & secret redaction, Tripo 3.5 `.task.json` SHA-256 discovery & expiry, `auto_size` m→mm scaling, C++ multi-part union & air-gap bridging pins, localized Collar-Disconnect & 3D curved concave-valley saddle splitting, closed-loop 4-part DBG sequence verification, `genus >= 1` inner shut-off lip-grooves & multi-layer bridge-preserving draft reconstruction, `prune_trapped_internal_cavities`, medial-radius adaptive variable wall & connected Gyroid TPMS lattice, 2K TPE/TPU/TPV overmolding grips with blind interlocks, Step `2a-cyl` cylindrical bore extraction, Catmull-Clark $G^2/G^1$ SubD Bezier STEP continuity & seam-locked/fading-ridge + dual-band micro-detail denoising, Blender 5.3 4-map PBR + `COLOR_0` vertex-color Cycles baking, `.3mf` Workbench 4-view preview, `25k`/`40k` bounded proximity speedups, exact `T_full` print orientation + `45°`/`58°` slender-neck Z-fracture guards, `@BBL A1M` slicing & hardware-material compatibility blocking, thin-wall blind-joint pierce protection, XY PCB basis preservation, and non-Z `pull_axis` `PackagingSpec` sync.
 
 ---
 

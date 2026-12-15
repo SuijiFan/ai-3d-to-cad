@@ -6,6 +6,39 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v0.8.0 (2026-12-16) — Organic & Class-A Surface Engine
+
+### English
+- **Class-A Catmull-Clark $G^2 / G^1$ SubD NURBS STEP (`cad_exporter.py`, `config.py`)**:
+  - Added `_eval_bezier_surf_and_normal`, `_compute_catmull_clark_subd_bezier_nets`, and `audit_bezier_patch_continuity`, fitting star-neighborhood planarized limit corner/edge/interior stencils across regular & extraordinary vertices with linear-thirds fallback across `>32°` creases.
+  - Enabled `cad_nurbs_continuity="g2_subd"` default (with automatic `"c0_pn"` fallback and `--nurbs-continuity` CLI flag), reducing deformed torus smooth cross-edge normal jump from `0.291° → 0.00°` (`max_c0_gap_mm = 0.0`, `828` BSpline STEP faces).
+- **Fading-Ridge Fairing & Dual-Band Micro-Detail Re-Injection (`denoising.py`)**:
+  - Added `_compute_fading_ridge_protection()` (directional dihedral sharpness × curvature anisotropy modulation) integrated into `_compute_organic_vertex_weights()`, preserving sculpted character lines that taper out softly into Class-A blends.
+  - Added optional dual-band micro-detail extraction (`micro_detail_strength` / `--micro-detail`), separating scan jitter from intentional surface pore/leather grain and re-injecting it cleanly without fold-overs (`28` fading-ridge protected vertices, `24.92%` NNI reduction).
+- **3D Curved Concave-Valley Harmonic Saddle Seam Cutting (`assembly.py`)**:
+  - Extended `SplitPlane` (`curved_valley`, `valley_harmonics`, `valley_amplitude_mm`) with `_fit_curved_valley_harmonics()`, `_eval_harmonic_saddle_uv()`, and `_build_curved_collar_slab_manifold()`, cutting contoured organic shoulder/limb joints along sculpted concave creases (`--seam-mode curved_valley | planar | auto`) and automatically synthesizing air-gap-bridged `dowel_keyed` joints (`max_collision_mm3 = 9.32e-18`, `step_valid=True`).
+- **Adaptive Variable-Wall Shelling & Connected Gyroid TPMS Lattice (`engineering.py`, `print_optimizer.py`)**:
+  - Upgraded `_python_sdf_shell_fallback` and added `shell_mesh_organic_sdf()` with smoothed medial-radius wall thickness variation (`--adaptive-wall`, e.g., `1.872–3.77 mm` from slender necks to bulky grips) and optional self-supporting bi-continuous TPMS Gyroid infill (`--infill-lattice gyroid`, `--gyroid-period-mm`, `--gyroid-wall-mm`) bounded by open top/bottom drainage plenums and cavity pruning (`connected_components=1`, `64.2%` volume savings, `watertight=True`).
+- **2K Soft-Touch TPE/TPU/TPV Overmolding Grip Synthesis (`overmolding.py`, `factory_pipeline.py`, `cli.py`)**:
+  - Added `tripo_prod/overmolding.py` (`ElastomerMaterial`, `OVERMOLD_ELASTOMERS` for `TPE_65A`, `TPU_85A`, `TPV_70A`, and `synthesize_2k_overmold_grip`) to recess ergonomic A-surface grip zones, synthesize mating elastomer pads anchored with blind B-side mechanical interlock studs (avoiding parting lines and port keepouts), and export multi-solid STEP + GLB/STL assemblies (`--overmold-grip`, `2` pads + `6` interlock studs, `4` STEP solids, `0.0 mm³` collision).
+- **Tests & Visual QA**: Added `tests/test_organic_v08.py` (**6/6 PASS**), total **57/57 offline tests PASS** (`7 + 14 + 9 + 6 + 9 + 6 + 6`), added `ai-3d-to-cad benchmark --suite organic` (`benchmarks/organic_surface_suite.py`), and added `docs/assets/organic_v08_qa.png`.
+
+### 中文
+- **Catmull-Clark $G^2 / G^1$ SubD 极限 Bezier NURBS STEP 曲面（`cad_exporter.py`, `config.py`）**：
+  - 新增 `_compute_catmull_clark_subd_bezier_nets()` 与 `audit_bezier_patch_continuity()`，在规则 4 价点通过邻域面心极限模版构造 $G^2$ 内控制点、极点邻域执行切平面共面投影，跨越 `>32°` 锐折边退回线性三分点防过冲（`cad_nurbs_continuity="g2_subd"` 默认开启并保留 `c0_pn` 回退，CLI 新增 `--nurbs-continuity`）。
+  - 变形有机环面实测规则 $G^2$ 面占比 **`100.0%`**，平滑跨边法向跳变由 **`0.291° → 0.00°`**，`max_c0_gap_mm = 0.0`，无缝导出 `828` 张 BSpline STEP 曲面。
+- **曲率各向异性消逝特征脊线保护与双频微纹理保真（`denoising.py`）**：
+  - 新增 `_compute_fading_ridge_protection()` 并接入 `_compute_organic_vertex_weights()`，对顺滑渐逝型工业特征线按邻域方向极差动态赋权锁定（实测保护 `28` 个关键脊线顶点）；新增 `--micro-detail` 双频高反差表面纹理提取与无折转重注，在消除扫描噪点同时保留皮革/磨砂/有机肌理（NNI 噪声下降 `24.92%`）。
+- **3D 凹谷谐波马鞍曲面分件切割与榫销装配（`assembly.py`）**：
+  - `SplitPlane` 扩展 `curved_valley` / `valley_harmonics` / `valley_amplitude_mm`，新增 `_fit_curved_valley_harmonics()` 与 `_build_curved_collar_slab_manifold()`，沿手臂/肩部天然凹谷轮廓拟合二次傅里叶马鞍裁切板局部剥离（`--seam-mode curved_valley | auto | planar`），自动匹配跨越曲线峰谷的 `dowel_keyed` 防呆销与 3D 扫掠防碰撞验证（`max_collision_mm3 = 9.32e-18`、`step_valid=True`）。
+- **中轴半径自适应变壁厚与自支撑连通 Gyroid TPMS 晶格抽壳（`engineering.py`, `print_optimizer.py`）**：
+  - 升级 `_python_sdf_shell_fallback` 并新增 `shell_mesh_organic_sdf()`：依据局部中轴距动态插值变壁厚（如由细颈 `1.872 mm` 过渡至肥厚握持区 `3.77 mm`，CLI 参数 `--adaptive-wall`）；新增双连续自支撑 Gyroid 三周期极小曲面晶格填充（`--infill-lattice gyroid`、`--gyroid-period-mm`、`--gyroid-wall-mm`）+ 顶底贯通泄流廊与死腔清理，实测输出水密单连通实体（`connected_components=1`）、减重 **`64.2%`**。
+- **2K 双色软胶包胶（TPE/TPU/TPV）让位设计与盲孔机械锚柱（`overmolding.py`, `factory_pipeline.py`, `cli.py`）**：
+  - 新增 `tripo_prod/overmolding.py`（内置 `TPE_65A` / `TPU_85A` / `TPV_70A` 材料库及 `synthesize_2k_overmold_grip`），在安全避让分模线与接口开孔的侧握区域向基材让位挖槽并合成软胶包胶件，同时在基材内壁无刺穿地生成盲孔咬合锚柱（`--overmold-grip`、`--overmold-material`、`--overmold-depth-mm`）；实测生成 `2` 块 TPE-65A 垫片（`4.94 g`）+ `6` 根咬合锚柱、多实体 STEP 含 `4` 个全水密零干涉实体（`max_tpe_collision_mm3 = 0.0`）。
+- **测试与实景套件**：新增 `tests/test_organic_v08.py`（**6/6 PASS**），全库 **57/57 离线测试全部通过**；新增 `ai-3d-to-cad benchmark --suite organic` 5 场景测试集（`benchmarks/organic_surface_suite.py`）及质检总览图 `docs/assets/organic_v08_qa.png`。
+
+---
+
 ## v0.7.0 (2026-12-16) — High-Complexity 3D Product Engine
 
 ### English

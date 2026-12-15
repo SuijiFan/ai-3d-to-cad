@@ -470,7 +470,7 @@ def test_elongated_pcb_xy_orientation_and_non_z_pull_axis_packaging_sync(tmp_pat
         export_step=False,
         export_parametric=False,
     )
-    assert res2.report["version"] == "0.7.0"
+    assert res2.report["version"] == "0.8.0"
     assert "world_to_mold_matrix" in res2.report["mold_tonnage"]
     assert res2.packaging_audit["component_count"] == 1
     assert res2.packaging_audit["all_hard_collision_free"] is True

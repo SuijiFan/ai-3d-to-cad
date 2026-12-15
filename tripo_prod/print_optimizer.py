@@ -658,6 +658,10 @@ def optimize_for_3d_printing(
     run_slicer: bool = True,
     prim_model: Optional[PrimitiveModel] = None,
     config: Optional[OptimizationConfig] = None,
+    adaptive_wall: bool = False,
+    infill_lattice: str = "none",
+    gyroid_period_mm: float = 16.0,
+    gyroid_wall_mm: float = 1.4,
 ) -> Dict[str, Any]:
     """End-to-end 3D-printing pipeline: orientation -> hollowing/drains -> DFM -> Bambu X1C slice & audit."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -682,6 +686,11 @@ def optimize_for_3d_printing(
     cfg.shell_wall_mm = shell_wall_mm
     cfg.open_bottom = open_bottom
     cfg.drain_hole_mm = eff_drain_mm
+    cfg.adaptive_wall = bool(adaptive_wall or cfg.adaptive_wall)
+    if infill_lattice and infill_lattice != "none":
+        cfg.infill_lattice = str(infill_lattice)
+    cfg.gyroid_period_mm = float(gyroid_period_mm)
+    cfg.gyroid_wall_mm = float(gyroid_wall_mm)
 
     # 1. Optimal print orientation BEFORE optional hollowing so drains/openings align with build plate
     oriented, T_orient, orient_audit = optimize_print_orientation(mesh, printer, prim_model=prim_model)

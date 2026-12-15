@@ -80,6 +80,9 @@ class SplitPlane:
     joint_type: str = "auto"
     local_center_world: Optional[np.ndarray] = None
     local_radius_mm: Optional[float] = None
+    curved_valley: bool = False
+    valley_harmonics: Optional[List[float]] = None
+    valley_amplitude_mm: float = 0.0
 
 
 @dataclass
@@ -312,6 +315,182 @@ def _union_manifolds(mans: List[m3d.Manifold]) -> Optional[m3d.Manifold]:
     return cur if cur.volume() > 1e-3 else None
 
 
+def _eval_harmonic_saddle_uv(
+    du: np.ndarray,
+    dv: np.ndarray,
+    r_scale: float,
+    coeffs: List[float],
+    w_lim: float,
+) -> np.ndarray:
+    """Evaluate smooth C-inf degree-2 harmonic saddle heightfield bounded strictly inside (-w_lim, +w_lim)."""
+    c = list(coeffs) + [0.0] * max(0, 5 - len(coeffs))
+    a0, a1, b1, a2, b2 = float(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4])
+    r0 = max(float(r_scale), 3.0)
+    un = np.asarray(du, dtype=np.float64) / r0
+    vn = np.asarray(dv, dtype=np.float64) / r0
+    raw = a0 + a1 * un + b1 * vn + a2 * (un * un - vn * vn) + 2.0 * b2 * un * vn
+    wl = max(float(w_lim), 1e-6)
+    return wl * np.tanh(raw / wl)
+
+
+def _fit_curved_valley_harmonics(
+    mesh: trimesh.Trimesh,
+    origin: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    n: np.ndarray,
+    center_uv: Tuple[float, float],
+    r_loc: float,
+) -> Tuple[Optional[List[float]], float]:
+    """Fit a low-order harmonic saddle tracing the local concave groove / waist pinch around a limb neck."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if len(verts) < 16 or float(r_loc) < 2.5:
+        return None, 0.0
+
+    w_lim = float(min(5.0, 0.28 * float(r_loc)))
+    rel = verts - np.asarray(origin, dtype=np.float64)[None, :]
+    vu = rel @ u
+    vv = rel @ v
+    vw = rel @ n
+    du = vu - float(center_uv[0])
+    dv = vv - float(center_uv[1])
+    rad = np.hypot(du, dv)
+
+    band = (np.abs(vw) <= w_lim) & (rad <= 1.35 * float(r_loc)) & (rad >= 0.15 * float(r_loc))
+    if int(np.sum(band)) < 18:
+        return None, 0.0
+
+    is_concave_v = np.zeros(len(verts), dtype=bool)
+    try:
+        adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
+        if len(adj) > 0:
+            fc = np.asarray(mesh.triangles_center, dtype=np.float64)
+            fn = np.asarray(mesh.face_normals, dtype=np.float64)
+            ep = np.asarray(mesh.face_adjacency_edges, dtype=np.int64)
+            dc = fc[adj[:, 1]] - fc[adj[:, 0]]
+            dlen = np.maximum(np.linalg.norm(dc, axis=1), 1e-9)
+            sproj = np.einsum("ij,ij->i", dc, fn[adj[:, 0]]) / dlen
+            ce = ep[sproj > 0.03]
+            if len(ce) > 0:
+                is_concave_v[ce.ravel()] = True
+    except Exception:
+        pass
+
+    b_idx = np.where(band)[0]
+    b_ang = np.arctan2(dv[b_idx], du[b_idx])
+    b_du = du[b_idx]
+    b_dv = dv[b_idx]
+    b_vw = vw[b_idx]
+    b_rad = rad[b_idx]
+    b_con = is_concave_v[b_idx]
+
+    n_sec = 24
+    thetas = np.linspace(-np.pi, np.pi, n_sec, endpoint=False)
+    dtheta = (2.0 * np.pi / n_sec) * 0.9
+    pts_du: List[float] = []
+    pts_dv: List[float] = []
+    pts_w: List[float] = []
+    for th in thetas:
+        diff = np.abs(np.angle(np.exp(1j * (b_ang - th))))
+        m_s = diff <= dtheta
+        if not np.any(m_s):
+            continue
+        sub_r = b_rad[m_s]
+        sub_w = b_vw[m_s]
+        sub_u = b_du[m_s]
+        sub_v = b_dv[m_s]
+        sub_c = b_con[m_s]
+        if np.any(sub_c):
+            pick = int(np.argmin(np.where(sub_c, sub_r, 1e9)))
+        else:
+            pick = int(np.argmin(sub_r))
+        pts_du.append(float(sub_u[pick]))
+        pts_dv.append(float(sub_v[pick]))
+        pts_w.append(float(sub_w[pick]))
+
+    if len(pts_du) < 10:
+        return None, 0.0
+
+    r0 = max(float(r_loc), 3.0)
+    un = np.asarray(pts_du, dtype=np.float64) / r0
+    vn = np.asarray(pts_dv, dtype=np.float64) / r0
+    ws = np.asarray(pts_w, dtype=np.float64)
+    A = np.column_stack([np.ones_like(un), un, vn, un * un - vn * vn, 2.0 * un * vn])
+    ATA = A.T @ A + 1e-2 * np.eye(5, dtype=np.float64)
+    ATw = A.T @ ws
+    coeffs = np.linalg.solve(ATA, ATw)
+
+    w_eval = _eval_harmonic_saddle_uv(
+        np.asarray(pts_du, dtype=np.float64),
+        np.asarray(pts_dv, dtype=np.float64),
+        r0,
+        coeffs.tolist(),
+        w_lim,
+    )
+    amp = 0.5 * float(np.max(w_eval) - np.min(w_eval))
+    if amp < 0.25:
+        return None, 0.0
+    return coeffs.tolist(), amp
+
+
+def _build_curved_collar_slab_manifold(
+    bounds_uv: Tuple[float, float, float, float],
+    center_uv: Tuple[float, float],
+    r_scale: float,
+    coeffs: List[float],
+    w_lim: float,
+    collar_h: float,
+    grid_n: int = 20,
+) -> Optional[m3d.Manifold]:
+    """Build a watertight 2-surface height-grid slab in local (u,v,w) spanning z_bot(u,v) .. z_bot + collar_h."""
+    u0, v0, u1, v1 = bounds_uv
+    us = np.linspace(float(u0), float(u1), grid_n)
+    vs = np.linspace(float(v0), float(v1), grid_n)
+    UU, VV = np.meshgrid(us, vs, indexing="ij")
+    ZZ_bot = _eval_harmonic_saddle_uv(UU - float(center_uv[0]), VV - float(center_uv[1]), r_scale, coeffs, w_lim)
+    ZZ_top = ZZ_bot + float(collar_h)
+
+    n_pts = grid_n * grid_n
+    bot_v = np.column_stack([UU.ravel(), VV.ravel(), ZZ_bot.ravel()])
+    top_v = np.column_stack([UU.ravel(), VV.ravel(), ZZ_top.ravel()])
+    verts = np.vstack([bot_v, top_v])
+
+    tris: List[Tuple[int, int, int]] = []
+    for i in range(grid_n - 1):
+        for j in range(grid_n - 1):
+            a = i * grid_n + j
+            b = (i + 1) * grid_n + j
+            c = (i + 1) * grid_n + (j + 1)
+            d = i * grid_n + (j + 1)
+            # Top face (+w normal)
+            ta, tb, tc, td = n_pts + a, n_pts + b, n_pts + c, n_pts + d
+            tris.append((ta, tb, tc))
+            tris.append((ta, tc, td))
+            # Bottom face (-w normal)
+            tris.append((a, c, b))
+            tris.append((a, d, c))
+
+    def _add_wall(ring_bot: List[int]) -> None:
+        for k in range(len(ring_bot) - 1):
+            b0, b1 = ring_bot[k], ring_bot[k + 1]
+            t0, t1 = n_pts + b0, n_pts + b1
+            tris.append((b0, b1, t1))
+            tris.append((b0, t1, t0))
+
+    # Perimeter oriented CCW around XY rectangle so side normals face outward
+    _add_wall([i * grid_n + 0 for i in range(grid_n)])
+    _add_wall([(grid_n - 1) * grid_n + j for j in range(grid_n)])
+    _add_wall([i * grid_n + (grid_n - 1) for i in range(grid_n - 1, -1, -1)])
+    _add_wall([0 * grid_n + j for j in range(grid_n - 1, -1, -1)])
+
+    sm = trimesh.Trimesh(vertices=verts, faces=np.asarray(tris, dtype=np.int64), process=False)
+    sm.fix_normals()
+    man = to_manifold(sm)
+    if man is not None and man.status() == m3d.Error.NoError and man.volume() > 1e-3:
+        return man
+    return None
+
+
 def split_solid_localized(
     part_man: m3d.Manifold,
     split_spec: SplitPlane,
@@ -360,7 +539,25 @@ def split_solid_localized(
             continue
         min_other_d = min(min_other_d, float(best_poly.distance(pg)))
     collar_pad = min(2.2, max(0.35, 0.42 * min_other_d))
-    poly_pad = best_poly.buffer(collar_pad)
+
+    use_curved = bool(split_spec.curved_valley and split_spec.valley_harmonics)
+    w_lim = float(min(5.0, 0.28 * float(split_spec.local_radius_mm)))
+    work_poly = best_poly
+    if use_curved:
+        band_polys = [best_poly]
+        for dz in (-0.55 * w_lim, 0.55 * w_lim):
+            s_pls = _slice_polys_2d(m_part, (offset + dz) * n, u, v, n)
+            for sp_p in s_pls:
+                if sp_p.contains(target_pt) or sp_p.distance(best_poly) <= 1.2:
+                    if float(sp_p.area) <= 2.2 * float(best_poly.area):
+                        band_polys.append(sp_p)
+        u_bp = unary_union(band_polys)
+        if isinstance(u_bp, MultiPolygon) and u_bp.geoms:
+            u_bp = max(u_bp.geoms, key=lambda g: g.area)
+        if isinstance(u_bp, Polygon) and u_bp.area > 0.5:
+            work_poly = u_bp
+
+    poly_pad = work_poly.buffer(collar_pad)
     if isinstance(poly_pad, MultiPolygon):
         poly_pad = max(poly_pad.geoms, key=lambda g: g.area)
     if not isinstance(poly_pad, Polygon) or poly_pad.area < 0.5:
@@ -368,7 +565,27 @@ def split_solid_localized(
 
     ext_diag = max(float(np.linalg.norm(m_part.extents)), 10.0)
     collar_h = float(min(3.5, max(1.8, 0.025 * ext_diag)))
-    s_col_loc = _extrude_polygon_manifold(poly_pad, 0.0, collar_h)
+
+    s_col_loc: Optional[m3d.Manifold] = None
+    if use_curved and split_spec.valley_harmonics:
+        pb = poly_pad.bounds
+        slab = _build_curved_collar_slab_manifold(
+            (pb[0] - 1.5, pb[1] - 1.5, pb[2] + 1.5, pb[3] + 1.5),
+            (cu, cv),
+            float(split_spec.local_radius_mm),
+            split_spec.valley_harmonics,
+            w_lim,
+            collar_h,
+            grid_n=20,
+        )
+        prism = _extrude_polygon_manifold(poly_pad, -(w_lim + 3.0), w_lim + collar_h + 3.0)
+        if slab is not None and prism is not None:
+            inter_c = prism ^ slab
+            if inter_c.status() == m3d.Error.NoError and inter_c.volume() > 1e-2:
+                s_col_loc = inter_c
+
+    if s_col_loc is None:
+        s_col_loc = _extrude_polygon_manifold(poly_pad, 0.0, collar_h)
     if s_col_loc is None:
         return split_solid_cleanly(part_man, n, offset)
     s_collar = s_col_loc.transform(M_loc_to_w[:3, :])
@@ -855,6 +1072,7 @@ def detect_localized_branch_splits(
     mesh: trimesh.Trimesh,
     max_branches: int = 6,
     joint_type: str = "auto",
+    curved_valley: bool = False,
 ) -> List[SplitPlane]:
     """Scan 3D cardinal & diagonal axes for localized protruding branch necks separable via Collar-Disconnect."""
     man = to_manifold(mesh)
@@ -916,15 +1134,43 @@ def detect_localized_branch_splits(
                 bounds_pg = pg.bounds
                 r_loc = float(max(0.55 * math.hypot(bounds_pg[2] - bounds_pg[0], bounds_pg[3] - bounds_pg[1]), in_r + 3.0))
                 cw = off * n + float(in_pt.x) * u + float(in_pt.y) * v
+                v_coeffs: Optional[List[float]] = None
+                v_amp = 0.0
+                is_curved = False
+                if curved_valley:
+                    v_coeffs, v_amp = _fit_curved_valley_harmonics(
+                        mesh,
+                        off * n,
+                        u,
+                        v,
+                        n,
+                        (float(in_pt.x), float(in_pt.y)),
+                        r_loc,
+                    )
+                    if v_coeffs is not None and v_amp >= 0.30:
+                        is_curved = True
                 sp = SplitPlane(
                     normal=n.copy(),
                     offset=off,
-                    reason="localized_branch_neck",
+                    reason="curved_concave_valley_neck" if is_curved else "localized_branch_neck",
                     joint_type=joint_type,
                     local_center_world=cw,
                     local_radius_mm=r_loc,
+                    curved_valley=is_curved,
+                    valley_harmonics=v_coeffs if is_curved else None,
+                    valley_amplitude_mm=v_amp if is_curved else 0.0,
                 )
                 br_list, tr_list = split_solid_localized(man, sp)
+                if (len(br_list) != 1 or not tr_list) and is_curved:
+                    sp = SplitPlane(
+                        normal=n.copy(),
+                        offset=off,
+                        reason="localized_branch_neck",
+                        joint_type=joint_type,
+                        local_center_world=cw,
+                        local_radius_mm=r_loc,
+                    )
+                    br_list, tr_list = split_solid_localized(man, sp)
                 if len(br_list) != 1 or not tr_list:
                     continue
                 br_vol = float(br_list[0].volume())
@@ -960,10 +1206,13 @@ def plan_part_splits(
     max_parts: int = 8,
     enforce_build_volume: bool = True,
     manual_splits: Optional[List[SplitPlane]] = None,
+    seam_mode: str = "planar",
 ) -> List[SplitPlane]:
     """Plan functional + branch-aware + printer build-volume splits cleanly."""
     if manual_splits:
         return manual_splits
+
+    use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
 
     splits: List[SplitPlane] = []
     if len(mesh.faces) == 0:
@@ -1028,7 +1277,12 @@ def plan_part_splits(
                 )
             )
         else:
-            branch_sp = detect_localized_branch_splits(mesh, max_branches=max(1, max_parts - 1), joint_type=joint_type)
+            branch_sp = detect_localized_branch_splits(
+                mesh,
+                max_branches=max(1, max_parts - 1),
+                joint_type=joint_type,
+                curved_valley=use_curved_v,
+            )
             if branch_sp:
                 splits.extend(branch_sp)
             elif strategy == "functional":
@@ -1071,7 +1325,12 @@ def plan_part_splits(
                 # Split largest overflowing sub-part
                 idx_b, target_pm, ax_i = max(bad, key=lambda t: t[1].volume())
                 t_mesh = from_manifold(target_pm)
-                loc_sp = detect_localized_branch_splits(t_mesh, max_branches=1, joint_type=joint_type)
+                loc_sp = detect_localized_branch_splits(
+                    t_mesh,
+                    max_branches=1,
+                    joint_type=joint_type,
+                    curved_valley=use_curved_v,
+                )
                 if loc_sp:
                     p_l, n_l = split_solid_localized(target_pm, loc_sp[0])
                     if p_l and n_l:
@@ -1681,6 +1940,7 @@ def design_and_verify_assembly(
     export_step: bool = True,
     generate_coupon: bool = True,
     native_parts: Optional[List[Tuple[str, trimesh.Trimesh]]] = None,
+    seam_mode: str = "planar",
 ) -> AssemblyResult:
     """Decompose mesh into interlocking printable components, verify zero collision/sweep, and export all deliverables."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1973,6 +2233,8 @@ def design_and_verify_assembly(
             ]
             assembly_mode = "tripo_native_parts"
 
+    use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
+
     # Pass 1B: Geometric split fallback (single-mesh input or <2 valid native parts)
     if not nodes:
         base_man = to_manifold(mesh)
@@ -1988,6 +2250,7 @@ def design_and_verify_assembly(
             max_parts=max_parts,
             enforce_build_volume=False,
             manual_splits=manual_splits,
+            seam_mode=seam_mode,
         )
         nodes = [_WorkNode(man=base_man, role="main_body", pref_down=np.array([0.0, 0.0, -1.0]), parent_idx=None, ins_axis=None)]
 
@@ -2031,17 +2294,24 @@ def design_and_verify_assembly(
         child_recs: List[JointRecord] = []
         loc_c = split_spec.local_center_world if (is_localized and split_spec is not None) else None
         loc_r = split_spec.local_radius_mm if (is_localized and split_spec is not None) else None
+        is_curved_sp = bool(is_localized and split_spec is not None and split_spec.curved_valley and split_spec.valley_amplitude_mm > 0.1)
+        eff_jtype = "dowel_keyed" if (is_curved_sp and jtype_in == "auto") else jtype_in
+        eff_gap = float(split_spec.valley_amplitude_mm + 0.45) if (is_curved_sp and split_spec is not None) else 0.0
+        if is_curved_sp and split_spec is not None and split_spec.valley_harmonics:
+            a0_shift = float(split_spec.valley_harmonics[0])
+            p_offset = p_offset + (a0_shift if np.allclose(p_norm, n) else -a0_shift)
         for c_sub in children:
             parent_man, c_updated, jrec = synthesize_joint(
                 parent_man=parent_man,
                 child_man=c_sub,
                 plane_normal=p_norm,
                 plane_offset=p_offset,
-                joint_type=jtype_in,
+                joint_type=eff_jtype,
                 printer=printer,
                 joint_id=len(joints) + len(child_recs),
                 parent_part_id=idx_n,
                 child_part_id=-1,
+                seam_gap_mm=eff_gap,
                 local_center_world=loc_c,
                 local_radius_mm=loc_r,
             )
@@ -2127,7 +2397,7 @@ def design_and_verify_assembly(
                 break
             idx_b, _, ax_i = max(bad_cands, key=lambda t: t[1])
             t_mesh = from_manifold(nodes[idx_b].man)
-            loc_cands = detect_localized_branch_splits(t_mesh, max_branches=4, joint_type=joint_type)
+            loc_cands = detect_localized_branch_splits(t_mesh, max_branches=4, joint_type=joint_type, curved_valley=use_curved_v)
             applied_loc = False
             for loc_sp in loc_cands:
                 if _apply_split_to_node(idx_b, loc_sp.normal, loc_sp.offset, loc_sp.joint_type, f"br{bv_step}", split_spec=loc_sp):

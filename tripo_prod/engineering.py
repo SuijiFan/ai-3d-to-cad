@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import manifold3d as m3d
 import numpy as np
-from scipy.ndimage import distance_transform_edt, label
+from scipy.ndimage import distance_transform_edt, gaussian_filter, label, maximum_filter
 from shapely.geometry import MultiPoint, Point
 import trimesh
 
@@ -132,12 +132,20 @@ def _python_sdf_shell_fallback(
     voxel_mm: float,
     open_bottom: bool = False,
     drain_hole_mm: Optional[float] = None,
-) -> trimesh.Trimesh:
-    """Pure-Python SDF hollowing fallback using distance_transform_edt + VTK FlyingEdges3D + manifold3d."""
+    adaptive_wall: bool = False,
+    infill_lattice: str = "none",
+    gyroid_period_mm: float = 16.0,
+    gyroid_wall_mm: float = 1.4,
+    return_meta: bool = False,
+) -> Any:
+    """Pure-Python SDF hollowing fallback supporting medial-radius adaptive walls & connected Gyroid TPMS lattice."""
     bmin, bmax = mesh.bounds
     pad = max(3.0 * voxel_mm, wall_mm)
     grid_min = bmin - pad
     grid_max = bmax + pad
+    lat_mode = (infill_lattice or "none").strip().lower()
+    if lat_mode == "gyroid":
+        voxel_mm = min(float(voxel_mm), max(0.32, 0.42 * float(gyroid_wall_mm)))
     shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
     if np.prod(shape) > 320**3:
         scale_up = float((np.prod(shape) / (290**3)) ** (1.0 / 3.0))
@@ -155,11 +163,69 @@ def _python_sdf_shell_fallback(
     ]
 
     dist_in = (distance_transform_edt(occ) * voxel_mm).astype(np.float32)
-    if float(np.max(dist_in)) <= float(wall_mm):
-        return mesh
+    max_dist = float(np.max(dist_in))
+    s_meta: Dict[str, Any] = {
+        "adaptive_wall": bool(adaptive_wall),
+        "wall_min_target_mm": round(float(wall_mm), 3),
+        "wall_max_target_mm": round(float(wall_mm), 3),
+        "infill_lattice": lat_mode,
+        "gyroid_active": False,
+        "voxel_mm_used": round(float(voxel_mm), 4),
+    }
+
+    if adaptive_wall:
+        w_min = max(1.2, 0.72 * float(wall_mm))
+        w_max = max(w_min + 0.2, 1.45 * float(wall_mm))
+        r_win = max(3, min(15, int(round(2.0 * float(wall_mm) / max(float(voxel_mm), 1e-3)))))
+        loc_thick = gaussian_filter(maximum_filter(dist_in, size=r_win), sigma=1.4)
+        alpha_w = np.clip((loc_thick - 1.5 * float(wall_mm)) / max(2.8 * float(wall_mm), 1e-3), 0.0, 1.0)
+        w_field = (w_min + (w_max - w_min) * alpha_w).astype(np.float32)
+        phi_cav = (dist_in - w_field).astype(np.float32)
+        s_meta["wall_min_target_mm"] = round(float(w_min), 3)
+        s_meta["wall_max_target_mm"] = round(float(w_max), 3)
+        if max_dist <= w_min:
+            return (mesh, s_meta) if return_meta else mesh
+    else:
+        if max_dist <= float(wall_mm):
+            return (mesh, s_meta) if return_meta else mesh
+        phi_cav = (dist_in - float(wall_mm)).astype(np.float32)
+
+    phi_void = phi_cav
+    if lat_mode == "gyroid":
+        ext_z = float(bmax[2] - bmin[2])
+        if ext_z > 2.5 * float(wall_mm):
+            k_g = float(2.0 * np.pi / max(float(gyroid_period_mm), 6.0))
+            xs = grid_min[0] + np.arange(shape[0], dtype=np.float32) * float(voxel_mm)
+            ys = grid_min[1] + np.arange(shape[1], dtype=np.float32) * float(voxel_mm)
+            zs = grid_min[2] + np.arange(shape[2], dtype=np.float32) * float(voxel_mm)
+            sx, cx = np.sin(k_g * xs), np.cos(k_g * xs)
+            sy, cy = np.sin(k_g * ys), np.cos(k_g * ys)
+            sz, cz = np.sin(k_g * zs), np.cos(k_g * zs)
+            G = (
+                sx[:, None, None] * cy[None, :, None]
+                + sy[None, :, None] * cz[None, None, :]
+                + sz[None, None, :] * cx[:, None, None]
+            ).astype(np.float32)
+            grad_sc = float(np.sqrt(1.5) * k_g)
+            tau = float(min(0.58, 0.5 * max(float(gyroid_wall_mm), 0.8) * grad_sc))
+            phi_gyr = ((np.abs(G) - tau) / max(grad_sc, 1e-6)).astype(np.float32)
+
+            # Top and bottom open plenum galleries unite both Gyroid channels for drainability
+            w_plen = float(s_meta["wall_max_target_mm"]) + 4.2
+            z_bot_plen = float(bmin[2]) + w_plen
+            z_top_plen = float(bmax[2]) - w_plen
+            if z_top_plen > z_bot_plen + 2.0:
+                plen_z = (zs <= z_bot_plen) | (zs >= z_top_plen)
+                phi_gyr[:, :, plen_z] = np.float32(10.0)
+                phi_void = np.minimum(phi_cav, phi_gyr)
+                s_meta["gyroid_active"] = True
+                s_meta["gyroid_period_mm"] = round(float(gyroid_period_mm), 2)
+                s_meta["gyroid_wall_mm"] = round(float(gyroid_wall_mm), 2)
 
     # Suppress sub-drainable hairline micro-bubbles / clogged sub-millimeter pockets before isosurface
-    cav_mask = dist_in > float(wall_mm)
+    cav_mask = phi_void > 0.0
+    if not np.any(cav_mask):
+        return (mesh, s_meta) if return_meta else mesh
     min_pocket_voxels = max(8, int(np.ceil(max(20.0, 2.0 * (float(wall_mm) ** 3)) / max(float(voxel_mm) ** 3, 1e-6))))
     lbl, n_comp = label(cav_mask)
     if n_comp > 1:
@@ -168,24 +234,22 @@ def _python_sdf_shell_fallback(
         keep_ids = keep_ids[keep_ids > 0]
         if len(keep_ids) > 0:
             kept_mask = np.isin(lbl, keep_ids)
-            dist_in = np.where(
+            phi_void = np.where(
                 cav_mask & (~kept_mask),
-                np.minimum(dist_in, np.float32(float(wall_mm) - 0.35 * float(voxel_mm))),
-                dist_in,
+                np.minimum(phi_void, np.float32(-0.35 * float(voxel_mm))),
+                phi_void,
             )
 
-    inner_mesh = vtk_isosurface(dist_in, origin=grid_min, spacing=voxel_mm, level=float(wall_mm))
+    inner_mesh = vtk_isosurface(phi_void, origin=grid_min, spacing=voxel_mm, level=0.0)
     if len(inner_mesh.faces) == 0:
-        return mesh
+        return (mesh, s_meta) if return_meta else mesh
 
     man_outer = to_manifold(mesh)
     man_inner = to_manifold(inner_mesh)
     if man_outer is None or man_inner is None:
-        return mesh
+        return (mesh, s_meta) if return_meta else mesh
 
     if open_bottom:
-        import math
-
         in_mesh = from_manifold(man_inner)
         in_min_z = float(in_mesh.bounds[0, 2]) if len(in_mesh.vertices) else float(bmin[2]) + wall_mm
         slice_h = max(wall_mm * 0.7, 2.5 * voxel_mm)
@@ -197,14 +261,46 @@ def _python_sdf_shell_fallback(
     res = man_outer - man_inner
     if (not open_bottom) and drain_hole_mm:
         cx, cy = 0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1])
-        import manifold3d as m3d
-
         cutter = m3d.Manifold.cylinder(
             wall_mm * 3.0, drain_hole_mm * 0.5, drain_hole_mm * 0.5, 48, True
         ).translate([cx, cy, bmin[2] + wall_mm * 0.5])
         res = res - cutter
 
-    return from_manifold(res)
+    out_m = from_manifold(res)
+    return (out_m, s_meta) if return_meta else out_m
+
+
+def shell_mesh_organic_sdf(
+    mesh: trimesh.Trimesh,
+    wall_mm: float = 2.6,
+    voxel_mm: float = 0.55,
+    open_bottom: bool = False,
+    drain_hole_mm: Optional[float] = 4.5,
+    adaptive_wall: bool = True,
+    infill_lattice: str = "gyroid",
+    gyroid_period_mm: float = 16.0,
+    gyroid_wall_mm: float = 1.4,
+) -> Tuple[trimesh.Trimesh, Dict[str, Any]]:
+    """Organic adaptive-wall SDF shelling with optional connected TPMS Gyroid lattice & cavity pruning."""
+    cur, s_meta = _python_sdf_shell_fallback(
+        mesh,
+        wall_mm=wall_mm,
+        voxel_mm=voxel_mm,
+        open_bottom=open_bottom,
+        drain_hole_mm=None,
+        adaptive_wall=adaptive_wall,
+        infill_lattice=infill_lattice,
+        gyroid_period_mm=gyroid_period_mm,
+        gyroid_wall_mm=gyroid_wall_mm,
+        return_meta=True,
+    )
+    if (not open_bottom) and drain_hole_mm is not None and drain_hole_mm > 0:
+        cur, drain_info = punch_paired_drain_and_vent_holes(cur, wall_mm=float(wall_mm), hole_diam_mm=float(drain_hole_mm))
+        s_meta["drain_holes"] = drain_info
+    if open_bottom or (drain_hole_mm is not None and drain_hole_mm > 0):
+        cur, prune_info = prune_trapped_internal_cavities(cur)
+        s_meta["trapped_cavity_pruning"] = prune_info
+    return cur, s_meta
 
 
 def audit_dfm(mesh: trimesh.Trimesh, config: OptimizationConfig) -> Dict[str, Any]:
@@ -353,7 +449,11 @@ def condition_for_manufacturing(
             voxel_mm = float(np.clip(min(config.shell_wall_mm / 4.0, diag / 240.0), 0.35, 1.5))
 
         used_backend = "none"
-        if config.use_blender and Path(config.blender_exe).exists():
+        want_organic_sdf = bool(
+            getattr(config, "adaptive_wall", False)
+            or str(getattr(config, "infill_lattice", "none")).strip().lower() != "none"
+        )
+        if (not want_organic_sdf) and config.use_blender and Path(config.blender_exe).exists():
             work_dir.mkdir(parents=True, exist_ok=True)
             in_stl = work_dir / "_tmp_pre_shell.stl"
             out_stl = work_dir / "_tmp_post_shell.stl"
@@ -386,14 +486,20 @@ def condition_for_manufacturing(
                     except OSError:
                         pass
         else:
-            cur = _python_sdf_shell_fallback(
+            cur, py_s_meta = _python_sdf_shell_fallback(
                 cur,
                 wall_mm=config.shell_wall_mm,
                 voxel_mm=voxel_mm,
                 open_bottom=config.open_bottom,
                 drain_hole_mm=None,
+                adaptive_wall=bool(getattr(config, "adaptive_wall", False)),
+                infill_lattice=str(getattr(config, "infill_lattice", "none")),
+                gyroid_period_mm=float(getattr(config, "gyroid_period_mm", 16.0)),
+                gyroid_wall_mm=float(getattr(config, "gyroid_wall_mm", 1.4)),
+                return_meta=True,
             )
-            used_backend = "python_edt_sdf"
+            used_backend = "python_organic_edt_sdf" if want_organic_sdf else "python_edt_sdf"
+            shell_meta.update(py_s_meta)
 
         if (not config.open_bottom) and config.drain_hole_mm is not None and config.drain_hole_mm > 0:
             cur, drain_info = punch_paired_drain_and_vent_holes(

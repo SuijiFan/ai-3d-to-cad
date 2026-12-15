@@ -232,6 +232,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--open-bottom", action="store_true", default=None)
     p_opt.add_argument("--drain-hole-mm", type=float, default=None)
     p_opt.add_argument("--snap-nominal-mm", type=float, default=None)
+    p_opt.add_argument("--nurbs-continuity", choices=["g2_subd", "c0_pn"], default=None, help="CAD Tier-C NURBS continuity (default: g2_subd Catmull-Clark SubD Bezier)")
+    p_opt.add_argument("--micro-detail", type=float, default=None, help="Dual-band organic micro-detail strength [0..1] (0=clean)")
+    p_opt.add_argument("--adaptive-wall", action="store_true", help="Organic medial-radius adaptive variable wall thickness")
+    p_opt.add_argument("--infill-lattice", choices=["none", "gyroid"], default=None, help="Organic internal self-supporting TPMS Gyroid lattice")
+    p_opt.add_argument("--gyroid-period-mm", type=float, default=None, help="Gyroid TPMS unit cell period in mm (default: 16.0)")
+    p_opt.add_argument("--gyroid-wall-mm", type=float, default=None, help="Gyroid TPMS strut/sheet thickness in mm (default: 1.4)")
     p_opt.add_argument("--exports", type=str, default=None, help="Comma-separated: glb,stl,3mf,obj,blend,step")
     p_opt.add_argument("--quad-remesh", type=int, default=None, help="Optional Quadriflow face target for GLB/BLEND")
     p_opt.add_argument("--render-max-faces", type=int, default=None, help="Max render faces in Blender GLB/BLEND (0/-1=full working mesh, default: 150000)")
@@ -258,6 +264,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--layer-height-mm", type=float, default=None)
     p_pr.add_argument("--infill-pct", type=int, default=None)
     p_pr.add_argument("--wall-loops", type=int, default=None, help="Perimeter shell loops (auto-boosted for slender Z necks when omitted)")
+    p_pr.add_argument("--adaptive-wall", action="store_true", help="Medial-radius adaptive variable wall thickness (organic SDF)")
+    p_pr.add_argument("--infill-lattice", choices=["none", "gyroid"], default="none", help="Optional connected internal TPMS Gyroid lattice")
+    p_pr.add_argument("--gyroid-period-mm", type=float, default=16.0, help="Gyroid TPMS unit cell period in mm")
+    p_pr.add_argument("--gyroid-wall-mm", type=float, default=1.4, help="Gyroid TPMS sheet thickness in mm")
     p_pr.add_argument("--no-coupon", action="store_true")
     p_pr.add_argument("--no-slice", action="store_true")
 
@@ -282,6 +292,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--shell-wall-mm", type=float, default=None)
     p_asm.add_argument("--open-bottom", action="store_true", default=False)
     p_asm.add_argument("--no-build-volume-split", action="store_true")
+    p_asm.add_argument("--seam-mode", choices=["planar", "curved_valley", "auto"], default="planar", help="Organic concave-valley harmonic saddle seam mode vs planar")
     p_asm.add_argument("--no-step", action="store_true")
     p_asm.add_argument("--no-slice", action="store_true")
 
@@ -313,6 +324,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fd.add_argument("--no-ribs", action="store_true")
     p_fd.add_argument("--no-bosses", action="store_true")
     p_fd.add_argument("--no-snaps", action="store_true")
+    p_fd.add_argument("--overmold-grip", action="store_true", help="Synthesize 2K soft-touch TPE/TPU overmold grip pads & blind interlocks")
+    p_fd.add_argument("--overmold-depth-mm", type=float, default=0.9, help="2K overmold elastomer pocket recess depth in mm")
+    p_fd.add_argument("--overmold-material", choices=["TPE_65A", "TPU_85A", "TPV_70A"], default="TPE_65A", help="2K elastomer grade")
     p_fd.add_argument("--no-drawings", action="store_true")
     p_fd.add_argument("--no-step", action="store_true")
     p_fd.add_argument("--no-parametric", action="store_true")
@@ -406,10 +420,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("--blender-exe", type=str, default=None)
 
     # benchmark
-    p_bench = sub.add_parser("benchmark", help="Run synthetic, real, assembly, factory DFM, or high-complexity benchmarks")
+    p_bench = sub.add_parser("benchmark", help="Run synthetic, real, assembly, factory DFM, high-complexity, or organic benchmarks")
     p_bench.add_argument(
         "--suite",
-        choices=["synthetic", "real", "assembly", "factory", "high-complexity", "all"],
+        choices=["synthetic", "real", "assembly", "factory", "high-complexity", "organic", "all"],
         default="synthetic",
     )
     p_bench.add_argument("--out", type=Path, default=Path("benchmark_out"))
@@ -463,6 +477,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         if args.ignore_native_parts:
             overrides["use_native_parts"] = False
+        if args.nurbs_continuity is not None:
+            overrides["cad_nurbs_continuity"] = args.nurbs_continuity
+        if args.micro_detail is not None:
+            overrides["micro_detail_strength"] = args.micro_detail
+        if args.adaptive_wall:
+            overrides["adaptive_wall"] = True
+        if args.infill_lattice is not None:
+            overrides["infill_lattice"] = args.infill_lattice
+        if args.gyroid_period_mm is not None:
+            overrides["gyroid_period_mm"] = args.gyroid_period_mm
+        if args.gyroid_wall_mm is not None:
+            overrides["gyroid_wall_mm"] = args.gyroid_wall_mm
         if args.exports:
             overrides["exports"] = tuple(x.strip() for x in args.exports.split(",") if x.strip())
         if args.no_blender:
@@ -494,6 +520,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             generate_coupon=not args.no_coupon,
             run_slicer=not args.no_slice,
             prim_model=prim_model,
+            adaptive_wall=args.adaptive_wall,
+            infill_lattice=args.infill_lattice,
+            gyroid_period_mm=args.gyroid_period_mm,
+            gyroid_wall_mm=args.gyroid_wall_mm,
         )
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0
@@ -521,6 +551,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             run_slicer=not args.no_slice,
             export_step=not args.no_step,
             native_parts=native_canon,
+            seam_mode=args.seam_mode,
         )
         print(json.dumps(res.bom, indent=2, ensure_ascii=False))
         return 0
@@ -552,6 +583,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             prim_model=prim_model,
             pull_axis=args.pull_axis,
             projection_angle=args.projection,
+            enable_overmold=args.overmold_grip,
+            overmold_depth_mm=args.overmold_depth_mm,
+            overmold_material=args.overmold_material,
         )
         print(json.dumps(res.report, indent=2, ensure_ascii=False))
         return 0
@@ -714,6 +748,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             from benchmarks.high_complexity_suite import run_high_complexity_suite
 
             run_high_complexity_suite(args.out / "high_complexity")
+        if args.suite in ("organic", "all"):
+            from benchmarks.organic_surface_suite import run_organic_surface_suite
+
+            run_organic_surface_suite(args.out / "organic")
         return 0
 
     return 1

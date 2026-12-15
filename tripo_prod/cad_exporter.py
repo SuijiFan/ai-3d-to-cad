@@ -866,13 +866,267 @@ def _compute_shared_bezier_control_nets(
     return nets, crease_edges
 
 
+def _eval_bezier_surf_and_normal(P: np.ndarray, u: float, v: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Evaluate position and unit normal on a (4, 4, 3) bicubic Bezier patch at (u, v)."""
+    bu = np.array([(1.0 - u) ** 3, 3.0 * u * (1.0 - u) ** 2, 3.0 * (u**2) * (1.0 - u), u**3], dtype=np.float64)
+    bv = np.array([(1.0 - v) ** 3, 3.0 * v * (1.0 - v) ** 2, 3.0 * (v**2) * (1.0 - v), v**3], dtype=np.float64)
+    dbu = np.array(
+        [-3.0 * (1.0 - u) ** 2, 3.0 * (1.0 - u) * (1.0 - 3.0 * u), 3.0 * u * (2.0 - 3.0 * u), 3.0 * u**2],
+        dtype=np.float64,
+    )
+    dbv = np.array(
+        [-3.0 * (1.0 - v) ** 2, 3.0 * (1.0 - v) * (1.0 - 3.0 * v), 3.0 * v * (2.0 - 3.0 * v), 3.0 * v**2],
+        dtype=np.float64,
+    )
+    pos = np.einsum("i,j,ijk->k", bu, bv, P)
+    du = np.einsum("i,j,ijk->k", dbu, bv, P)
+    dv = np.einsum("i,j,ijk->k", bu, dbv, P)
+    cr = np.cross(du, dv)
+    cr_n = cr / max(float(np.linalg.norm(cr)), 1e-15)
+    return pos, cr_n
+
+
+def _compute_catmull_clark_subd_bezier_nets(
+    verts: np.ndarray,
+    normals: np.ndarray,
+    quads: np.ndarray,
+    sharp_deg: float = 32.0,
+    fit_iters: int = 4,
+) -> Tuple[List[np.ndarray], Dict[str, Any]]:
+    """Compute Catmull-Clark limit-fitted (4,4,3) bicubic Bezier nets (G2 regular, G1 star, C0 crease)."""
+    v_orig = np.asarray(verts, dtype=np.float64)
+    n_arr = np.asarray(normals, dtype=np.float64)
+    n_arr = np.divide(n_arr, np.maximum(np.linalg.norm(n_arr, axis=1, keepdims=True), 1e-12))
+    q_arr = np.asarray(quads, dtype=np.int64)
+    n_v = len(v_orig)
+    n_q = len(q_arr)
+
+    q_norms = np.zeros((n_q, 3), dtype=np.float64)
+    q_areas = np.zeros(n_q, dtype=np.float64)
+    edge_quads: Dict[Tuple[int, int], List[int]] = {}
+    v_star: List[List[Tuple[int, int]]] = [[] for _ in range(n_v)]
+    edge_lens: List[float] = []
+
+    for qi, (a, b, c, d) in enumerate(q_arr):
+        cr = np.cross(v_orig[c] - v_orig[a], v_orig[d] - v_orig[b])
+        clen = float(np.linalg.norm(cr))
+        q_areas[qi] = 0.5 * clen
+        q_norms[qi] = (cr / clen) if clen > 1e-12 else n_arr[a]
+        vs = (int(a), int(b), int(c), int(d))
+        for ci, vid in enumerate(vs):
+            v_star[vid].append((qi, ci))
+        for u_e, v_e in ((a, b), (b, c), (c, d), (d, a)):
+            lo, hi = (int(u_e), int(v_e)) if u_e < v_e else (int(v_e), int(u_e))
+            edge_quads.setdefault((lo, hi), []).append(qi)
+            edge_lens.append(float(np.linalg.norm(v_orig[hi] - v_orig[lo])))
+
+    l_bar = float(np.mean(edge_lens)) if edge_lens else 1.0
+    cos_crease = float(np.cos(np.radians(sharp_deg)))
+
+    sharp_edges: set = set()
+    crease_vert = np.zeros(n_v, dtype=bool)
+    for key, q_inc in edge_quads.items():
+        is_sh = len(q_inc) != 2 or float(np.dot(q_norms[q_inc[0]], q_norms[q_inc[1]])) < cos_crease
+        if is_sh:
+            sharp_edges.add(key)
+            crease_vert[key[0]] = True
+            crease_vert[key[1]] = True
+
+    def _eval_interior_pts(V_cage: np.ndarray) -> np.ndarray:
+        I_out = np.zeros((n_q, 4, 3), dtype=np.float64)
+        p0 = V_cage[q_arr[:, 0]]
+        p1 = V_cage[q_arr[:, 1]]
+        p2 = V_cage[q_arr[:, 2]]
+        p3 = V_cage[q_arr[:, 3]]
+        I_out[:, 0, :] = (4.0 * p0 + 2.0 * p1 + p2 + 2.0 * p3) / 9.0
+        I_out[:, 1, :] = (4.0 * p1 + 2.0 * p2 + p3 + 2.0 * p0) / 9.0
+        I_out[:, 2, :] = (4.0 * p2 + 2.0 * p3 + p0 + 2.0 * p1) / 9.0
+        I_out[:, 3, :] = (4.0 * p3 + 2.0 * p0 + p1 + 2.0 * p2) / 9.0
+        return I_out
+
+    # Zero-shrinkage limit-surface quasi-interpolation over smooth cage vertices
+    V = v_orig.copy()
+    max_step = 0.35 * max(l_bar, 1e-6)
+    for _ in range(max(0, int(fit_iters))):
+        I_tmp = _eval_interior_pts(V)
+        V_next = V.copy()
+        for vid in range(n_v):
+            if crease_vert[vid] or len(v_star[vid]) < 3:
+                continue
+            lim_v = np.mean([I_tmp[qi, ci] for qi, ci in v_star[vid]], axis=0)
+            cand = V[vid] + 0.92 * (v_orig[vid] - lim_v)
+            delta = cand - v_orig[vid]
+            dn = float(np.linalg.norm(delta))
+            if dn > max_step:
+                cand = v_orig[vid] + (max_step / dn) * delta
+            V_next[vid] = cand
+        V = V_next
+
+    I_pts = _eval_interior_pts(V)
+
+    # Project extraordinary smooth stars (valence != 4) onto common vertex tangent plane for G1 continuity
+    extraordinary_count = 0
+    max_star_planarity = 0.0
+    for vid in range(n_v):
+        star = v_star[vid]
+        if crease_vert[vid] or len(star) < 3 or len(star) == 4:
+            continue
+        extraordinary_count += 1
+        star_pts = np.asarray([I_pts[qi, ci] for qi, ci in star], dtype=np.float64)
+        c0 = np.mean(star_pts, axis=0)
+        nv = np.zeros(3, dtype=np.float64)
+        for qi, _ in star:
+            nv += q_norms[qi] * max(q_areas[qi], 1e-9)
+        nlen = float(np.linalg.norm(nv))
+        nv = (nv / nlen) if nlen > 1e-12 else n_arr[vid]
+        for qi, ci in star:
+            d_pt = I_pts[qi, ci] - c0
+            proj_h = float(np.dot(d_pt, nv))
+            max_star_planarity = max(max_star_planarity, abs(proj_h))
+            I_pts[qi, ci] = I_pts[qi, ci] - proj_h * nv
+
+    # Limit corner vertices C[v]
+    C = v_orig.copy()
+    for vid in range(n_v):
+        if (not crease_vert[vid]) and len(v_star[vid]) >= 3:
+            C[vid] = np.mean([I_pts[qi, ci] for qi, ci in v_star[vid]], axis=0)
+
+    # Helper: locate corner index (0..3) of vertex vid inside quad qi
+    def _corner_of(qi: int, vid: int) -> int:
+        row = q_arr[qi]
+        for c_i in range(4):
+            if int(row[c_i]) == vid:
+                return c_i
+        return 0
+
+    edge_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+
+    def get_subd_edge(u_v: int, v_v: int) -> Tuple[np.ndarray, np.ndarray]:
+        u_i, v_i = int(u_v), int(v_v)
+        lo, hi = (u_i, v_i) if u_i < v_i else (v_i, u_i)
+        key = (lo, hi)
+        if key not in edge_cache:
+            q_inc = edge_quads.get(key, [])
+            if key in sharp_edges or len(q_inc) != 2:
+                d_vec = C[hi] - C[lo]
+                c_lo = C[lo] + d_vec / 3.0
+                c_hi = C[hi] - d_vec / 3.0
+            else:
+                qA, qB = q_inc[0], q_inc[1]
+                d_vec = C[hi] - C[lo]
+                if not crease_vert[lo]:
+                    c_lo = 0.5 * (I_pts[qA, _corner_of(qA, lo)] + I_pts[qB, _corner_of(qB, lo)])
+                else:
+                    t_lo = d_vec - np.dot(d_vec, n_arr[lo]) * n_arr[lo]
+                    c_lo = C[lo] + t_lo / 3.0
+                if not crease_vert[hi]:
+                    c_hi = 0.5 * (I_pts[qA, _corner_of(qA, hi)] + I_pts[qB, _corner_of(qB, hi)])
+                else:
+                    t_hi = d_vec - np.dot(d_vec, n_arr[hi]) * n_arr[hi]
+                    c_hi = C[hi] - t_hi / 3.0
+            edge_cache[key] = (c_lo, c_hi)
+        c_lo, c_hi = edge_cache[key]
+        return (c_lo, c_hi) if u_i == lo else (c_hi, c_lo)
+
+    nets: List[np.ndarray] = []
+    regular_quads = 0
+    for qi, (i0, i1, i2, i3) in enumerate(q_arr):
+        P = np.zeros((4, 4, 3), dtype=np.float64)
+        P[0, 0], P[3, 0], P[3, 3], P[0, 3] = C[i0], C[i1], C[i2], C[i3]
+        P[1, 0], P[2, 0] = get_subd_edge(i0, i1)
+        P[3, 1], P[3, 2] = get_subd_edge(i1, i2)
+        P[1, 3], P[2, 3] = get_subd_edge(i3, i2)
+        P[0, 1], P[0, 2] = get_subd_edge(i0, i3)
+
+        has_crease = bool(crease_vert[i0] or crease_vert[i1] or crease_vert[i2] or crease_vert[i3])
+        if not has_crease:
+            P[1, 1] = I_pts[qi, 0]
+            P[2, 1] = I_pts[qi, 1]
+            P[2, 2] = I_pts[qi, 2]
+            P[1, 2] = I_pts[qi, 3]
+            if all(len(v_star[int(vx)]) == 4 for vx in (i0, i1, i2, i3)):
+                regular_quads += 1
+        else:
+            for iu in (1, 2):
+                au = iu / 3.0
+                for iv in (1, 2):
+                    av = iv / 3.0
+                    lu = (1.0 - au) * P[0, iv] + au * P[3, iv]
+                    lv = (1.0 - av) * P[iu, 0] + av * P[iu, 3]
+                    bi = (
+                        (1.0 - au) * (1.0 - av) * P[0, 0]
+                        + au * (1.0 - av) * P[3, 0]
+                        + (1.0 - au) * av * P[0, 3]
+                        + au * av * P[3, 3]
+                    )
+                    P[iu, iv] = lu + lv - bi
+        nets.append(P)
+
+    audit = audit_bezier_patch_continuity(nets, q_arr, sharp_deg=sharp_deg)
+    info = {
+        "regular_g2_quads": int(regular_quads),
+        "g2_regular_quad_pct": round(100.0 * regular_quads / max(n_q, 1), 2),
+        "extraordinary_vertices": int(extraordinary_count),
+        "crease_bezier_edges": int(len(sharp_edges)),
+        "pre_proj_star_planarity_mm": round(float(max_star_planarity), 5),
+        **audit,
+    }
+    return nets, info
+
+
+def audit_bezier_patch_continuity(
+    nets: List[np.ndarray],
+    quads: np.ndarray,
+    sharp_deg: float = 32.0,
+) -> Dict[str, float]:
+    """Measure max C0 seam gap and cross-edge normal jump across non-crease shared Bezier edges."""
+    q_arr = np.asarray(quads, dtype=np.int64)
+    edge_refs: Dict[Tuple[int, int], List[Tuple[int, Tuple[float, float]]]] = {}
+    q_center_norms: List[np.ndarray] = []
+
+    for qi, (i0, i1, i2, i3) in enumerate(q_arr):
+        _, nc = _eval_bezier_surf_and_normal(nets[qi], 0.5, 0.5)
+        q_center_norms.append(nc)
+        # Map each quad edge to its UV midpoint on this Bezier patch
+        edge_uvs = (
+            ((int(i0), int(i1)), (0.5, 0.0)),
+            ((int(i1), int(i2)), (1.0, 0.5)),
+            ((int(i2), int(i3)), (0.5, 1.0)),
+            ((int(i3), int(i0)), (0.0, 0.5)),
+        )
+        for (u_e, v_e), uv_mid in edge_uvs:
+            key = (u_e, v_e) if u_e < v_e else (v_e, u_e)
+            edge_refs.setdefault(key, []).append((qi, uv_mid))
+
+    cos_sharp = float(np.cos(np.radians(sharp_deg)))
+    max_gap = 0.0
+    ang_jumps: List[float] = []
+    for refs in edge_refs.values():
+        if len(refs) != 2:
+            continue
+        (qA, uvA), (qB, uvB) = refs
+        posA, nA = _eval_bezier_surf_and_normal(nets[qA], uvA[0], uvA[1])
+        posB, nB = _eval_bezier_surf_and_normal(nets[qB], uvB[0], uvB[1])
+        max_gap = max(max_gap, float(np.linalg.norm(posA - posB)))
+        if float(np.dot(q_center_norms[qA], q_center_norms[qB])) >= cos_sharp:
+            dot_n = float(np.clip(abs(np.dot(nA, nB)), 0.0, 1.0))
+            ang_jumps.append(float(np.degrees(np.arccos(dot_n))))
+
+    return {
+        "max_c0_seam_gap_mm": round(float(max_gap), 6),
+        "mean_cross_edge_normal_deg": round(float(np.mean(ang_jumps)) if ang_jumps else 0.0, 4),
+        "p95_cross_edge_normal_deg": round(float(np.percentile(ang_jumps, 95)) if ang_jumps else 0.0, 4),
+        "smooth_shared_edges_checked": int(len(ang_jumps)),
+    }
+
+
 def _try_build_pn_quad_nurbs_solid(
     mesh: trimesh.Trimesh,
     out_step: Path,
     diag: float,
     config: OptimizationConfig,
 ) -> Optional[Dict[str, Any]]:
-    """Tier C: Watertight PN-Quad bicubic Bezier NURBS closed solid via Blender Quadriflow + Shrinkwrap."""
+    """Tier C: Watertight G2 Catmull-Clark SubD or PN-Quad bicubic Bezier NURBS closed solid."""
     if not (config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists()):
         return None
 
@@ -915,57 +1169,72 @@ def _try_build_pn_quad_nurbs_solid(
     if len(verts) < 8 or len(quads) < 24:
         return None
 
-    nets, crease_edges = _compute_shared_bezier_control_nets(verts, normals, quads, sharp_deg=32.0)
-    bz_faces: List[Any] = []
-    for P in nets:
-        arr = TColgp_Array2OfPnt(1, 4, 1, 4)
-        for iu in range(4):
-            for iv in range(4):
-                pt = P[iu, iv]
-                arr.SetValue(iu + 1, iv + 1, gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
-        try:
-            bz = Geom_BezierSurface(arr)
-            fb = BRepBuilderAPI_MakeFace(bz, 1e-5)
-            if fb.IsDone():
-                bz_faces.append(fb.Face())
-        except Exception:
+    mode_order = ["g2_subd", "c0_pn"] if getattr(config, "cad_nurbs_continuity", "g2_subd") == "g2_subd" else ["c0_pn"]
+    for c_mode in mode_order:
+        if c_mode == "g2_subd":
+            nets, cont_info = _compute_catmull_clark_subd_bezier_nets(verts, normals, quads, sharp_deg=32.0)
+            cont_label = "g2_catmull_clark_subd"
+        else:
+            nets, ce_cnt = _compute_shared_bezier_control_nets(verts, normals, quads, sharp_deg=32.0)
+            cont_info = {
+                "crease_bezier_edges": int(ce_cnt),
+                **audit_bezier_patch_continuity(nets, quads, sharp_deg=32.0),
+            }
+            cont_label = "c0_pn_quad"
+
+        bz_faces: List[Any] = []
+        for P in nets:
+            arr = TColgp_Array2OfPnt(1, 4, 1, 4)
+            for iu in range(4):
+                for iv in range(4):
+                    pt = P[iu, iv]
+                    arr.SetValue(iu + 1, iv + 1, gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
+            try:
+                bz = Geom_BezierSurface(arr)
+                fb = BRepBuilderAPI_MakeFace(bz, 1e-5)
+                if fb.IsDone():
+                    bz_faces.append(fb.Face())
+            except Exception:
+                continue
+
+        if len(bz_faces) < int(0.95 * len(quads)):
             continue
 
-    if len(bz_faces) < int(0.95 * len(quads)):
-        return None
+        cand_shape, is_closed = _sew_and_solidify(bz_faces, tol=0.05, unify=False)
+        if cand_shape is None:
+            continue
 
-    cand_shape, is_closed = _sew_and_solidify(bz_faces, tol=0.05, unify=False)
-    if cand_shape is None:
-        return None
+        w = STEPControl_Writer()
+        w.Transfer(cand_shape, STEPControl_AsIs)
+        ws = w.Write(str(out_step))
+        if ws != 1 or not out_step.exists():
+            continue
 
-    w = STEPControl_Writer()
-    w.Transfer(cand_shape, STEPControl_AsIs)
-    ws = w.Write(str(out_step))
-    if ws != 1 or not out_step.exists():
-        return None
+        rt = _verify_step_roundtrip(out_step, mesh)
+        if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.015 * diag:
+            continue
 
-    rt = _verify_step_roundtrip(out_step, mesh)
-    if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.015 * diag:
-        return None
+        return {
+            "write_ok": True,
+            "cad_tier": "pn_quad_nurbs",
+            "nurbs_continuity": cont_label,
+            "is_closed_solid": bool(is_closed),
+            "analytical_patches_built": 0,
+            "analytical_patches_fallback": 0,
+            "analytical_area_pct": 0.0,
+            "nurbs_quad_area_pct": 100.0,
+            "facet_area_pct": 0.0,
+            "nurbs_quad_stats": {
+                **qmeta,
+                "mesh_genus": int(genus),
+                "sharp_edge_ratio": round(float(sharp_ratio), 4),
+                "target_quads_requested": int(target_quads),
+                **cont_info,
+            },
+            **rt,
+        }
 
-    return {
-        "write_ok": True,
-        "cad_tier": "pn_quad_nurbs",
-        "is_closed_solid": bool(is_closed),
-        "analytical_patches_built": 0,
-        "analytical_patches_fallback": 0,
-        "analytical_area_pct": 0.0,
-        "nurbs_quad_area_pct": 100.0,
-        "facet_area_pct": 0.0,
-        "nurbs_quad_stats": {
-            **qmeta,
-            "mesh_genus": int(genus),
-            "sharp_edge_ratio": round(float(sharp_ratio), 4),
-            "target_quads_requested": int(target_quads),
-            "crease_bezier_edges": int(crease_edges),
-        },
-        **rt,
-    }
+    return None
 
 
 def export_hybrid_step(

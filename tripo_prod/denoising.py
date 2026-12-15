@@ -96,6 +96,69 @@ def _compute_guidance_normals(
     return np.divide(guidance, np.maximum(g_len, 1e-15))
 
 
+def _compute_vertex_normals(v_count: int, f: np.ndarray, normals: np.ndarray, areas: np.ndarray) -> np.ndarray:
+    """Compute area-weighted unit vertex normals."""
+    flat_v = f.ravel()
+    flat_f = np.repeat(np.arange(len(f), dtype=np.int64), 3)
+    acc = np.zeros((v_count, 3), dtype=np.float64)
+    np.add.at(acc, flat_v, normals[flat_f] * areas[flat_f, None])
+    nlen = np.linalg.norm(acc, axis=1, keepdims=True)
+    return np.divide(acc, np.maximum(nlen, 1e-15))
+
+
+def _compute_fading_ridge_protection(
+    v_count: int,
+    f: np.ndarray,
+    adj: np.ndarray,
+    normals: np.ndarray,
+    areas: np.ndarray,
+    crease_angle_deg: float,
+) -> np.ndarray:
+    """Detect coherent fading character ridges/valleys via vertex-star normal covariance anisotropy."""
+    if v_count == 0 or len(f) == 0 or len(adj) == 0:
+        return np.zeros(v_count, dtype=np.float64)
+
+    flat_v = f.ravel()
+    flat_f = np.repeat(np.arange(len(f), dtype=np.int64), 3)
+    w_outer = areas[:, None, None] * (normals[:, :, None] * normals[:, None, :])
+    cov_v = np.zeros((v_count, 3, 3), dtype=np.float64)
+    w_sum = np.zeros(v_count, dtype=np.float64)
+    np.add.at(cov_v, flat_v, w_outer[flat_f])
+    np.add.at(w_sum, flat_v, areas[flat_f])
+    cov_v /= np.maximum(w_sum[:, None, None], 1e-15)
+
+    eigvals = np.linalg.eigvalsh(cov_v)  # ascending l0 <= l1 <= l2
+    l0 = np.maximum(eigvals[:, 0], 0.0)
+    l1 = np.maximum(eigvals[:, 1], 0.0)
+    aniso = (l1 - l0) / np.maximum(l1 + l0, 1e-6)
+    curv = np.sqrt(l1)
+    raw_score = np.clip((aniso - 0.50) / 0.35, 0.0, 1.0) * np.clip((curv - 0.045) / 0.14, 0.0, 1.0)
+
+    # Seed only coherent ridge/valley chains and propagate through anisotropic neighborhood rings
+    dots = np.clip(np.einsum("ij,ij->i", normals[adj[:, 0]], normals[adj[:, 1]]), -1.0, 1.0)
+    ang = np.degrees(np.arccos(dots))
+    seed_mask = ang >= max(9.0, 0.35 * float(crease_angle_deg))
+    seed_v = np.zeros(v_count, dtype=bool)
+    if np.any(seed_mask):
+        f0 = f[adj[seed_mask, 0]]
+        f1 = f[adj[seed_mask, 1]]
+        for col in range(3):
+            vc = f0[:, col]
+            in_f1 = (vc[:, None] == f1).any(axis=1)
+            seed_v[vc[in_f1]] = True
+    seed_v &= (aniso >= 0.48) & (curv >= 0.04)
+
+    chain = seed_v.copy()
+    if np.any(chain):
+        for _ in range(3):
+            tri_hit = chain[f].any(axis=1)
+            grow = np.zeros(v_count, dtype=bool)
+            grow[f[tri_hit].ravel()] = True
+            chain |= grow & (aniso >= 0.45)
+
+    return np.where(chain, raw_score, 0.0)
+
+
 def _compute_organic_vertex_weights(
     v_count: int,
     f: np.ndarray,
@@ -103,10 +166,13 @@ def _compute_organic_vertex_weights(
     normals: np.ndarray,
     crease_angle_deg: float,
     mode: str,
-) -> np.ndarray:
-    """Compute per-vertex weight in [0, 1] for selective Taubin smoothing on organic areas."""
+    areas: Optional[np.ndarray] = None,
+    preserve_fading_ridges: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute per-vertex Taubin weights in [0, 1] and fading-ridge protection mask."""
     if mode == "hard-surface":
-        return np.zeros(v_count, dtype=np.float64)
+        zeros = np.zeros(v_count, dtype=np.float64)
+        return zeros, zeros
 
     # Mark vertices on or within 1 ring of detected sharp creases as weight=0
     crease_v = np.zeros(v_count, dtype=bool)
@@ -141,8 +207,14 @@ def _compute_organic_vertex_weights(
     w = np.clip((coh - 0.82) / 0.14, 0.0, 1.0)
     if mode == "organic":
         w = np.maximum(w, 0.75)
+
+    ridge_prot = np.zeros(v_count, dtype=np.float64)
+    if preserve_fading_ridges and areas is not None:
+        ridge_prot = _compute_fading_ridge_protection(v_count, f, adj, normals, areas, crease_angle_deg)
+        w = w * (1.0 - 0.88 * ridge_prot)
+
     w[crease_v] = 0.0
-    return w
+    return w, ridge_prot
 
 
 def _taubin_selective(
@@ -263,6 +335,16 @@ def denoise_hybrid(
     centroids, normals, areas = _compute_face_geometry(v0, f)
     orig_normals = normals.copy()
 
+    # Optional dual-band micro-detail extraction before filtering (high-frequency relief scalar)
+    micro_strength = float(np.clip(getattr(config, "micro_detail_strength", 0.0), 0.0, 1.0))
+    hf_scalar: Optional[np.ndarray] = None
+    if micro_strength > 1e-6 and len(edges) > 0:
+        vn0 = _compute_vertex_normals(len(v0), f, normals, areas)
+        v_umb = _taubin_selective(v0, edges, np.ones(len(v0), dtype=np.float64), iters=2, lam=0.45, mu=0.0)
+        hf_raw = np.einsum("ij,ij->i", v0 - v_umb, vn0)
+        p99_lim = max(float(np.percentile(np.abs(hf_raw), 99)), 1e-6)
+        hf_scalar = np.clip(hf_raw, -p99_lim, p99_lim)
+
     # 1. Guided + Bilateral Normal Filtering (vectorized or chunked when >4M pairs)
     n_filt = normals.copy()
     inv_2ss = 1.0 / (2.0 * sigma_s * sigma_s)
@@ -326,10 +408,19 @@ def denoise_hybrid(
         v = v_cand
 
     # 3. Selective Organic Taubin Smoothing (shrinkage-free ripple removal on smooth A-surfaces)
+    ridge_prot = np.zeros(len(v), dtype=np.float64)
+    preserve_ridges = bool(getattr(config, "preserve_fading_ridges", True))
     if taubin_iters > 0:
-        _, n_post, _ = _compute_face_geometry(v, f)
-        org_w = _compute_organic_vertex_weights(
-            len(v), f, adj, n_post, crease_angle_deg=config.crease_angle_deg, mode=resolved_mode
+        _, n_post, a_post = _compute_face_geometry(v, f)
+        org_w, ridge_prot = _compute_organic_vertex_weights(
+            len(v),
+            f,
+            adj,
+            n_post,
+            crease_angle_deg=config.crease_angle_deg,
+            mode=resolved_mode,
+            areas=a_post,
+            preserve_fading_ridges=preserve_ridges,
         )
         if mob is not None:
             org_w = org_w * mob
@@ -340,6 +431,19 @@ def denoise_hybrid(
             bad_verts = np.unique(f[bad_faces].ravel())
             v_taubin[bad_verts] = v[bad_verts]
         v = v_taubin
+
+    # 4. Dual-band high-frequency micro-detail re-injection (optional sculpt skin/scales preservation)
+    if hf_scalar is not None and micro_strength > 1e-6:
+        _, n_sm, a_sm = _compute_face_geometry(v, f)
+        vn_sm = _compute_vertex_normals(len(v), f, n_sm, a_sm)
+        eff_mob = mob if mob is not None else np.ones(len(v), dtype=np.float64)
+        v_det = v + (micro_strength * eff_mob * hf_scalar)[:, None] * vn_sm
+        _, n_det, a_det = _compute_face_geometry(v_det, f)
+        bad_d = (np.einsum("ij,ij->i", n_det, orig_normals) < 0.05) | (a_det <= 1e-14)
+        if np.any(bad_d):
+            bad_vd = np.unique(f[bad_d].ravel())
+            v_det[bad_vd] = v[bad_vd]
+        v = v_det
 
     out = trimesh.Trimesh(vertices=v, faces=f, process=False)
     out.fix_normals()
@@ -367,6 +471,8 @@ def denoise_hybrid(
         "p2_lowpoly_guard": bool(p2_guard),
         "chunked_bilateral": bool(use_chunked),
         "seam_locked_vertices": int(np.sum(mob <= 1e-6)) if mob is not None else 0,
+        "fading_ridge_protected_vertices": int(np.sum(ridge_prot > 0.20)),
+        "micro_detail_strength": micro_strength,
     }
     return out, meta
 

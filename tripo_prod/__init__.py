@@ -1,6 +1,7 @@
 """tripo_prod: Production-grade Tripo 3D product model, 3D printing, DFA assembly & factory DFM engine."""
 
 from .blender_backend import run_blender_workbench_4views
+from .cad_exporter import audit_bezier_patch_continuity
 from .assembly import (
     AssemblyPart,
     AssemblyResult,
@@ -13,7 +14,7 @@ from .assembly import (
 )
 from .config import OptimizationConfig, get_preset_config
 from .denoising import denoise_parts_seam_locked
-from .engineering import prune_trapped_internal_cavities
+from .engineering import prune_trapped_internal_cavities, shell_mesh_organic_sdf
 from .draft_mold import (
     DraftAudit,
     DraftEnvelopeGrid,
@@ -26,6 +27,12 @@ from .drawing_2d import generate_engineering_drawing
 from .factory_pipeline import FactoryDFMResult, run_factory_dfm_pipeline
 from .injection_dfm import SDFVolumeCache, build_sdf_volume_cache, compute_snap_fit_mechanics
 from .mold_profiles import INJECTION_MATERIALS, InjectionMaterial, get_injection_material
+from .overmolding import (
+    ElastomerMaterial,
+    OVERMOLD_ELASTOMERS,
+    get_overmold_elastomer,
+    synthesize_2k_overmold_grip,
+)
 from .packaging import InternalComponent, PackagingSpec, PortCutout, audit_packaging, auto_generate_packaging_spec, transform_packaging_spec
 from .parametric_export import export_parametric_cad_script
 from .parting_line import PartingSurface, apply_reveal_groove, extract_parting_surface, split_along_parting_surface
@@ -106,6 +113,12 @@ __all__ = [
     "plan_assembly_sequence",
     "split_solid_localized",
     "prune_trapped_internal_cavities",
+    "shell_mesh_organic_sdf",
+    "audit_bezier_patch_continuity",
+    "ElastomerMaterial",
+    "OVERMOLD_ELASTOMERS",
+    "get_overmold_elastomer",
+    "synthesize_2k_overmold_grip",
     "denoise_parts_seam_locked",
 ]
-__version__ = "0.7.0"
+__version__ = "0.8.0"

@@ -55,6 +55,7 @@ from .packaging import (
     save_packaging_spec,
     transform_packaging_spec,
 )
+from .overmolding import OVERMOLD_ELASTOMERS, synthesize_2k_overmold_grip
 from .parametric_export import build_revolved_ocp_halves, export_parametric_cad_script
 from .parting_line import (
     PartingSurface,
@@ -258,12 +259,17 @@ def _render_factory_qa(
         f"    Snap-Fits={inj['snaps'].get('snaps_placed', 0)} (Free={inj['snaps'].get('free_beam_verified', False)}, Strain={inj['snaps'].get('mechanics', {}).get('bending_strain_pct', 0.0):.2f}% / SF={inj['snaps'].get('mechanics', {}).get('safety_factor', 0.0):.2f})",
         f"[#3 Packaging] Components={pa.get('component_count', 0)} | Collision={pa.get('max_hard_collision_mm3', 0.0):.4f} mm³",
         f"    Standoffs={inj.get('packaging_features', {}).get('standoffs_built', 0)} | Ports={len(inj.get('packaging_features', {}).get('ports_cut', []))}",
-        f"[#5 Parting] Mode={parting.mode} (ΔZ={2*parting.z_amplitude_mm:.2f} mm) | Lip-Groove={lip_ok} | Reveal={report['parting']['reveal'].get('style', 'none')}",
+        f"[#5 Parting] Mode={parting.mode} (ΔZ={2*parting.z_amplitude_mm:.2f} mm) | Lip-Groove={lip_ok} | Reveal={report['parting']['reveal'].get('style', 'none')}"
+        + (
+            f" | 2K={report['overmolding'].get('elastomer')}({report['overmolding'].get('pads_count', 0)}p)"
+            if report.get("overmolding", {}).get("overmolding_applied")
+            else ""
+        ),
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v0.7.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v0.8.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v0.7.0)", fontsize=10.5, fontweight="bold")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v0.8.0)", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -295,6 +301,9 @@ def run_factory_dfm_pipeline(
     prim_model: Optional[PrimitiveModel] = None,
     pull_axis: Union[str, Tuple[float, float, float], List[float]] = "z",
     projection_angle: str = "third_angle",
+    enable_overmold: bool = False,
+    overmold_depth_mm: float = 0.9,
+    overmold_material: str = "TPE_65A",
 ) -> FactoryDFMResult:
     """Run complete v0.5 Factory DFM pipeline: Dual-Cone Core, Swept Lip-Groove, SDF Cache, Free-Beam Snaps & JIS/ISO Drawings."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -543,11 +552,33 @@ def run_factory_dfm_pipeline(
     upper_man = u_comps[0]
     lower_man = l_comps[0]
 
+    # F5.5: Stage 5E 2K Soft-Touch TPE/TPU Overmolding Grip Synthesis
+    overmold_parts: List[Tuple[str, trimesh.Trimesh]] = []
+    overmold_meta: Dict[str, Any] = {"overmolding_applied": False}
+    if enable_overmold:
+        upper_man, lower_man, om_mans, overmold_meta = synthesize_2k_overmold_grip(
+            upper_man=upper_man,
+            lower_man=lower_man,
+            full_shell_man=shell_man,
+            outer_skin_mesh=skin_mesh,
+            parting=parting,
+            wall_mm=wall,
+            overmold_depth_mm=overmold_depth_mm,
+            elastomer_name=overmold_material,
+            sdf_cache=sdf_cache,
+            draft_envelope=draft_env,
+            port_keepout_man=port_keepout_man,
+        )
+        for om_name, om_man in om_mans:
+            overmold_parts.append((om_name, from_manifold(om_man)))
+
     upper_mesh = from_manifold(upper_man)
     lower_mesh = from_manifold(lower_man)
 
     # F6: Quantitative Verification & Post-Feature Draft / Slider Audit
     shell_ov = float((upper_man ^ lower_man).volume())
+    om_collision_mm3 = float(overmold_meta.get("max_tpe_collision_mm3", 0.0)) if overmold_meta.get("overmolding_applied") else 0.0
+    max_total_collision = max(shell_ov, om_collision_mm3)
     pack_audit = (
         audit_packaging({"Upper_Housing": upper_man, "Lower_Housing": lower_man}, spec)
         if spec is not None
@@ -568,6 +599,10 @@ def run_factory_dfm_pipeline(
     lower_mesh.export(str(lo_stl))
     files["upper_stl"] = str(up_stl)
     files["lower_stl"] = str(lo_stl)
+    for om_name, om_mesh in overmold_parts:
+        om_stl = parts_dir / f"{om_name}.stl"
+        om_mesh.export(str(om_stl))
+        files[f"overmold_{om_name.lower()}_stl"] = str(om_stl)
 
     comp_meshes: List[Tuple[str, trimesh.Trimesh]] = []
     if spec is not None:
@@ -596,6 +631,9 @@ def run_factory_dfm_pipeline(
     for cname, cm in comp_meshes:
         _add_glb(sc_assm, cm, [30, 184, 112, 180], 0.0, f"Comp_{cname}")
         _add_glb(sc_exp, cm, [30, 184, 112, 255], 0.0, f"Comp_{cname}")
+    for om_name, om_mesh in overmold_parts:
+        _add_glb(sc_assm, om_mesh, [55, 65, 81, 255], 0.0, om_name)
+        _add_glb(sc_exp, om_mesh, [55, 65, 81, 255], 0.15 * exp_shift, om_name)
 
     glb_a = out_dir / "factory_assembled.glb"
     glb_e = out_dir / "factory_exploded.glb"
@@ -644,7 +682,14 @@ def run_factory_dfm_pipeline(
     if export_step:
         step_path = out_dir / f"{stem}_factory_dfm.step"
         asm = cq.Assembly(name=stem)
-        use_rev_step = ocp_upper is not None and ocp_lower is not None and not enable_ribs and not enable_bosses and not enable_snaps
+        use_rev_step = (
+            ocp_upper is not None
+            and ocp_lower is not None
+            and not enable_ribs
+            and not enable_bosses
+            and not enable_snaps
+            and not overmold_parts
+        )
         if use_rev_step:
             asm.add(cq.Shape(ocp_upper), name="Upper_Housing", color=cq.Color(0.20, 0.48, 0.82, 1.0))
             asm.add(cq.Shape(ocp_lower), name="Lower_Housing", color=cq.Color(0.84, 0.50, 0.18, 1.0))
@@ -660,6 +705,10 @@ def run_factory_dfm_pipeline(
             sol_c = _mesh_to_ocp_solid(cm, max_tris=900)
             if sol_c is not None:
                 asm.add(cq.Shape(sol_c), name=f"Comp_{cname}", color=cq.Color(0.12, 0.72, 0.44, 0.85))
+        for om_name, om_mesh in overmold_parts:
+            sol_om = _mesh_to_ocp_solid(om_mesh, max_tris=1200)
+            if sol_om is not None:
+                asm.add(cq.Shape(sol_om), name=om_name, color=cq.Color(0.22, 0.25, 0.32, 1.0))
         asm.export(str(step_path), exportType="STEP")
         files["step"] = str(step_path)
 
@@ -723,13 +772,16 @@ def run_factory_dfm_pipeline(
         files["drawing_lower_pdf"] = d_lo["pdf"]
         files["drawing_lower_dxf"] = d_lo["dxf"]
 
+    all_om_watertight = all(om.is_watertight for _, om in overmold_parts) if overmold_parts else True
     verification = {
-        "all_watertight": bool(upper_mesh.is_watertight and lower_mesh.is_watertight),
+        "all_watertight": bool(upper_mesh.is_watertight and lower_mesh.is_watertight and all_om_watertight),
         "all_single_component": bool(len(upper_man.decompose()) == 1 and len(lower_man.decompose()) == 1),
-        "max_collision_mm3": round(shell_ov, 6),
-        "collision_free": bool(shell_ov < 0.05),
+        "max_collision_mm3": round(max_total_collision, 6),
+        "collision_free": bool(max_total_collision < 0.05),
         "packaging_collision_free": bool(pack_audit.get("all_hard_collision_free", True)),
         "has_hollow_cavity": has_hollow_cavity,
+        "overmold_pads": len(overmold_parts),
+        "overmold_collision_free": bool(om_collision_mm3 < 0.05),
         "step_valid": step_valid,
         "step_solids": step_solids,
         "drawings_count": len(drawing_files),
@@ -752,7 +804,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "0.7.0",
+        "version": "0.8.0",
         "material": {
             "name": material.name,
             "display_name": material.display_name,
@@ -770,6 +822,7 @@ def run_factory_dfm_pipeline(
         "parting": parting_summary,
         "packaging_audit": pack_audit,
         "injection_dfm": inj_summary,
+        "overmolding": overmold_meta,
         "parametric_cad": parametric_meta,
         "drawings_2d": drawing_files,
         "verification": verification,
@@ -793,7 +846,7 @@ def run_factory_dfm_pipeline(
     files["report_json"] = str(rep_json)
 
     md_lines = [
-        f"# Factory DFM Engineering Report (`{stem}` — v0.7.0)",
+        f"# Factory DFM Engineering Report (`{stem}` — v0.8.0)",
         "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",
@@ -803,6 +856,11 @@ def run_factory_dfm_pipeline(
         f"- **#2 Injection DFM**: Ribs `{inj_summary['ribs_total_added']}` (`t/wall={inj_summary['rib_wall_ratio']}`, coring `{ribs_lower_meta.get('intersection_coring_nodes', 0)}`), Bosses `{boss_meta.get('bosses_placed', 0)}`, Snap-Fits `{snap_meta.get('snaps_placed', 0)}` (free_beam=`{snap_meta.get('free_beam_verified', False)}`, strain `{snap_meta.get('mechanics', {}).get('bending_strain_pct', 0.0)}%`, SF `{snap_meta.get('mechanics', {}).get('safety_factor', 0.0)}`)",
         f"- **#3 Packaging**: Components `{pack_audit.get('component_count', 0)}`, Max Collision `{pack_audit.get('max_hard_collision_mm3', 0.0):.5f} mm³`, Standoffs `{pack_feat_meta.get('standoffs_built', 0)}`, Ports `{len(pack_feat_meta.get('ports_cut', []))}`",
         f"- **#5 Parting & Reveal**: Mode `{parting.mode}` (wave ΔZ `{2*parting.z_amplitude_mm:.2f} mm`), Lip-Groove `{lip_meta.get('lip_groove_applied')}`, Reveal `{reveal_meta.get('style', 'none')}`",
+        (
+            f"- **#5.5 2K Overmolding**: `{overmold_meta.get('elastomer')}` ({overmold_meta.get('shore_hardness')}), Recess `{overmold_meta.get('recess_depth_mm')} mm`, Pads `{overmold_meta.get('pads_count')}`, Pins `{overmold_meta.get('interlock_pins_added')}`, Mass `{overmold_meta.get('tpe_est_mass_g')} g`, Collision `{overmold_meta.get('max_tpe_collision_mm3', 0.0):.5f} mm³`"
+            if overmold_meta.get("overmolding_applied")
+            else f"- **#5.5 2K Overmolding**: `not enabled`"
+        ),
         f"- **#6 CAD & 2D Drawings**: Parametric Tier `{parametric_meta.get('parametric_tier', 'skipped')}`, STEP Solids `{step_solids}` (valid=`{step_valid}`), A3 Drawings (`{projection_angle}`, `{drawing_files.get('upper_housing', {}).get('projection_method', 'n/a')}`).",
     ]
     rep_md = out_dir / "factory_dfm_report.md"

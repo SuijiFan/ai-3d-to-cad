@@ -120,6 +120,8 @@ class OptimizationConfig:
     crease_angle_deg: float = 28.0
     fidelity_weight: float = 0.025
     organic_taubin_iters: int = 10
+    preserve_fading_ridges: bool = True
+    micro_detail_strength: float = 0.0
 
     # Primitive extraction & GlobFit regularization
     enable_primitives: bool = True
@@ -142,6 +144,10 @@ class OptimizationConfig:
     sdf_voxel_mm: Optional[float] = None
     sdf_fillet_iters: int = 0
     sdf_mean_iters: int = 1
+    adaptive_wall: bool = False
+    infill_lattice: str = "none"  # "none" | "gyroid"
+    gyroid_period_mm: float = 16.0
+    gyroid_wall_mm: float = 1.4
 
     # Export & backend options
     exports: Tuple[str, ...] = ("glb", "stl", "step")
@@ -151,6 +157,7 @@ class OptimizationConfig:
     render_max_faces: int = 150000
     cad_nurbs_quads: int = 1600
     cad_use_nurbs: bool = True
+    cad_nurbs_continuity: str = "g2_subd"  # "g2_subd" | "c0_pn"
     segment_parts: bool = True
     qa_render: bool = True
 
