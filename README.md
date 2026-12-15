@@ -4,10 +4,10 @@
 
 **English** | [简体中文](README_CN.md)
 
-[![Version](https://img.shields.io/badge/version-v0.6.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.7.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-45%2F45%20passing-brightgreen.svg)](#unit-tests)
+[![Tests](https://img.shields.io/badge/tests-51%2F51%20passing-brightgreen.svg)](#unit-tests)
 [![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#supported-ai-3d-generators--input-formats)
 
 Turn messy AI-generated 3D meshes (**Tripo 3.5**, **Hunyuan3D**, **Meshy**, **Hyper3D Rodin**, **TRELLIS**, `.glb`/`.stl`/`.obj`/`.3mf`) into **watertight printable parts**, **zero-interference multi-part assemblies**, **editable NURBS/B-Rep `STEP` solids**, **Bambu Studio `.gcode.3mf` slices**, and **injection-molding DFM + JIS/ISO A3 2D drawings**.
@@ -29,6 +29,10 @@ Turn messy AI-generated 3D meshes (**Tripo 3.5**, **Hunyuan3D**, **Meshy**, **Hy
 | :---: | :---: |
 | <img src="docs/assets/factory_dfm_qa.png" width="460" alt="Factory Injection DFM QA" /> | <img src="docs/assets/jis_a3_drawing_preview.png" width="460" alt="JIS A3 Engineering Drawing Preview" /> |
 | **Dual-Cone B-Side Draft & Swept Lip-Groove**<br/>Continuous spherical erosion internal cavity, cored anti-sink ribs, drafted volcano bosses, free-beam snap-fits & internal electronics packaging. | **Vector PDF / SVG / DXF Drawings + `DETAIL B (5:1)`**<br/>JIS Third-Angle / ISO First-Angle projection, hatched Section A-A wall callouts, CTQ clamping tonnage, and port Z-datum dimensioning. |
+
+| High-Complexity Topologies & Assemblies (`v0.7.0`) | |
+| :---: | --- |
+| <img src="docs/assets/high_complexity_qa.png" width="460" alt="v0.7.0 High-Complexity Benchmark Showcase" /> | **v0.7.0 High-Complexity Topology & Assembly Engine**<br/>1. **Localized Collar-Disconnect** radial/oblique arm splitting without slicing hubs/opposite limbs.<br/>2. **Closed-Loop Multi-Axis Contacts & DBG** wave ordering (`deadlock_free_sequence`).<br/>3. **Multi-Layer Bridge Draft Preservation** (`U_d/L_d` + 3D tunnel EDT) & **Genus≥1 Inner Shut-Off Lip-Groove**.<br/>4. **Trapped SLA/SLS Internal Cavity Pruning** (`prune_trapped_internal_cavities`) & `320³` EDT.<br/>5. **Step `2a-cyl` Bore Extraction**, **Canonical Shared-Edge $C^0$ Bezier NURBS** & **`denoise_parts_seam_locked`**. |
 
 ---
 
@@ -158,6 +162,7 @@ ai-3d-to-cad factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 
 ai-3d-to-cad benchmark --suite synthetic
 ai-3d-to-cad benchmark --suite assembly
 ai-3d-to-cad benchmark --suite factory
+ai-3d-to-cad benchmark --suite high-complexity
 ```
 
 ### Python API Example
@@ -197,19 +202,31 @@ Verified end-to-end with headless **Bambu Studio CLI** G-code slicing (`outside_
 | `200 mm` hollow Tripo sculpture | `1` (auto-oriented `-33.2%` support) | Single hollow (`3.07 mm` wall) | `—` | `—` | `1` plate, `86.57 MB`, `993` layers, `171.76 g`, `~7.3 h`, `outside_bed=False` |
 | `260 mm` 500k-face Tripo chair | `4` (functional + build-volume split) | `3× dowel_keyed` | `6.4e-14 mm³` / `PASS` | `3` solids + `1` shell (valid) | `3` plates, `146.86 MB`, `1,189` layers, `1,008.34 g`, `~35.7 h`, `outside_bed=False` |
 
-### 3. Core Geometry & CAD Benchmarks
+### 3. High-Complexity 3D Product Suite (`benchmarks/high_complexity_suite.py`, v0.7.0)
+
+Evaluates multi-branch, closed-loop, high-genus, bridged, trapped-cavity, and multi-bore assemblies (`ai-3d-to-cad benchmark --suite high-complexity`):
+
+| Scenario | Topological / Structural Focus | Verified Benchmark Result (`high_complexity_summary.json`) |
+| --- | --- | --- |
+| `quad_arm_drone_frame` | Localized Collar-Disconnect branch cuts (`split_solid_localized`) | `3` parts (`6` localized candidates detected), `collision_free=True`, `all_sweeps_pass=True`, `deadlock_free=True`, `step_valid=True` |
+| `closed_loop_portal_gantry` | Closed-loop secondary contacts & Directional Blocking Graph (`plan_assembly_sequence`) | `4` parts, `4` joints, `deadlock_free=True`, `3` assembly waves (`order=[0, 1, 2, 3]`), `step_valid=True` |
+| `bridged_kettle_housing` | Multi-layer arch draft + Genus≥1 inner shut-off lip & reveal grooves | `genus=1`, `multi_bridge_preserved=True`, `inner_shutoff_loops_applied=1`, `reveal_inner_loops=1`, `post_lip_overlap_mm3=0.0` |
+| `dual_chamber_acoustic_horn` | Sealed internal resin/powder trap detection (`prune_trapped_internal_cavities`) | `1` trapped chamber sealed (`15,487.01 mm³` pruned), `0` residual traps, `watertight=True`, `21.23%` drained shell savings |
+| `multi_bore_actuator_manifold` | Step `2a-cyl` bore recovery, `parallel_cyl_axis_snaps` & `denoise_parts_seam_locked` | `2` analytical cylinder patches, `1` parallel axis snap, `181` seam-locked vertices, `step_valid=True` |
+
+### 4. Core Geometry & CAD Benchmarks
 
 - **Synthetic CAD (`benchmarks/synthetic_suite.py`)**: `smart_speaker_dock` (`-80.5%` NNI, `98.3%` analytical area, GT Chamfer `2.15 → 1.63 mm`), `ergonomic_vessel` (`surface_of_revolution` closed solid in **3 faces / `9.2 KB`**, `3.01 mm` wall, `H=159.09 mm`), `cantilever_stool` (`standing_stable=True`, GT Chamfer `7.93 → 4.83 mm`).
 - **500k Tripo Production GLBs**: chair (`502,052` full faces, NNI `3.59° → 2.58°`, `pn_quad_nurbs` closed solid **`1,607` BSplines / `7.2 MB`**), sculpture (`494,340` full faces, NNI `6.01° → 4.91°`, **`3.07 mm`** SDF wall, `71.4%` material saved).
 
 ---
 
-## Honest Engineering Boundaries (v0.6.2)
+## Honest Engineering Boundaries (v0.7.0)
 
 - **No Moldflow thermal/flow or structural FEA**: Gate positioning, weld-line thermal strength, cooling channels, shrinkage warpage, and fatigue life still require dedicated Moldflow/Moldex3D and FEA verification before steel mold cutting.
-- **Single-enclosure assumption for `factory-dfm`**: While `assemble` handles multi-part H3.5 GLBs with air-gap bridging pins and `0.85 mm` thin-wall blind guards, `factory-dfm` splits one unified outer housing into Upper/Lower mold halves; multi-part molded assemblies require running `factory-dfm` per molded part.
-- **Deep undercuts are reported accurately, not silently erased**: Straight-pull dual-cone reconstruction drafts shallow cavities and vertical walls cleanly, while deep multi-bridge recesses stay preserved and grouped in `side_slider` / `angled_lifter` reports for tooling sign-off.
-- **Offline verification vs live Tripo API**: All 45 offline unit tests run locally (including real Blender 5.3 Cycles/Workbench & Bambu Studio X1C / `@BBL A1M` slicing); `generate`, `cloud-post`, and `task` endpoints are regression-tested offline via `--dry-run` / mocks without spending live API credits. Physical T1 shots remain mandatory prior to mass production.
+- **Single-enclosure assumption for `factory-dfm`**: While `assemble` handles multi-part H3.5 GLBs (including seam-locked co-denoising, localized Collar-Disconnect branch splits, closed-loop contacts, and DBG wave sequencing), `factory-dfm` splits one unified outer housing (including `genus >= 1` inner shut-off loops and multi-layer macro bridges) into Upper/Lower mold halves; multi-part molded assemblies require running `factory-dfm` per molded part.
+- **Deep undercuts are reported accurately, not silently erased**: Straight-pull dual-cone reconstruction drafts local blind pockets (`<= 5%` footprint) while preserving macro multi-layer arches (`bridge_pct > 5%`, gap `> max(15 mm, 25% Z)`) and grouping overhang cavities in `side_slider` / `angled_lifter` reports for tooling sign-off.
+- **Offline verification vs live Tripo API**: All 51 offline unit tests run locally (including real Blender 5.3 Cycles/Workbench & Bambu Studio X1C / `@BBL A1M` slicing); `generate`, `cloud-post`, and `task` endpoints are regression-tested offline via `--dry-run` / mocks without spending live API credits. Physical T1 shots remain mandatory prior to mass production.
 
 ---
 
@@ -221,9 +238,10 @@ python -u tests/test_tripo_v35_adaptation.py
 python -u tests/test_pipeline_stages.py
 python -u tests/test_print_and_assembly.py
 python -u tests/test_factory_dfm.py
+python -u tests/test_high_complexity_v07.py
 ```
 
-Covers **45/45 passing offline tests** (`7 + 14 + 9 + 6 + 9`): Tripo v3 CLI guardrails & secret redaction, Tripo 3.5 `.task.json` SHA-256 discovery & expiry, `auto_size` m→mm scaling, C++ multi-part union & air-gap bridging pins, Blender 5.3 4-map PBR + `COLOR_0` vertex-color Cycles baking, `.3mf` Workbench 4-view preview, `25k`/`40k` bounded proximity speedups on ultra-dense meshes, exact `T_full` print orientation + `45°`/`58°` slender-neck Z-fracture guards, `@BBL A1M` slicing & hardware-material compatibility blocking, thin-wall blind-joint pierce protection, XY PCB basis preservation, and non-Z `pull_axis` `PackagingSpec` sync.
+Covers **51/51 passing offline tests** (`7 + 14 + 9 + 6 + 9 + 6`): Tripo v3 CLI guardrails & secret redaction, Tripo 3.5 `.task.json` SHA-256 discovery & expiry, `auto_size` m→mm scaling, C++ multi-part union & air-gap bridging pins, localized Collar-Disconnect splitting, closed-loop 4-part DBG sequence verification, `genus >= 1` inner shut-off lip-grooves & multi-layer bridge-preserving draft reconstruction, `prune_trapped_internal_cavities`, Step `2a-cyl` cylindrical bore extraction & canonical shared-edge $C^0$ Bezier control nets, seam-locked multi-part co-denoising, Blender 5.3 4-map PBR + `COLOR_0` vertex-color Cycles baking, `.3mf` Workbench 4-view preview, `25k`/`40k` bounded proximity speedups, exact `T_full` print orientation + `45°`/`58°` slender-neck Z-fracture guards, `@BBL A1M` slicing & hardware-material compatibility blocking, thin-wall blind-joint pierce protection, XY PCB basis preservation, and non-Z `pull_axis` `PackagingSpec` sync.
 
 ---
 

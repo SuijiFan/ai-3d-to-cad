@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import manifold3d as m3d
@@ -60,6 +60,87 @@ class PartingSurface:
     boundary_normals_xy: Optional[np.ndarray] = None
     T_to_local: Optional[np.ndarray] = None
     T_from_local: Optional[np.ndarray] = None
+    inner_contours_xyz: List[np.ndarray] = field(default_factory=list)
+    inner_normals_xy: List[np.ndarray] = field(default_factory=list)
+
+    def inner_loops(
+        self,
+        mesh: Optional[trimesh.Trimesh] = None,
+        n_samples: Optional[int] = None,
+    ) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """Return world-space inner shut-off contours & hole-facing normals for high-genus through-holes."""
+        if not self.inner_contours_xyz:
+            return []
+        T_to = self.T_to_local if self.T_to_local is not None else np.eye(4, dtype=np.float64)
+        T_from = self.T_from_local if self.T_from_local is not None else np.eye(4, dtype=np.float64)
+        is_eye = bool(np.allclose(T_to, np.eye(4)))
+        local_mesh = None
+        if mesh is not None:
+            local_mesh = mesh if is_eye else mesh.copy().apply_transform(T_to)
+
+        up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        out: List[Tuple[np.ndarray, np.ndarray]] = []
+        for idx, c_w in enumerate(self.inner_contours_xyz):
+            pts_w = np.asarray(c_w, dtype=np.float64)
+            if len(pts_w) < 6:
+                continue
+            pts_l = pts_w if is_eye else ((T_to[:3, :3] @ pts_w.T).T + T_to[:3, 3])
+            if n_samples is not None and len(pts_l) != int(n_samples):
+                pts_l = _resample_closed_loop(pts_l, int(n_samples))
+            if _polyline_area_2d(pts_l[:, :2]) > 0.0:
+                pts_l = pts_l[::-1].copy()
+
+            if local_mesh is not None:
+                cxy = np.mean(pts_l[:, :2], axis=0)
+                vecs = pts_l[:, :2] - cxy[None, :]
+                r_nom = np.linalg.norm(vecs, axis=1)
+                dirs_xy = vecs / np.maximum(r_nom[:, None], 1e-12)
+                z_eval = np.asarray(self.z_fn(pts_l[:, 0], pts_l[:, 1]), dtype=np.float64)
+                origins = np.column_stack([cxy[0] * np.ones(len(pts_l)), cxy[1] * np.ones(len(pts_l)), z_eval])
+                dirs = np.column_stack([dirs_xy[:, 0], dirs_xy[:, 1], np.zeros(len(pts_l), dtype=np.float64)])
+                try:
+                    locs, idx_ray, _ = local_mesh.ray.intersects_location(
+                        ray_origins=origins,
+                        ray_directions=dirs,
+                        multiple_hits=True,
+                    )
+                    if len(locs) > 0:
+                        snapped = pts_l.copy()
+                        hits_ok = 0
+                        for k in range(len(pts_l)):
+                            m_k = idx_ray == k
+                            if not np.any(m_k):
+                                continue
+                            hk = locs[m_k]
+                            dk = np.linalg.norm(hk[:, :2] - cxy[None, :], axis=1)
+                            rk = float(r_nom[k])
+                            valid = (dk >= 0.35 * rk) & (dk <= 1.85 * rk)
+                            if np.any(valid):
+                                h_sel = hk[valid][int(np.argmin(np.abs(dk[valid] - rk)))]
+                                snapped[k, 0] = h_sel[0]
+                                snapped[k, 1] = h_sel[1]
+                                snapped[k, 2] = float(self.z_fn(np.array([h_sel[0]]), np.array([h_sel[1]]))[0])
+                                hits_ok += 1
+                        if hits_ok >= int(0.60 * len(pts_l)):
+                            pts_l = snapped
+                except Exception:
+                    pass
+
+            if _polyline_area_2d(pts_l[:, :2]) > 0.0:
+                pts_l = pts_l[::-1].copy()
+            tangents = np.roll(pts_l, -1, axis=0) - np.roll(pts_l, 1, axis=0)
+            tangents = tangents / np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-12)
+            # Because interior rings are CW in local XY, cross(tangent, +Z) points inward into hole air
+            n_in_l = np.cross(tangents, up)
+            n_in_l = n_in_l / np.maximum(np.linalg.norm(n_in_l, axis=1, keepdims=True), 1e-12)
+            if is_eye:
+                out.append((pts_l, n_in_l))
+            else:
+                pts_snap_w = (T_from[:3, :3] @ pts_l.T).T + T_from[:3, 3]
+                n_w = (T_from[:3, :3] @ n_in_l.T).T
+                n_w = n_w / np.maximum(np.linalg.norm(n_w, axis=1, keepdims=True), 1e-12)
+                out.append((pts_snap_w, n_w))
+        return out
 
     def _extract_zero_crossing_loop(
         self,
@@ -293,6 +374,7 @@ def extract_parting_surface(
 
     bound_xy: Optional[np.ndarray] = None
     bound_nxy: Optional[np.ndarray] = None
+    raw_inner_xys: List[np.ndarray] = []
     max_slice_area_z = float(z_lo + 0.50 * h)
 
     if slice_polys:
@@ -311,6 +393,29 @@ def extract_parting_surface(
                     tang2 = np.roll(bound_xy, -1, axis=0) - np.roll(bound_xy, 1, axis=0)
                     bound_nxy = np.column_stack([tang2[:, 1], -tang2[:, 0]])
                     bound_nxy /= np.maximum(np.linalg.norm(bound_nxy, axis=1, keepdims=True), 1e-12)
+
+                # Extract interior shut-off rings for genus >= 1 through-holes / handle apertures
+                cand_interiors = list(u_poly.interiors)
+                if not cand_interiors:
+                    mid_polys = _slice_polys_2d(work, np.array([0.0, 0.0, max_slice_area_z]), u_x, v_y, n_z)
+                    if mid_polys:
+                        mp_dom = max(mid_polys, key=lambda g: g.area)
+                        cand_interiors = list(mp_dom.interiors)
+                n_in = max(28, min(72, n_ang // 2))
+                scored_interiors = sorted(
+                    [(Polygon(intr).area, intr) for intr in cand_interiors if Polygon(intr).area >= 6.0],
+                    key=lambda x: -x[0],
+                )
+                for _, intr in scored_interiors[:6]:
+                    ic = np.asarray(intr.coords[:-1], dtype=np.float64)
+                    if len(ic) >= 6:
+                        if _polyline_area_2d(ic) > 0.0:
+                            ic = ic[::-1].copy()
+                        r_in = _resample_closed_loop(
+                            np.column_stack([ic[:, 0], ic[:, 1], np.zeros(len(ic))]),
+                            n_in,
+                        )
+                        raw_inner_xys.append(r_in[:, :2])
         except Exception:
             bound_xy = None
 
@@ -481,6 +586,26 @@ def extract_parting_surface(
     r_max_smooth, _ = _fit_periodic_fourier(s_angles, r_max_arr, harmonics=max(4, fourier_harmonics))
     r_max_smooth = np.maximum(r_max_smooth, 2.0)
 
+    inner_c_world: List[np.ndarray] = []
+    inner_n_world: List[np.ndarray] = []
+    up_loc = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    for ixy in raw_inner_xys:
+        iz = np.clip(_z_fn(ixy[:, 0], ixy[:, 1]), z_lo + 0.15 * h, z_hi - 0.15 * h)
+        pts_l = np.column_stack([ixy[:, 0], ixy[:, 1], iz])
+        t_l = np.roll(pts_l, -1, axis=0) - np.roll(pts_l, 1, axis=0)
+        t_l = t_l / np.maximum(np.linalg.norm(t_l, axis=1, keepdims=True), 1e-12)
+        n_l = np.cross(t_l, up_loc)
+        n_l = n_l / np.maximum(np.linalg.norm(n_l, axis=1, keepdims=True), 1e-12)
+        if is_eye:
+            inner_c_world.append(pts_l)
+            inner_n_world.append(n_l[:, :2])
+        else:
+            pts_iw = (T_from[:3, :3] @ pts_l.T).T + T_from[:3, 3]
+            n_iw = (T_from[:3, :3] @ n_l.T).T
+            n_iw = n_iw / np.maximum(np.linalg.norm(n_iw, axis=1, keepdims=True), 1e-12)
+            inner_c_world.append(pts_iw)
+            inner_n_world.append(n_iw[:, :2])
+
     ps_obj = PartingSurface(
         mode=resolved_mode,
         pull_axis=p_ax,
@@ -496,11 +621,17 @@ def extract_parting_surface(
         boundary_normals_xy=bound_nxy,
         T_to_local=T_to,
         T_from_local=T_from,
+        inner_contours_xyz=inner_c_world,
+        inner_normals_xy=inner_n_world,
     )
-    # Snap stored contour_xyz cleanly onto true outer surface intersection curve for QA plots
+    # Snap stored contour_xyz & inner shut-off contours onto true mesh surface intersection curves
     true_pts, true_nout = ps_obj.contour_at_angles(mesh, n_samples=n_ang)
     ps_obj.contour_xyz = true_pts
     ps_obj.boundary_normals_xy = true_nout[:, :2]
+    snapped_inners = ps_obj.inner_loops(mesh)
+    if snapped_inners:
+        ps_obj.inner_contours_xyz = [p for p, _ in snapped_inners]
+        ps_obj.inner_normals_xy = [n[:, :2] for _, n in snapped_inners]
     return ps_obj
 
 
@@ -824,6 +955,19 @@ def apply_reveal_groove(
     if cutter is None:
         return upper_man, lower_man, {"reveal_applied": False, "style": st, "reason": "cutter_build_failed"}
 
+    inner_loops = parting.inner_loops(outer_mesh, n_samples=72)
+    cutters = [cutter]
+    inner_rev_count = 0
+    for iring, inorm in inner_loops:
+        ic = _sweep_closed_profile_manifold(iring, inorm, prof, pull_axis=parting.pull_axis)
+        if ic is not None and ic.volume() > 1e-2:
+            cutters.append(ic)
+            inner_rev_count += 1
+    if len(cutters) > 1:
+        merged_cut = _divide_conquer_union(cutters)
+        if merged_cut is not None and merged_cut.volume() > 1e-2:
+            cutter = merged_cut
+
     pre_u_vol = float(upper_man.volume())
     pre_l_vol = float(lower_man.volume())
     if st == "step_offset":
@@ -848,6 +992,7 @@ def apply_reveal_groove(
             "style": st,
             "width_mm": round(safe_width, 3),
             "depth_mm": round(safe_depth, 3),
+            "inner_shutoff_loops": inner_rev_count,
             "volume_removed_mm3": round((pre_u_vol - float(u_comps[0].volume())) + (pre_l_vol - float(l_comps[0].volume())), 3),
         },
     )
@@ -895,17 +1040,41 @@ def apply_parting_lip_groove(
         (r_step + rad_clr - taper_f, h_lip + z_clr),
     ]
 
-    tongue_sweep = _sweep_closed_profile_manifold(ring_pts, ring_out, tongue_prof, pull_axis=parting.pull_axis)
-    groove_sweep = _sweep_closed_profile_manifold(ring_pts, ring_out, groove_prof, pull_axis=parting.pull_axis)
-    if tongue_sweep is None or groove_sweep is None:
+    tongue_outer = _sweep_closed_profile_manifold(ring_pts, ring_out, tongue_prof, pull_axis=parting.pull_axis)
+    groove_outer = _sweep_closed_profile_manifold(ring_pts, ring_out, groove_prof, pull_axis=parting.pull_axis)
+    if tongue_outer is None or groove_outer is None:
         return lower_man, upper_man, {"lip_groove_applied": False, "reason": "swept_profile_failed"}
 
-    # Clip tongue & groove strictly inside `inner_clip_tongue` (>= 0.55*wall_mm safe from cosmetic A-surface)
-    # Wait: inner_clip_tongue is 0.55*wall_mm inside outer A-surface, which aligns directly with r_step = -0.56*w!
-    # Intersecting with `inner_clip_groove` (slightly closer to outer A-surface ~0.42*w) guarantees zero outer poke-through!
     outer_safety = inner_clip_groove if inner_clip_groove is not None else inner_clip_tongue
+    tongue_parts: List[m3d.Manifold] = [tongue_outer]
+    groove_parts: List[m3d.Manifold] = [groove_outer]
+    inner_applied = 0
+    for iring, inorm in parting.inner_loops(ref_mesh, n_samples=80):
+        itongue = _sweep_closed_profile_manifold(iring, inorm, tongue_prof, pull_axis=parting.pull_axis)
+        igroove = _sweep_closed_profile_manifold(iring, inorm, groove_prof, pull_axis=parting.pull_axis)
+        if (
+            itongue is not None
+            and igroove is not None
+            and (itongue ^ outer_safety).volume() >= 2.0
+            and (igroove ^ outer_safety).volume() >= 2.0
+        ):
+            tongue_parts.append(itongue)
+            groove_parts.append(igroove)
+            inner_applied += 1
+
+    tongue_sweep = _divide_conquer_union(tongue_parts) if len(tongue_parts) > 1 else tongue_outer
+    groove_sweep = _divide_conquer_union(groove_parts) if len(groove_parts) > 1 else groove_outer
+    if tongue_sweep is None or groove_sweep is None:
+        tongue_sweep, groove_sweep = tongue_outer, groove_outer
+        inner_applied = 0
+
     tongue_band = tongue_sweep ^ outer_safety
     groove_void = groove_sweep ^ outer_safety
+
+    if (tongue_band.volume() < 5.0 or groove_void.volume() < 5.0) and inner_applied > 0:
+        tongue_band = tongue_outer ^ outer_safety
+        groove_void = groove_outer ^ outer_safety
+        inner_applied = 0
 
     if tongue_band.volume() < 5.0 or groove_void.volume() < 5.0:
         return lower_man, upper_man, {"lip_groove_applied": False, "reason": "insufficient_wall_section"}
@@ -917,6 +1086,15 @@ def apply_parting_lip_groove(
 
     l_comps = sorted([c for c in l_cand.decompose() if c.volume() > 0.01 * pre_l_vol], key=lambda c: -c.volume())
     u_comps = sorted([c for c in u_cand.decompose() if c.volume() > 0.01 * pre_u_vol], key=lambda c: -c.volume())
+    if (not l_comps or not u_comps or l_comps[0].volume() < 0.78 * pre_l_vol or u_comps[0].volume() < 0.75 * pre_u_vol) and inner_applied > 0:
+        tongue_band = tongue_outer ^ outer_safety
+        groove_void = groove_outer ^ outer_safety
+        inner_applied = 0
+        l_cand = lower_man + tongue_band
+        u_cand = upper_man - groove_void
+        l_comps = sorted([c for c in l_cand.decompose() if c.volume() > 0.01 * pre_l_vol], key=lambda c: -c.volume())
+        u_comps = sorted([c for c in u_cand.decompose() if c.volume() > 0.01 * pre_u_vol], key=lambda c: -c.volume())
+
     if not l_comps or not u_comps:
         return lower_man, upper_man, {"lip_groove_applied": False, "reason": "split_degraded"}
     if l_comps[0].volume() < 0.78 * pre_l_vol or u_comps[0].volume() < 0.75 * pre_u_vol:
@@ -943,6 +1121,7 @@ def apply_parting_lip_groove(
             "lip_height_mm": round(h_lip, 3),
             "xy_clearance_mm": round(rad_clr, 3),
             "z_clearance_mm": round(z_clr, 3),
+            "inner_shutoff_loops_applied": inner_applied,
             "tongue_volume_mm3": round(float(l_comps[0].volume() - pre_l_vol), 2),
             "groove_cut_volume_mm3": round(float(pre_u_vol - u_comps[0].volume()), 2),
             "post_lip_overlap_mm3": round(ov, 6),

@@ -1,8 +1,19 @@
 """tripo_prod: Production-grade Tripo 3D product model, 3D printing, DFA assembly & factory DFM engine."""
 
 from .blender_backend import run_blender_workbench_4views
-from .assembly import AssemblyPart, AssemblyResult, AssemblyVerification, JointRecord, SplitPlane, design_and_verify_assembly
+from .assembly import (
+    AssemblyPart,
+    AssemblyResult,
+    AssemblyVerification,
+    JointRecord,
+    SplitPlane,
+    design_and_verify_assembly,
+    plan_assembly_sequence,
+    split_solid_localized,
+)
 from .config import OptimizationConfig, get_preset_config
+from .denoising import denoise_parts_seam_locked
+from .engineering import prune_trapped_internal_cavities
 from .draft_mold import (
     DraftAudit,
     DraftEnvelopeGrid,
@@ -92,5 +103,9 @@ __all__ = [
     "generate_engineering_drawing",
     "export_parametric_cad_script",
     "run_factory_dfm_pipeline",
+    "plan_assembly_sequence",
+    "split_solid_localized",
+    "prune_trapped_internal_cavities",
+    "denoise_parts_seam_locked",
 ]
-__version__ = "0.6.2"
+__version__ = "0.7.0"

@@ -912,6 +912,7 @@ def run_blender_quad_remesh_for_nurbs(
     in_stl_mm: Path,
     out_json: Path,
     target_quads: int = 1600,
+    preserve_sharp: bool = False,
 ) -> Dict[str, Any]:
     """Generate a shrinkwrapped watertight all-quad control mesh in Blender for PN-Quad bicubic NURBS STEP."""
     in_p = str(in_stl_mm.resolve()).replace("\\", "/")
@@ -958,7 +959,7 @@ bpy.ops.object.mode_set(mode='OBJECT')
 
 qres = bpy.ops.object.quadriflow_remesh(
     use_mesh_symmetry=False,
-    use_preserve_sharp=False,
+    use_preserve_sharp={bool(preserve_sharp)},
     use_preserve_boundary=False,
     preserve_attributes=False,
     smooth_normals=False,
@@ -974,7 +975,7 @@ sw1.target = ref
 bpy.ops.object.modifier_apply(modifier=sw1.name)
 
 sm2 = obj.modifiers.new("PostSmooth", "SMOOTH")
-sm2.factor = 0.25
+sm2.factor = {0.10 if preserve_sharp else 0.25}
 sm2.iterations = 1
 bpy.ops.object.modifier_apply(modifier=sm2.name)
 
@@ -1010,6 +1011,7 @@ with open({out_p!r}, "w", encoding="utf-8") as fh:
         "vert_count": len(stats.get("verts", [])),
         "non_quads": int(stats.get("non_quads", 0)),
         "voxel_mm": float(stats.get("voxel_m", 0.0) * 1000.0),
+        "preserve_sharp": bool(preserve_sharp),
     }
 
 

@@ -4,10 +4,10 @@
 
 [English](README.md) | **简体中文**
 
-[![Version](https://img.shields.io/badge/version-v0.6.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.7.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-45%2F45%20passing-brightgreen.svg)](#单元测试与回归验证)
+[![Tests](https://img.shields.io/badge/tests-51%2F51%20passing-brightgreen.svg)](#单元测试与回归验证)
 [![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#支持的-ai-3d-生成器与输入格式)
 
 **将 AI 生成网格（Tripo 3.5、混元 Hunyuan3D、Meshy、Hyper3D Rodin、TRELLIS 等 `.glb`/`.stl`/`.obj`/`.3mf`）转换为水密可打印分件、零干涉机械装配体、可编辑 NURBS / B-Rep `STEP` 实体、拓竹 `.gcode.3mf` 切片与工厂注塑 DFM 及 JIS/ISO A3 工程图纸。**
@@ -29,6 +29,10 @@
 | :---: | :---: |
 | <img src="docs/assets/factory_dfm_qa.png" width="460" alt="工厂注塑 DFM 与内腔结构质检" /> | <img src="docs/assets/jis_a3_drawing_preview.png" width="460" alt="JIS 第三角法 A3 工程图预览" /> |
 | **Dual-Cone 双锥面 B 面真拔模与 3D 止口**<br/>连续球形侵蚀 B 面内腔、消肉十字加强筋、带火山口防缩水螺丝柱、自由悬臂卡扣与 PCB/电池/端口内部堆叠验证。 | **矢量 PDF / SVG / DXF + `DETAIL B (5:1)` 局部放大**<br/>支持 JIS 第三角法 / ISO 第一角法投影、剖视图 A-A 局部壁厚标引、锁模吨位 CTQ 参数表与端口高度尺寸链。 |
+
+| 高复杂度拓扑与装配增强套件（`v0.7.0`） | |
+| :---: | --- |
+| <img src="docs/assets/high_complexity_qa.png" width="460" alt="v0.7.0 高复杂度五场景质检对比" /> | **v0.7.0 高复杂度拓扑与装拆引擎五大突破**<br/>1. **局部衣领切断（Collar-Disconnect）**：仅切断超限细臂，绝不误切中心毂体与对侧分支。<br/>2. **闭环多向接触 + DBG 有向阻塞图**：自动消解闭环防死锁装配波次序列。<br/>3. **跨桥通道保留双锥拔模 + Genus≥1 内孔封口止口**：通孔/门把手内外双闭环止口零干涉，多层拱桥不糊死。<br/>4. **封闭死腔自动封印（`prune_trapped_internal_cavities`）** + `320³` 精细抽壳。<br/>5. **阶梯/倒角圆柱孔子面重提取 + 共边严格 $C^0$ Bezier 缝合 + `denoise_parts_seam_locked` 跨缝零漂移滤波**。 |
 
 ---
 
@@ -159,6 +163,7 @@ ai-3d-to-cad factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 
 ai-3d-to-cad benchmark --suite synthetic
 ai-3d-to-cad benchmark --suite assembly
 ai-3d-to-cad benchmark --suite factory
+ai-3d-to-cad benchmark --suite high-complexity
 ```
 
 ### Python API 调用示例
@@ -198,14 +203,26 @@ print(result.files, result.report["stage5_engineering"]["watertight"])
 | `200 mm` 中空雕塑打印件 | `1`（自动摆盘支撑降 `-33.2%`） | 单件抽壳（`3.07 mm` 壁厚） | `—` | `—` | `1` 盘，`86.57 MB`，`993` 层，`171.76 g`，`~7.3 h`，`outside_bed=False` |
 | `260 mm` 50 万面实测椅 | `4`（功能 + 热床超限拆分） | `3× dowel_keyed` | `6.4e-14 mm³` / `PASS` | `3` 实体 + `1` 壳体（有效） | `3` 盘，`146.86 MB`，`1,189` 层，`1,008.34 g`，`~35.7 h`，`outside_bed=False` |
 
+### 3. 高复杂度拓扑与闭环装配 5 场景测试（`benchmarks/high_complexity_suite.py`，v0.7.0）
+
+针对多分支超限、闭环框架、Genus≥1 通孔止口、多层拱桥、封闭死腔及多圆柱孔等高复杂度产物进行离线定量验收（`ai-3d-to-cad benchmark --suite high-complexity`）：
+
+| 场景 | 验证核心难点 | 实测输出指标（`high_complexity_summary.json`） |
+| --- | --- | --- |
+| `quad_arm_drone_frame` | 局部衣领切断分支拆件（`split_solid_localized`） | 拆为 `3` 件（检出 `6` 处局部枝颈），`collision_free=True`、`all_sweeps_pass=True`、`deadlock_free=True`、`step_valid=True` |
+| `closed_loop_portal_gantry` | 闭环 4 件多轴平行接口合成 + DBG 装配序列化 | `4` 件/`4` 接口，`deadlock_free=True`、`3` 级装配波次（`order=[0, 1, 2, 3]`）、`step_valid=True` |
+| `bridged_kettle_housing` | 多层拱桥保留拔模重建 + Genus≥1 内孔封口止口 | `genus=1`、`multi_bridge_preserved=True`、`inner_shutoff_loops_applied=1`、`reveal_inner_loops=1`、`post_lip_overlap_mm3=0.0` |
+| `dual_chamber_acoustic_horn` | SLA/SLS 封闭死腔检测与回填封印（`prune_trapped_internal_cavities`） | 精准封印 `1` 个不可排液封闭上腔（`15,487.01 mm³`），剩余死腔 `0`、`watertight=True`、有效抽壳减重 `21.23%` |
+| `multi_bore_actuator_manifold` | `2a-cyl` 圆柱孔恢复、`parallel_cyl_axis_snaps` 与 `denoise_parts_seam_locked` | 检出 `2` 个解析圆柱孔、`1` 次平行轴自动对齐、接缝锁死 `181` 顶点（零间隙漂移）、`step_valid=True` |
+
 ---
 
-## 诚实工程边界（v0.6.2）
+## 诚实工程边界（v0.7.0）
 
 - **不包含 Moldflow 热流道仿真与结构 FEA**：浇口位置优化、熔接线热强度、冷却水路、翘曲预测及疲劳寿命仍需在开钢模前使用专业模流与有限元软件评审；开钢模前同样必须执行实物 T1 试模。
-- **`factory-dfm` 面向单一合并外壳**：`assemble` 已完整支持 H3.5 原生多部件 GLB 与空气隙跨缝插接销，但 `factory-dfm` 目前对单个闭合壳体做双片上下模拆模；多件注塑外壳产品需分别对每个壳体件独立执行 `factory-dfm`。
-- **深度结构倒扣忠实告警而不破坏造型**：双锥面重建可自动拉直浅口袋与垂直侧壁，对于艺术雕塑类深倒扣/多跨桥悬空结构，算法会保留原生几何并聚类输出 `side_slider` / `angled_lifter` 滑块斜顶报告供模具工程师确认。
-- **离线实机与云端边界**：`45/45` 回归测试全部在本地离线真机运行通过（包含 Blender 5.3 Cycles / Workbench 与 Bambu Studio X1C / `@BBL A1M` 实切）；云端 `generate` / `cloud-post` / `task` 使用 `--dry-run` 与本地 mock 验真，不消耗付费 Tripo API 积分。
+- **`factory-dfm` 面向单一合并外壳**：`assemble` 已完整支持 H3.5 原生多部件 GLB、接缝锁死协同去噪、局部衣领枝干拆分、闭环防死锁接口合成与 DBG 波次调度，但 `factory-dfm` 仍对单个闭合壳体（含 Genus≥1 内孔封口止口与多层宏观跨桥结构）执行上下双片模拆分；多件独立注塑件需逐件运行 `factory-dfm`。
+- **局部浅倒扣与宏观跨桥分流处理**：双锥面重建会对局部小范围侧口袋（覆盖率 `<= 5%`）平滑修整拔模；对覆盖率 `> 5%` 且净高 `> max(15 mm, 25% Z)` 的大型拱桥/门把手结构自动保留开放空气通道并匹配 `side_slider` / `angled_lifter` 滑块斜顶方案供开模评审。
+- **离线实机与云端边界**：`51/51` 回归测试全部在本地离线真机运行通过（包含 Blender 5.3 Cycles / Workbench 与 Bambu Studio X1C / `@BBL A1M` 实切）；云端 `generate` / `cloud-post` / `task` 使用 `--dry-run` 与本地 mock 验真，不消耗付费 Tripo API 积分。
 
 ---
 
@@ -217,9 +234,10 @@ python -u tests/test_tripo_v35_adaptation.py
 python -u tests/test_pipeline_stages.py
 python -u tests/test_print_and_assembly.py
 python -u tests/test_factory_dfm.py
+python -u tests/test_high_complexity_v07.py
 ```
 
-覆盖 **45/45 全部通过的单元测试**（`7 + 14 + 9 + 6 + 9`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与 `1.0 mm` 空气隙桥接销、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色 Cycles 重烘焙、`.3mf` 多节点白模 4 视图 `preview`、超密网格 `25k`/`40k` 有界距离代理加速、`T_full` 底面微削对齐与细颈 `45°`/`58°` 防 Z 向断裂摆盘、`@BBL A1M` 切片与硬件-耗材相容性拦截、薄壁 `0.85 mm` 盲孔防刺穿护栏、PCB XY 正交轴保真及非 Z 轴开模 `PackagingSpec` 同步旋转。
+覆盖 **51/51 全部通过的单元测试**（`7 + 14 + 9 + 6 + 9 + 6`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与空气隙桥接销、局部衣领分支拆分、闭环 4 件 DBG 防死锁装配排序、`Genus >= 1` 内孔止口与多层拱桥保留拔模、`prune_trapped_internal_cavities` 封闭死腔封印、`2a-cyl` 圆柱孔子面恢复与共边严格 $C^0$ Bezier 控制网、跨部件接缝零漂移去噪、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色重烘焙、`.3mf` 四视图 `preview`、超密网格 `25k`/`40k` 代理加速、`T_full` 摆盘与细颈防断裂倾斜、`@BBL A1M` 切片与硬件相容性拦截、薄壁盲孔护栏、PCB 正交轴保真及非 Z 轴开模 `PackagingSpec` 同步旋转。
 
 ---
 

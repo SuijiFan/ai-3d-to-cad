@@ -6,6 +6,44 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v0.7.0 (2026-12-16) — High-Complexity 3D Product Engine
+
+### English
+- **Localized Branch Splitting, Closed-Loop Contacts & DBG Sequencing (`assembly.py`)**:
+  - Added `detect_localized_branch_splits()` (3D cardinal + 45° diagonal neck scanner) and `split_solid_localized()` using cylindrical Collar-Disconnect boolean slicing so protruding arms/limbs separate without bisecting the central hub or opposite branches.
+  - Added AABB-pruned `_aabbs_overlap()` checks and **closed-loop secondary parallel-axis contact synthesis** (`cos >= cos(14°)` with causal DAG cycle protection and tight `0.45 mm` contact-band PCA alignment) so 4-part closed frames receive mating joints on closing corners without deadlock cycles.
+  - Added `plan_assembly_sequence()` Directional Blocking Graph (DBG) topological wave sorter driving BOM ordering, exploded GLB spacing, and stage-aware QA rendering; hardened `_mesh_to_ocp_solid()` with `BRepCheck_Analyzer`-guarded `ShapeUpgrade_UnifySameDomain` and adaptive `max_tris`.
+- **High-Genus Shut-Off Parting Loops & Multi-Layer Bridge Draft (`parting_line.py`, `draft_mold.py`, `factory_pipeline.py`)**:
+  - Extended `PartingSurface` with `inner_contours_xyz`, `inner_normals_xy`, and `inner_loops()`, automatically carving & lip-grooving inner shut-off apertures alongside the outer parting seam (`inner_shutoff_loops_applied >= 1`, `post_lip_overlap_mm3 = 0.0`) on `genus >= 1` housings.
+  - Upgraded `reconstruct_drafted_solid()` with macro multi-layer bridge/arch tunnel carving (`bridge_pct > 5.0`, gap `> max(15 mm, 25% Z)`) and `DraftEnvelopeGrid.bridge_tunnel_edt_mm` distance-field clearance during `erode_solid_manifold()`.
+- **Higher-Resolution SDF Shelling & Trapped Void Pruning (`engineering.py`)**:
+  - Raised Python EDT SDF voxel cap from `220³` to `320³` (`290³` scaling target), added pre-isosurface micro-pocket filtering, and added `prune_trapped_internal_cavities()` (identifying both negative-volume `manifold3d.decompose()` void shells and inner `trimesh.split()` shells to seal isolated SLA resin / SLS powder traps solid while keeping opened/drained chambers intact).
+- **Sub-Patch Cylinder Recovery, Adaptive Sharp Quadriflow & $C^0$ Shared-Edge NURBS (`primitives.py`, `blender_backend.py`, `cad_exporter.py`)**:
+  - Added Step `2a-cyl` sub-patch cylindrical bore/boss extraction inside freeform zones + `_apply_globfit` `parallel_cyl_axis_snaps` & X=0 cylinder mirror coupling + `_fit_sphere` face-center/normal-coplanarity guard blocking false sphere fits on 2-ring extruded cylinders.
+  - Added `_estimate_mesh_genus_and_sharp_ratio()`, `preserve_sharp` Quadriflow remeshing, genus/sharpness-adaptive NURBS & Tier B facet budgets, and canonical undirected shared-edge `_compute_shared_bezier_control_nets()` (bit-identical `C^0` continuity across quads + linear thirds across `>32°` creases).
+- **Seam-Locked Multi-Part Co-Denoising & High-Complexity Benchmark (`denoising.py`, `cli.py`, `benchmarks/high_complexity_suite.py`)**:
+  - Added `vertex_mobility` masking to `denoise_hybrid()` and `denoise_parts_seam_locked()` (surface-sampled proximity locking within `r_lock` + low-poly `<120`-face CAD guard), wired into H3.5 `native_parts` preprocessing and `ai-3d-to-cad benchmark --suite high-complexity`.
+- **Tests & Visual QA**: Added `tests/test_high_complexity_v07.py` (6/6 PASS), total **51/51 offline tests PASS**, verified all 5 high-complexity benchmark scenarios, and added `docs/assets/high_complexity_qa.png`.
+
+### 中文
+- **局部衣领分支拆分、闭环多向接触与 DBG 无死锁装配规划（`assembly.py`）**：
+  - 新增 `detect_localized_branch_splits()`（3D 主轴 + 45° 对角扫掠颈部定位）与圆柱衣领局部切断 `split_solid_localized()`，超限四肢/机翼仅沿局部截断颈剥离，彻底避免平面切刀误切中心机身与对侧肢体。
+  - 新增 AABB 预剪枝与**闭环次级平行轴接触合成**（带 `0.45 mm` 紧接触带 PCA 法向校准与 DAG 因果防环护栏），四边闭环框架可自动在闭合角点补齐对接销且零环路冲突。
+  - 新增基于有向阻塞图（DBG）的拓扑波次调度器 `plan_assembly_sequence()` 驱动 BOM 装配次序、爆炸图间距与阶段校验；`_mesh_to_ocp_solid()` 引入受 `BRepCheck_Analyzer` 保护的共面合并与自适应面片上限。
+- **`Genus ≥ 1` 内孔封口止口与多层拱桥保留拔模重建（`parting_line.py`, `draft_mold.py`, `factory_pipeline.py`）**：
+  - `PartingSurface` 新增 `inner_contours_xyz` / `inner_normals_xy` / `inner_loops()`，在带视窗/通孔结构上同步对内外双环执行 3D 扫掠止口与美工缝切割（`post_lip_overlap_mm3 = 0.0`）。
+  - `reconstruct_drafted_solid()` 升级为支持 `bridge_pct > 5.0`、净高 `> max(15 mm, 25% Z)` 宏观跨桥的开放通道保留重建（`multi_bridge_preserved=True`），并在 `DraftEnvelopeGrid.erode_solid_manifold()` 同步引入 `bridge_tunnel_edt_mm` 内壁退让防穿孔。
+- **`320³` 高精抽壳与 SLA/SLS 封闭死腔自动封印（`engineering.py`）**：
+  - Python EDT 抽壳体素上限由 `220³` 提升至 `320³` 并增设等值面前微气泡剔除；新增 `prune_trapped_internal_cavities()`，联合检测 `manifold3d.decompose()` 负体积内部空腔与封闭内表面并自动回填封印，杜绝不可排出残余树脂/粉末陷阱同时完整保留有效排液主腔。
+- **圆柱孔子面恢复、锐边 Quadriflow 与共边严格 $C^0$ Bezier 缝合（`primitives.py`, `blender_backend.py`, `cad_exporter.py`）**：
+  - 新增 `Step 2a-cyl` 自由曲面内圆柱孔/boss 提取、`_apply_globfit` 平行圆柱轴群自动对齐（`parallel_cyl_axis_snaps`）与双边镜像耦合，及 `_fit_sphere` 面心/法向共面护栏修复双环柱面误判球面缺陷。
+  - 新增 `_estimate_mesh_genus_and_sharp_ratio()` 驱动的自适应 Quadremesher（支持 `use_preserve_sharp`）、无向边标准缓存共边 `C^0` 零间隙控制网 `_compute_shared_bezier_control_nets()`（跨越 `>32°` 折角自动退回线性三分点防过冲），及自适应 Tier B 分片预算。
+- **跨部件接缝零漂移协同去噪与高复杂度基准套件（`denoising.py`, `cli.py`, `benchmarks/high_complexity_suite.py`）**：
+  - `denoise_hybrid()` 支持 `vertex_mobility` 权重掩膜，新增 `denoise_parts_seam_locked()`（表面采样紧邻锁定半径 `r_lock` + `<120` 面粗网格 CAD 跳过保护），已接入 H3.5 原生多部件预处理并新增 `ai-3d-to-cad benchmark --suite high-complexity` 与 5 场景实景质检图 `docs/assets/high_complexity_qa.png`。
+- **测试验证**：新增 `tests/test_high_complexity_v07.py`（6/6 PASS），全库 **51/51 离线单元测试全通过**。
+
+---
+
 ## v0.6.2 (2026-12-16) — Mechanical Strength, Coordinate Sync & Performance Hardening
 
 ### English

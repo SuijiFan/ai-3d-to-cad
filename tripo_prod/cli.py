@@ -16,7 +16,7 @@ from .alignment import align_and_symmetrize
 from .assembly import design_and_verify_assembly
 from .blender_backend import run_blender_workbench_4views
 from .config import PRESETS, get_preset_config
-from .denoising import denoise_hybrid
+from .denoising import denoise_hybrid, denoise_parts_seam_locked
 from .diagnostics import diagnose_mesh
 from .engineering import condition_for_manufacturing
 from .factory_pipeline import run_factory_dfm_pipeline
@@ -152,6 +152,13 @@ def _prepare_clean_mesh_and_parts(
             pmc = pm.copy()
             pmc.apply_transform(T_align)
             native_canon.append((pname, pmc))
+        if len(native_canon) >= 2:
+            native_canon, _ = denoise_parts_seam_locked(
+                native_canon,
+                cfg,
+                resolved_mode=mode,
+                source_profile=src_info.source_profile,
+            )
 
     m_den, _ = denoise_hybrid(
         m_align,
@@ -399,8 +406,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("--blender-exe", type=str, default=None)
 
     # benchmark
-    p_bench = sub.add_parser("benchmark", help="Run synthetic, real, assembly, or factory DFM benchmarks")
-    p_bench.add_argument("--suite", choices=["synthetic", "real", "assembly", "factory", "all"], default="synthetic")
+    p_bench = sub.add_parser("benchmark", help="Run synthetic, real, assembly, factory DFM, or high-complexity benchmarks")
+    p_bench.add_argument(
+        "--suite",
+        choices=["synthetic", "real", "assembly", "factory", "high-complexity", "all"],
+        default="synthetic",
+    )
     p_bench.add_argument("--out", type=Path, default=Path("benchmark_out"))
     return parser
 
@@ -699,6 +710,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             from benchmarks.factory_dfm_suite import run_factory_dfm_suite
 
             run_factory_dfm_suite(args.out / "factory_dfm")
+        if args.suite in ("high-complexity", "all"):
+            from benchmarks.high_complexity_suite import run_high_complexity_suite
+
+            run_high_complexity_suite(args.out / "high_complexity")
         return 0
 
     return 1

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import fast_simplification
 import manifold3d as m3d
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 import trimesh
 
@@ -504,6 +505,7 @@ class DraftEnvelopeGrid:
     slope_per_mm: float
     alpha_eff_deg: float
     T_from_local: np.ndarray
+    bridge_tunnel_edt_mm: Optional[np.ndarray] = None
 
     def erode_solid_manifold(self, inset_mm: float, extra_draft_deg: float = 0.0) -> Optional[m3d.Manifold]:
         """Compute smooth, drafted internal core manifold via exact 3D spherical Minkowski erosion on (U_d, L_d)."""
@@ -552,6 +554,9 @@ class DraftEnvelopeGrid:
         nz = int(np.ceil((self.z1 - self.z0) / self.dz)) + 1
         zs = self.z0 + np.arange(nz, dtype=np.float64) * self.dz
         F_in = np.minimum(U_in[:, :, None] - zs[None, None, :], zs[None, None, :] - L_in[:, :, None]).astype(np.float32)
+        if self.bridge_tunnel_edt_mm is not None and self.bridge_tunnel_edt_mm.shape == F_in.shape:
+            # Keep eroded internal core >= inset_mm away from multi-layer bridge/arch tunnels
+            F_in = np.minimum(F_in, (self.bridge_tunnel_edt_mm - float(inset_mm)).astype(np.float32))
         origin = np.array([self.xs[0], self.ys[0], self.z0], dtype=np.float64)
         core_mesh = vtk_isosurface(F_in, origin=origin, spacing=(self.pitch, self.pitch, self.dz), level=0.0)
         if len(core_mesh.faces) < 12:
@@ -567,7 +572,16 @@ class DraftEnvelopeGrid:
         if man is None or man.volume() <= 1e-2:
             return None
         comps = sorted(man.decompose(), key=lambda c: -c.volume())
-        return comps[0]
+        if len(comps) == 1:
+            return comps[0]
+        v0 = float(comps[0].volume())
+        kept = [c for c in comps if c.volume() >= max(20.0, 0.03 * v0)]
+        if len(kept) <= 1:
+            return comps[0]
+        merged = kept[0]
+        for kc in kept[1:]:
+            merged = merged + kc
+        return merged
 
 
 def _projected_area_mm2(mesh: trimesh.Trimesh, pull_axis: Tuple[float, float, float]) -> float:
@@ -730,15 +744,6 @@ def reconstruct_drafted_solid(
         pass
 
     bridge_pct = 100.0 * multi_bridge_cols / max(hit_cols, 1)
-    if bridge_pct > 8.0:
-        fail_meta = {
-            "reconstructed": False,
-            "reason": "multi_bridge_topology_detected",
-            "multi_hit_column_pct": round(bridge_pct, 2),
-            "pre_audit": pre_audit.to_summary_dict(),
-            "post_audit": pre_audit.to_summary_dict(),
-        }
-        return (mesh.copy(), fail_meta, None) if return_envelope else (mesh.copy(), fail_meta)
 
     # Continuous Euclidean Cone-Dilation Envelope Reconstruction (margin +14 mm supports deep internal core/rib erosion)
     alpha_eff = float(target_draft_deg) + 0.75
@@ -765,6 +770,8 @@ def reconstruct_drafted_solid(
 
     H_top = np.full(XX.size, -1e9, dtype=np.float64)
     H_bot = np.full(XX.size, 1e9, dtype=np.float64)
+    bridge_gaps: List[Tuple[int, int, float, float]] = []
+    min_arch_gap_fine = max(15.0, 0.25 * float(ext[2]))
     try:
         locs, idx_ray, _ = work_mesh.ray.intersects_location(
             ray_origins=origins,
@@ -774,6 +781,23 @@ def reconstruct_drafted_solid(
         if len(locs) > 0:
             np.maximum.at(H_top, idx_ray, locs[:, 2])
             np.minimum.at(H_bot, idx_ray, locs[:, 2])
+            if bridge_pct > 5.0:
+                order_f = np.argsort(idx_ray)
+                s_idx_f = idx_ray[order_f]
+                s_z_f = locs[order_f, 2]
+                uniq_cols_f, split_at_f, counts_f = np.unique(s_idx_f, return_index=True, return_counts=True)
+                multi_pos = np.where(counts_f >= 4)[0]
+                if len(multi_pos) > 0:
+                    groups_f = np.split(s_z_f, split_at_f[1:])
+                    for pos in multi_pos:
+                        col = int(uniq_cols_f[pos])
+                        zs_col = np.sort(groups_f[pos])
+                        ci, cj = divmod(col, ny)
+                        for k in range(1, len(zs_col) - 2, 2):
+                            g_lo = float(zs_col[k])
+                            g_hi = float(zs_col[k + 1])
+                            if (g_hi - g_lo) > min_arch_gap_fine:
+                                bridge_gaps.append((ci, cj, g_lo, g_hi))
     except Exception:
         pass
 
@@ -804,6 +828,50 @@ def reconstruct_drafted_solid(
     zs = z0 + np.arange(nz, dtype=np.float64) * dz
 
     F = np.minimum(U_d[:, :, None] - zs[None, None, :], zs[None, None, :] - L_d[:, :, None]).astype(np.float32)
+
+    bridge_tunnel_edt_mm: Optional[np.ndarray] = None
+    multi_bridge_preserved = False
+    if bridge_pct > 5.0 and len(bridge_gaps) >= 4 and (nx * ny * nz) <= 22_000_000:
+        tun_occ = np.zeros((nx, ny, nz), dtype=bool)
+        gap_mask_2d = np.zeros((nx, ny), dtype=bool)
+        gap_lo_2d = np.full((nx, ny), 1e9, dtype=np.float64)
+        gap_hi_2d = np.full((nx, ny), -1e9, dtype=np.float64)
+        for ci, cj, g_lo, g_hi in bridge_gaps:
+            k0 = max(0, int(np.searchsorted(zs, g_lo, side="left")))
+            k1 = min(nz, int(np.searchsorted(zs, g_hi, side="right")))
+            if k1 > k0:
+                tun_occ[ci, cj, k0:k1] = True
+                gap_mask_2d[ci, cj] = True
+                gap_lo_2d[ci, cj] = min(gap_lo_2d[ci, cj], g_lo)
+                gap_hi_2d[ci, cj] = max(gap_hi_2d[ci, cj], g_hi)
+
+        # Extend air tunnel out through open-air entrances/exits across U_d's cone flare (never into solid pillars)
+        r_open = max(2, int(np.ceil(max(3.0, max_spread * 0.25) / pitch)))
+        for di in range(-r_open, r_open + 1):
+            for dj in range(-r_open, r_open + 1):
+                if (di == 0 and dj == 0) or (di * di + dj * dj > r_open * r_open):
+                    continue
+                sx0, sx1 = max(0, di), min(nx, nx + di)
+                dx0, dx1 = max(0, -di), min(nx, nx - di)
+                sy0, sy1 = max(0, dj), min(ny, ny + dj)
+                dy0, dy1 = max(0, -dj), min(ny, ny - dj)
+                src_m = gap_mask_2d[sx0:sx1, sy0:sy1]
+                lo_s = gap_lo_2d[sx0:sx1, sy0:sy1]
+                # Only open sky / low deck outside overhead bridge (never bite full-height vertical pillars)
+                open_sky = src_m & (H_top_2d[dx0:dx1, dy0:dy1] <= lo_s + 2.0)
+                if np.any(open_sky):
+                    tun_occ[dx0:dx1, dy0:dy1, :] |= (
+                        open_sky[:, :, None] & tun_occ[sx0:sx1, sy0:sy1, :]
+                    )
+
+        if np.any(tun_occ):
+            d_out = distance_transform_edt(~tun_occ, sampling=(pitch, pitch, dz)).astype(np.float32)
+            d_in = distance_transform_edt(tun_occ, sampling=(pitch, pitch, dz)).astype(np.float32)
+            tun_sdf_mm = (d_out - d_in).astype(np.float32)
+            F = np.minimum(F, tun_sdf_mm)
+            bridge_tunnel_edt_mm = d_out
+            multi_bridge_preserved = True
+
     origin = np.array([xs[0], ys[0], z0], dtype=np.float64)
     rec = vtk_isosurface(F, origin=origin, spacing=(pitch, pitch, dz), level=0.0)
     if len(rec.faces) < 12:
@@ -842,6 +910,7 @@ def reconstruct_drafted_solid(
         slope_per_mm=slope,
         alpha_eff_deg=alpha_eff,
         T_from_local=T_from,
+        bridge_tunnel_edt_mm=bridge_tunnel_edt_mm,
     )
 
     # Measure surface deviation & post-reconstruction draft improvement
@@ -861,6 +930,8 @@ def reconstruct_drafted_solid(
         "mean_dev_mm": round(float(np.mean(dists)), 3),
         "p95_dev_mm": round(float(np.percentile(dists, 95)), 3),
         "max_dev_mm": round(float(np.max(dists)), 3),
+        "multi_hit_column_pct": round(bridge_pct, 2),
+        "multi_bridge_preserved": bool(multi_bridge_preserved),
         "pre_audit": pre_audit.to_summary_dict(),
         "post_audit": post_audit.to_summary_dict(),
     }

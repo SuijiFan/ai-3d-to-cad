@@ -332,6 +332,16 @@ def _fit_sphere(
     rms = float(np.sqrt(np.mean(res_all**2)))
     p95 = float(np.percentile(res_all, 95))
 
+    # Reject 2-ring cylinder/extrusion artifacts where vertices sit on one sphere but face centers do not,
+    # or where face normals are strictly coplanar (zero curvature along a cylinder axis)
+    fc_res = np.abs(np.linalg.norm(face_centers - center, axis=1) - radius)
+    if float(np.percentile(fc_res, 95)) > max(0.08 * radius, 0.012 * diag):
+        return None
+    if len(face_normals) >= 6:
+        _, sv_n, _ = np.linalg.svd(face_normals, full_matrices=False)
+        if sv_n[-1] < 0.08 * max(sv_n[0], 1e-12):
+            return None
+
     # Normal radial alignment
     fc_dir = face_centers - center
     fc_dir /= np.maximum(np.linalg.norm(fc_dir, axis=1, keepdims=True), 1e-12)
@@ -456,6 +466,7 @@ def _apply_globfit(
     stats = {
         "canonical_snaps": 0,
         "parallel_clusters": 0,
+        "parallel_cyl_axis_snaps": 0,
         "orthogonal_snaps": 0,
         "coplanar_snaps": 0,
         "coaxial_snaps": 0,
@@ -562,6 +573,39 @@ def _apply_globfit(
                     stats["symmetry_couples"] += 1
                     break
 
+        # Also couple mirrored off-center cylinders across X=0
+        cyl_ids_sym = [pid for pid, p in patches.items() if p.ptype == "cylinder"]
+        paired_c = set()
+        for i, ci in enumerate(cyl_ids_sym):
+            if ci in paired_c:
+                continue
+            axi = patches[ci].params["axis"]
+            ceni = patches[ci].params["center"]
+            if abs(axi[0]) < 0.03 and abs(ceni[0]) < 0.015 * diag:
+                patches[ci].params["axis"] = np.array([0.0, axi[1], axi[2]]) / max(float(np.hypot(axi[1], axi[2])), 1e-15)
+                continue
+            axi_mir = np.array([-axi[0], axi[1], axi[2]])
+            ceni_mir = np.array([-ceni[0], ceni[1], ceni[2]])
+            for cj in cyl_ids_sym[i + 1 :]:
+                if cj in paired_c:
+                    continue
+                axj = patches[cj].params["axis"]
+                cenj = patches[cj].params["center"]
+                d_m = float(np.dot(axi_mir, axj))
+                if abs(d_m) >= cos_ang and float(np.linalg.norm(ceni_mir - cenj)) <= 0.05 * diag:
+                    sgn = 1.0 if d_m >= 0.0 else -1.0
+                    avg_a = 0.5 * (axi + sgn * np.array([-axj[0], axj[1], axj[2]]))
+                    avg_a /= np.maximum(np.linalg.norm(avg_a), 1e-15)
+                    patches[ci].params["axis"] = avg_a
+                    patches[cj].params["axis"] = sgn * np.array([-avg_a[0], avg_a[1], avg_a[2]])
+                    avg_c = 0.5 * (ceni + np.array([-cenj[0], cenj[1], cenj[2]]))
+                    patches[ci].params["center"] = avg_c
+                    patches[cj].params["center"] = np.array([-avg_c[0], avg_c[1], avg_c[2]])
+                    paired_c.add(ci)
+                    paired_c.add(cj)
+                    stats["symmetry_couples"] += 1
+                    break
+
     # 4. Recompute plane offsets under frozen snapped normals, then enforce coplanarity
     verts = mesh.vertices
     faces = mesh.faces
@@ -598,8 +642,31 @@ def _apply_globfit(
                 p.params["normal"] = np.array([0.0, 0.0, -1.0])
                 p.params["offset"] = 0.0
 
-    # 5. Cylinder coaxiality & equal-radii regularization
+    # 5. Cylinder parallel-axis alignment, coaxiality & equal-radii regularization
     cyls = [p for p in patches.values() if p.ptype == "cylinder"]
+    used_ax = set()
+    for i, ci in enumerate(cyls):
+        if ci.patch_id in used_ax:
+            continue
+        ax_grp = [ci]
+        ai = ci.params["axis"]
+        for cj in cyls[i + 1 :]:
+            if cj.patch_id in used_ax:
+                continue
+            if abs(float(np.dot(ai, cj.params["axis"]))) >= cos_ang:
+                ax_grp.append(cj)
+                used_ax.add(cj.patch_id)
+        if len(ax_grp) > 1:
+            w_ax = np.zeros(3, dtype=np.float64)
+            for g in ax_grp:
+                sgn = 1.0 if float(np.dot(g.params["axis"], ai)) >= 0.0 else -1.0
+                w_ax += sgn * g.params["axis"] * g.area
+            w_ax /= np.maximum(np.linalg.norm(w_ax), 1e-15)
+            for g in ax_grp:
+                sgn = 1.0 if float(np.dot(g.params["axis"], ai)) >= 0.0 else -1.0
+                g.params["axis"] = sgn * w_ax
+            stats["parallel_cyl_axis_snaps"] += len(ax_grp) - 1
+
     coaxial_tol = 0.012 * diag
     used_c = set()
     for i, ci in enumerate(cyls):
@@ -941,6 +1008,105 @@ def fit_and_regularize_primitives(
             else:
                 patches[fid].face_indices = leftover
                 patches[fid].area = float(np.sum(areas[leftover]))
+
+    # 2a-cyl. Sub-patch cylindrical bore/boss extraction inside remaining freeform patches
+    if config.enable_primitives and len(adj) > 0:
+        large_free_cyl = [
+            pid for pid, p in list(patches.items())
+            if p.ptype == "freeform" and p.area >= max(min_patch_area, 0.03 * total_area)
+        ]
+        next_pid = (max(patches.keys()) + 1) if patches else 0
+        canon_cyl_axes = [
+            np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        ]
+        for fid in large_free_cyl:
+            if fid not in patches:
+                continue
+            fp = patches[fid]
+            rem_mask = np.zeros(n_f, dtype=bool)
+            rem_mask[fp.face_indices] = True
+
+            # Add up to 3 local SVD normal-nullspace axes from high-area face neighborhoods for oblique bores
+            cand_axes: List[np.ndarray] = list(canon_cyl_axes)
+            cur_f_all = np.where(rem_mask)[0]
+            if len(cur_f_all) >= 24:
+                sub_e_all = adj[rem_mask[adj[:, 0]] & rem_mask[adj[:, 1]]]
+                if len(sub_e_all) > 0:
+                    order_c = np.argsort(-areas[cur_f_all])
+                    seed_cands = cur_f_all[order_c[:: max(1, len(order_c) // 6)][:6]]
+                    added_svd = 0
+                    for sf_c in seed_cands:
+                        ring = np.array([sf_c], dtype=np.int64)
+                        for _ in range(2):
+                            m_edge = np.isin(sub_e_all[:, 0], ring) | np.isin(sub_e_all[:, 1], ring)
+                            if np.any(m_edge):
+                                ring = np.unique(np.concatenate([ring, sub_e_all[m_edge].ravel()]))
+                        if len(ring) >= 12:
+                            wn = face_normals[ring] * np.sqrt(areas[ring, None])
+                            _, sv, vt = np.linalg.svd(wn, full_matrices=False)
+                            if sv[1] >= 0.14 * max(sv[0], 1e-12):
+                                ax_s = vt[-1] / max(float(np.linalg.norm(vt[-1])), 1e-15)
+                                if not any(abs(float(np.dot(ax_s, ex))) > 0.996 for ex in cand_axes):
+                                    cand_axes.append(ax_s)
+                                    added_svd += 1
+                                    if added_svd >= 3:
+                                        break
+
+            for cand_ax in cand_axes:
+                ortho_mask = rem_mask & (np.abs(face_normals @ cand_ax) <= 0.22)
+                if float(np.sum(areas[ortho_mask])) < min_patch_area:
+                    continue
+                sub_e = adj[ortho_mask[adj[:, 0]] & ortho_mask[adj[:, 1]]]
+                if len(sub_e) == 0:
+                    continue
+                rows = np.concatenate([sub_e[:, 0], sub_e[:, 1]])
+                cols = np.concatenate([sub_e[:, 1], sub_e[:, 0]])
+                g = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n_f, n_f))
+                n_comp_c, comp_lbl = connected_components(g, directed=False, return_labels=True)
+                ortho_idx = np.where(ortho_mask)[0]
+                lbl_vals, lbl_counts = np.unique(comp_lbl[ortho_idx], return_counts=True)
+                comp_sizes = sorted(zip(lbl_vals.tolist(), lbl_counts.tolist()), key=lambda x: -x[1])
+                for cl, cnt in comp_sizes[:16]:
+                    if cnt < 16:
+                        continue
+                    c_faces = ortho_idx[comp_lbl[ortho_idx] == cl]
+                    c_faces = c_faces[rem_mask[c_faces]]
+                    if len(c_faces) < 16:
+                        continue
+                    c_area = float(np.sum(areas[c_faces]))
+                    if c_area < min_patch_area:
+                        continue
+                    c_v = v[np.unique(f[c_faces].ravel())]
+                    pn, pd, p_rms, p_p95 = _fit_plane(c_v, face_normals[c_faces], areas[c_faces])
+                    if _is_truly_planar(v, f, c_faces, face_normals, pn, pd, p_rms, p_p95, plane_tol, max_p90_normal_deg=max_p90_normal):
+                        continue
+                    cyl = _fit_cylinder(c_v, face_centers[c_faces], face_normals[c_faces], areas[c_faces], diag)
+                    if cyl is not None and cyl["rms"] <= cyl_tol and cyl["p95"] <= 2.8 * cyl_tol and cyl["rms"] < 0.7 * p_rms:
+                        labels[c_faces] = next_pid
+                        patches[next_pid] = PrimitivePatch(
+                            patch_id=next_pid,
+                            ptype="cylinder",
+                            face_indices=c_faces,
+                            area=c_area,
+                            rms_before=cyl["rms"],
+                            params={
+                                "axis": cyl["axis"],
+                                "center": cyl["center"],
+                                "radius": cyl["radius"],
+                                "outward": cyl["outward"],
+                            },
+                        )
+                        next_pid += 1
+                        rem_mask[c_faces] = False
+
+            leftover_cyl = np.where(rem_mask)[0]
+            if len(leftover_cyl) == 0:
+                del patches[fid]
+            else:
+                patches[fid].face_indices = leftover_cyl
+                patches[fid].area = float(np.sum(areas[leftover_cyl]))
 
     # 2b. Coplanar / Coaxial small-patch absorption pass (unites boundary slivers back into parent planes/cylinders)
     if config.enable_primitives and len(adj) > 0:

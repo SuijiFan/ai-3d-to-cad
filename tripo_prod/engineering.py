@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import manifold3d as m3d
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, label
 from shapely.geometry import MultiPoint, Point
 import trimesh
 
@@ -62,6 +62,70 @@ def punch_paired_drain_and_vent_holes(
     }
 
 
+def prune_trapped_internal_cavities(
+    mesh: trimesh.Trimesh,
+    min_void_volume_mm3: float = 0.05,
+) -> Tuple[trimesh.Trimesh, Dict[str, Any]]:
+    """Detect and seal completely enclosed internal void shells (trapped SLA resin / SLS powder) within connected solids."""
+    man = to_manifold(mesh)
+    if man is None or len(mesh.faces) == 0:
+        return mesh.copy(), {
+            "trapped_cavities_pruned": 0,
+            "pruned_volume_mm3": 0.0,
+            "watertight": bool(mesh.is_watertight),
+        }
+
+    solids_out: List[m3d.Manifold] = []
+    pruned_count = 0
+    pruned_vol = 0.0
+    for comp in man.decompose():
+        cvol = float(comp.volume())
+        if cvol < -float(min_void_volume_mm3):
+            pruned_count += 1
+            pruned_vol += abs(cvol)
+            continue
+        if cvol <= 1e-4:
+            continue
+        cm = from_manifold(comp)
+        shells = cm.split(only_watertight=False)
+        if len(shells) <= 1:
+            solids_out.append(comp)
+            continue
+
+        outer_shells: List[trimesh.Trimesh] = []
+        for s in shells:
+            sv = float(s.volume) if s.is_watertight else 0.0
+            if sv < -float(min_void_volume_mm3):
+                pruned_count += 1
+                pruned_vol += abs(sv)
+            else:
+                outer_shells.append(s)
+
+        if not outer_shells:
+            solids_out.append(comp)
+            continue
+        outer_dom = max(outer_shells, key=lambda x: abs(float(x.volume)) if x.is_watertight else len(x.faces))
+        om = to_manifold(outer_dom)
+        solids_out.append(om if (om is not None and om.volume() > 1e-4) else comp)
+
+    if not solids_out:
+        return mesh.copy(), {
+            "trapped_cavities_pruned": 0,
+            "pruned_volume_mm3": 0.0,
+            "watertight": bool(mesh.is_watertight),
+        }
+
+    merged = solids_out[0]
+    for s in solids_out[1:]:
+        merged = merged + s
+    out_mesh = from_manifold(merged)
+    return out_mesh, {
+        "trapped_cavities_pruned": int(pruned_count),
+        "pruned_volume_mm3": round(float(pruned_vol), 3),
+        "watertight": bool(out_mesh.is_watertight),
+    }
+
+
 def _python_sdf_shell_fallback(
     mesh: trimesh.Trimesh,
     wall_mm: float,
@@ -75,8 +139,8 @@ def _python_sdf_shell_fallback(
     grid_min = bmin - pad
     grid_max = bmax + pad
     shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
-    if np.prod(shape) > 220**3:
-        scale_up = float((np.prod(shape) / (200**3)) ** (1.0 / 3.0))
+    if np.prod(shape) > 320**3:
+        scale_up = float((np.prod(shape) / (290**3)) ** (1.0 / 3.0))
         voxel_mm *= scale_up
         shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
 
@@ -93,6 +157,22 @@ def _python_sdf_shell_fallback(
     dist_in = (distance_transform_edt(occ) * voxel_mm).astype(np.float32)
     if float(np.max(dist_in)) <= float(wall_mm):
         return mesh
+
+    # Suppress sub-drainable hairline micro-bubbles / clogged sub-millimeter pockets before isosurface
+    cav_mask = dist_in > float(wall_mm)
+    min_pocket_voxels = max(8, int(np.ceil(max(20.0, 2.0 * (float(wall_mm) ** 3)) / max(float(voxel_mm) ** 3, 1e-6))))
+    lbl, n_comp = label(cav_mask)
+    if n_comp > 1:
+        counts = np.bincount(lbl.ravel())
+        keep_ids = np.where(counts >= min_pocket_voxels)[0]
+        keep_ids = keep_ids[keep_ids > 0]
+        if len(keep_ids) > 0:
+            kept_mask = np.isin(lbl, keep_ids)
+            dist_in = np.where(
+                cav_mask & (~kept_mask),
+                np.minimum(dist_in, np.float32(float(wall_mm) - 0.35 * float(voxel_mm))),
+                dist_in,
+            )
 
     inner_mesh = vtk_isosurface(dist_in, origin=grid_min, spacing=voxel_mm, level=float(wall_mm))
     if len(inner_mesh.faces) == 0:
@@ -322,6 +402,10 @@ def condition_for_manufacturing(
                 hole_diam_mm=float(config.drain_hole_mm),
             )
             shell_meta["drain_holes"] = drain_info
+
+        if config.open_bottom or (config.drain_hole_mm is not None and config.drain_hole_mm > 0):
+            cur, prune_info = prune_trapped_internal_cavities(cur)
+            shell_meta["trapped_cavity_pruning"] = prune_info
 
         post_vol = float(cur.volume) if cur.is_watertight else 0.0
         shell_meta.update(

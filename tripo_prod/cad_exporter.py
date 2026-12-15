@@ -768,6 +768,104 @@ def _try_build_surface_of_revolution(
         return None
 
 
+def _estimate_mesh_genus_and_sharp_ratio(
+    mesh: trimesh.Trimesh,
+    sharp_deg: float = 32.0,
+) -> Tuple[int, float]:
+    """Estimate topological genus g and fraction of sharp dihedral edges (> sharp_deg) on a mesh."""
+    try:
+        wm = mesh.copy()
+        wm.merge_vertices()
+        sharp_ratio = 0.0
+        if len(wm.face_adjacency_angles) > 0:
+            sharp_ratio = float(np.mean(wm.face_adjacency_angles > np.radians(sharp_deg)))
+        genus = 0
+        if wm.is_watertight and len(wm.faces) > 0:
+            chi = int(len(wm.vertices)) - int(len(wm.edges_unique)) + int(len(wm.faces))
+            genus = max(0, int(round((2 - chi) / 2.0)))
+        return genus, sharp_ratio
+    except Exception:
+        return 0, 0.0
+
+
+def _compute_shared_bezier_control_nets(
+    verts: np.ndarray,
+    normals: np.ndarray,
+    quads: np.ndarray,
+    sharp_deg: float = 32.0,
+) -> Tuple[List[np.ndarray], int]:
+    """Compute (4,4,3) bicubic PN-Quad control nets with canonical shared C0 edge points and crease-linear splits."""
+    v_arr = np.asarray(verts, dtype=np.float64)
+    n_arr = np.asarray(normals, dtype=np.float64)
+    n_arr = np.divide(n_arr, np.maximum(np.linalg.norm(n_arr, axis=1, keepdims=True), 1e-12))
+    q_arr = np.asarray(quads, dtype=np.int64)
+
+    q_norms = np.zeros((len(q_arr), 3), dtype=np.float64)
+    edge_quads: Dict[Tuple[int, int], List[int]] = {}
+    for qi, (a, b, c, d) in enumerate(q_arr):
+        cr = np.cross(v_arr[c] - v_arr[a], v_arr[d] - v_arr[b])
+        clen = float(np.linalg.norm(cr))
+        q_norms[qi] = (cr / clen) if clen > 1e-12 else n_arr[a]
+        for u_e, v_e in ((a, b), (b, c), (c, d), (d, a)):
+            key = (int(min(u_e, v_e)), int(max(u_e, v_e)))
+            edge_quads.setdefault(key, []).append(qi)
+
+    cos_crease = float(np.cos(np.radians(sharp_deg)))
+    edge_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+    crease_edges = 0
+
+    def get_shared_cubic_edge(u_v: int, v_v: int) -> Tuple[np.ndarray, np.ndarray]:
+        nonlocal crease_edges
+        u_i, v_i = int(u_v), int(v_v)
+        lo, hi = (u_i, v_i) if u_i < v_i else (v_i, u_i)
+        key = (lo, hi)
+        if key not in edge_cache:
+            p_lo, p_hi = v_arr[lo], v_arr[hi]
+            q_inc = edge_quads.get(key, [])
+            is_crease = False
+            if len(q_inc) >= 2 and float(np.dot(q_norms[q_inc[0]], q_norms[q_inc[1]])) < cos_crease:
+                is_crease = True
+            if is_crease:
+                d_vec = p_hi - p_lo
+                c_lo = p_lo + d_vec / 3.0
+                c_hi = p_hi - d_vec / 3.0
+                crease_edges += 1
+            else:
+                d_vec = p_hi - p_lo
+                t0 = d_vec - np.dot(d_vec, n_arr[lo]) * n_arr[lo]
+                t1 = d_vec - np.dot(d_vec, n_arr[hi]) * n_arr[hi]
+                c_lo = p_lo + t0 / 3.0
+                c_hi = p_hi - t1 / 3.0
+            edge_cache[key] = (c_lo, c_hi)
+        c_lo, c_hi = edge_cache[key]
+        return (c_lo, c_hi) if u_i == lo else (c_hi, c_lo)
+
+    nets: List[np.ndarray] = []
+    for i0, i1, i2, i3 in q_arr:
+        p0, p1, p2, p3 = v_arr[i0], v_arr[i1], v_arr[i2], v_arr[i3]
+        P = np.zeros((4, 4, 3), dtype=np.float64)
+        P[0, 0], P[3, 0], P[3, 3], P[0, 3] = p0, p1, p2, p3
+        P[1, 0], P[2, 0] = get_shared_cubic_edge(i0, i1)
+        P[3, 1], P[3, 2] = get_shared_cubic_edge(i1, i2)
+        P[1, 3], P[2, 3] = get_shared_cubic_edge(i3, i2)
+        P[0, 1], P[0, 2] = get_shared_cubic_edge(i0, i3)
+        for iu in (1, 2):
+            au = iu / 3.0
+            for iv in (1, 2):
+                av = iv / 3.0
+                lu = (1.0 - au) * P[0, iv] + au * P[3, iv]
+                lv = (1.0 - av) * P[iu, 0] + av * P[iu, 3]
+                bi = (
+                    (1.0 - au) * (1.0 - av) * P[0, 0]
+                    + au * (1.0 - av) * P[3, 0]
+                    + (1.0 - au) * av * P[0, 3]
+                    + au * av * P[3, 3]
+                )
+                P[iu, iv] = lu + lv - bi
+        nets.append(P)
+    return nets, crease_edges
+
+
 def _try_build_pn_quad_nurbs_solid(
     mesh: trimesh.Trimesh,
     out_step: Path,
@@ -778,6 +876,18 @@ def _try_build_pn_quad_nurbs_solid(
     if not (config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists()):
         return None
 
+    genus, sharp_ratio = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
+    target_quads = int(
+        min(
+            4800,
+            max(
+                config.cad_nurbs_quads,
+                config.cad_nurbs_quads + 450 * genus + int(1800 * min(sharp_ratio, 0.35)),
+            ),
+        )
+    )
+    preserve_sharp = bool(sharp_ratio >= 0.045)
+
     tmp_stl = out_step.parent / "_tmp_nurbs_in.stl"
     tmp_json = out_step.parent / "_tmp_nurbs_quad.json"
     mesh.export(str(tmp_stl))
@@ -786,7 +896,8 @@ def _try_build_pn_quad_nurbs_solid(
             blender_exe=config.blender_exe,
             in_stl_mm=tmp_stl,
             out_json=tmp_json,
-            target_quads=config.cad_nurbs_quads,
+            target_quads=target_quads,
+            preserve_sharp=preserve_sharp,
         )
         payload = json.loads(tmp_json.read_text(encoding="utf-8"))
     except Exception:
@@ -804,40 +915,9 @@ def _try_build_pn_quad_nurbs_solid(
     if len(verts) < 8 or len(quads) < 24:
         return None
 
-    # Ensure unit vertex normals
-    n_lens = np.linalg.norm(normals, axis=1, keepdims=True)
-    normals = np.divide(normals, np.maximum(n_lens, 1e-12))
-
-    def cubic_edge(p0: np.ndarray, n0: np.ndarray, p1: np.ndarray, n1: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        d = p1 - p0
-        t0 = d - np.dot(d, n0) * n0
-        t1 = d - np.dot(d, n1) * n1
-        return p0 + t0 / 3.0, p1 - t1 / 3.0
-
+    nets, crease_edges = _compute_shared_bezier_control_nets(verts, normals, quads, sharp_deg=32.0)
     bz_faces: List[Any] = []
-    for i0, i1, i2, i3 in quads:
-        p0, p1, p2, p3 = verts[i0], verts[i1], verts[i2], verts[i3]
-        n0, n1, n2, n3 = normals[i0], normals[i1], normals[i2], normals[i3]
-        P = np.zeros((4, 4, 3), dtype=np.float64)
-        P[0, 0], P[3, 0], P[3, 3], P[0, 3] = p0, p1, p2, p3
-        P[1, 0], P[2, 0] = cubic_edge(p0, n0, p1, n1)
-        P[3, 1], P[3, 2] = cubic_edge(p1, n1, p2, n2)
-        P[1, 3], P[2, 3] = cubic_edge(p3, n3, p2, n2)
-        P[0, 1], P[0, 2] = cubic_edge(p0, n0, p3, n3)
-        for iu in (1, 2):
-            au = iu / 3.0
-            for iv in (1, 2):
-                av = iv / 3.0
-                lu = (1.0 - au) * P[0, iv] + au * P[3, iv]
-                lv = (1.0 - av) * P[iu, 0] + av * P[iu, 3]
-                bi = (
-                    (1.0 - au) * (1.0 - av) * P[0, 0]
-                    + au * (1.0 - av) * P[3, 0]
-                    + (1.0 - au) * av * P[0, 3]
-                    + au * av * P[3, 3]
-                )
-                P[iu, iv] = lu + lv - bi
-
+    for P in nets:
         arr = TColgp_Array2OfPnt(1, 4, 1, 4)
         for iu in range(4):
             for iv in range(4):
@@ -877,7 +957,13 @@ def _try_build_pn_quad_nurbs_solid(
         "analytical_area_pct": 0.0,
         "nurbs_quad_area_pct": 100.0,
         "facet_area_pct": 0.0,
-        "nurbs_quad_stats": qmeta,
+        "nurbs_quad_stats": {
+            **qmeta,
+            "mesh_genus": int(genus),
+            "sharp_edge_ratio": round(float(sharp_ratio), 4),
+            "target_quads_requested": int(target_quads),
+            "crease_bezier_edges": int(crease_edges),
+        },
         **rt,
     }
 
@@ -916,12 +1002,13 @@ def export_hybrid_step(
             return nurbs_res
 
     # Tier B: Analytical Plane / Cylinder / Cone / Sphere + unified facets
+    genus_b, _ = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
     valid_faces: List[Any] = []
     analytical_area = 0.0
     facet_area = 0.0
     analytical_built = 0
     fallback_patches = 0
-    total_facet_budget = 6000
+    total_facet_budget = min(14000, max(6000, 5000 + 120 * len(prim_model.patches) + 1000 * genus_b))
 
     for patch in prim_model.patches.values():
         built: List[Any] = []

@@ -260,10 +260,10 @@ def _render_factory_qa(
         f"    Standoffs={inj.get('packaging_features', {}).get('standoffs_built', 0)} | Ports={len(inj.get('packaging_features', {}).get('ports_cut', []))}",
         f"[#5 Parting] Mode={parting.mode} (ΔZ={2*parting.z_amplitude_mm:.2f} mm) | Lip-Groove={lip_ok} | Reveal={report['parting']['reveal'].get('style', 'none')}",
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v0.6.2] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v0.7.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v0.6.2)", fontsize=10.5, fontweight="bold")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v0.7.0)", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -752,7 +752,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "0.6.2",
+        "version": "0.7.0",
         "material": {
             "name": material.name,
             "display_name": material.display_name,
@@ -793,7 +793,7 @@ def run_factory_dfm_pipeline(
     files["report_json"] = str(rep_json)
 
     md_lines = [
-        f"# Factory DFM Engineering Report (`{stem}` — v0.6.2)",
+        f"# Factory DFM Engineering Report (`{stem}` — v0.7.0)",
         "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",

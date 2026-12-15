@@ -13,10 +13,11 @@ Combines:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.sparse import csr_matrix
+from scipy.spatial import cKDTree
 import trimesh
 
 from .config import OptimizationConfig
@@ -207,12 +208,19 @@ def denoise_hybrid(
     config: OptimizationConfig,
     resolved_mode: str = "hybrid",
     source_profile: Optional[str] = None,
+    vertex_mobility: Optional[np.ndarray] = None,
 ) -> Tuple[trimesh.Trimesh, Dict[str, Any]]:
     """Apply hybrid feature-preserving normal filtering, position integration, and organic Taubin pass."""
     v0 = np.asarray(mesh.vertices, dtype=np.float64).copy()
     f = np.asarray(mesh.faces, dtype=np.int64)
     if len(f) == 0:
-        return mesh.copy(), {"nni_deg_rms_before": 0.0, "nni_deg_rms_after": 0.0}
+        return mesh.copy(), {"nni_deg_rms_before": 0.0, "nni_deg_rms_after": 0.0, "seam_locked_vertices": 0}
+
+    mob: Optional[np.ndarray] = None
+    if vertex_mobility is not None:
+        m_arr = np.asarray(vertex_mobility, dtype=np.float64).ravel()
+        if len(m_arr) == len(v0):
+            mob = np.clip(m_arr, 0.0, 1.0)
 
     nni_before = compute_normal_noise_index(mesh, crease_angle_deg=config.crease_angle_deg)
     adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
@@ -304,6 +312,8 @@ def denoise_hybrid(
         v_disp = np.zeros_like(v)
         np.add.at(v_disp, flat_v, disp)
         v_step = v_disp / v_area_sum[:, None] + fid_w * (v0 - v)
+        if mob is not None:
+            v_step = v_step * mob[:, None]
         v_cand = v + alpha * v_step
 
         # Fold-over guard: verify no face flips relative to original normal
@@ -321,6 +331,8 @@ def denoise_hybrid(
         org_w = _compute_organic_vertex_weights(
             len(v), f, adj, n_post, crease_angle_deg=config.crease_angle_deg, mode=resolved_mode
         )
+        if mob is not None:
+            org_w = org_w * mob
         v_taubin = _taubin_selective(v, edges, org_w, iters=taubin_iters)
         _, n_t, a_t = _compute_face_geometry(v_taubin, f)
         bad_faces = (np.einsum("ij,ij->i", n_t, orig_normals) < 0.05) | (a_t <= 1e-14)
@@ -354,5 +366,90 @@ def denoise_hybrid(
         "hops_used": int(hops),
         "p2_lowpoly_guard": bool(p2_guard),
         "chunked_bilateral": bool(use_chunked),
+        "seam_locked_vertices": int(np.sum(mob <= 1e-6)) if mob is not None else 0,
     }
     return out, meta
+
+
+def denoise_parts_seam_locked(
+    parts: List[Tuple[str, trimesh.Trimesh]],
+    config: OptimizationConfig,
+    resolved_mode: str = "hybrid",
+    source_profile: Optional[str] = None,
+    seam_radius_mm: Optional[float] = None,
+) -> Tuple[List[Tuple[str, trimesh.Trimesh]], Dict[str, Any]]:
+    """Co-denoise multi-part assemblies while zero-mobility locking mating seam boundary vertices."""
+    if not parts:
+        return [], {"parts_count": 0, "seam_locked_vertices_total": 0}
+    if len(parts) == 1:
+        name0, m0 = parts[0]
+        d0, m0_meta = denoise_hybrid(m0, config, resolved_mode=resolved_mode, source_profile=source_profile)
+        return [(name0, d0)], {
+            "parts_count": 1,
+            "seam_locked_vertices_total": 0,
+            "mean_nni_reduction_pct": float(m0_meta.get("nni_reduction_pct", 0.0)),
+        }
+
+    bmins = np.array([m.bounds[0] for _, m in parts], dtype=np.float64)
+    bmaxs = np.array([m.bounds[1] for _, m in parts], dtype=np.float64)
+    all_min = np.min(bmins, axis=0)
+    all_max = np.max(bmaxs, axis=0)
+    diag = max(float(np.linalg.norm(all_max - all_min)), 1e-6)
+
+    r_lock = float(seam_radius_mm) if seam_radius_mm is not None else float(np.clip(0.012 * diag, 0.8, 3.0))
+    r_blend = max(r_lock + 1.0, 2.5 * r_lock)
+    trees: List[Optional[cKDTree]] = []
+    for _, m in parts:
+        mv = np.asarray(m.vertices, dtype=np.float64)
+        if len(mv) == 0 or len(m.faces) == 0:
+            trees.append(None)
+            continue
+        try:
+            n_samp = min(6000, max(1200, len(m.faces) * 4))
+            ms, _ = trimesh.sample.sample_surface(m, n_samp, seed=7)
+            pts_tree = np.vstack([mv, np.asarray(ms, dtype=np.float64)])
+        except Exception:
+            pts_tree = mv
+        trees.append(cKDTree(pts_tree))
+
+    denoised_parts: List[Tuple[str, trimesh.Trimesh]] = []
+    total_locked = 0
+    red_pcts: List[float] = []
+    for i, (pname, pm) in enumerate(parts):
+        verts_i = np.asarray(pm.vertices, dtype=np.float64)
+        if len(verts_i) == 0:
+            denoised_parts.append((pname, pm.copy()))
+            continue
+        if len(pm.faces) < 120:
+            denoised_parts.append((pname, pm.copy()))
+            total_locked += len(verts_i)
+            red_pcts.append(0.0)
+            continue
+        d_min = np.full(len(verts_i), np.inf, dtype=np.float64)
+        for j in range(len(parts)):
+            if j == i or trees[j] is None:
+                continue
+            if np.any(bmins[j] - r_blend > bmaxs[i]) or np.any(bmaxs[j] + r_blend < bmins[i]):
+                continue
+            dj, _ = trees[j].query(verts_i, distance_upper_bound=r_blend + 1e-6)
+            d_min = np.minimum(d_min, dj)
+
+        mob = np.clip((d_min - r_lock) / max(r_blend - r_lock, 1e-6), 0.0, 1.0)
+        p_out, p_meta = denoise_hybrid(
+            pm,
+            config,
+            resolved_mode=resolved_mode,
+            source_profile=source_profile,
+            vertex_mobility=mob,
+        )
+        denoised_parts.append((pname, p_out))
+        total_locked += int(p_meta.get("seam_locked_vertices", 0))
+        red_pcts.append(float(p_meta.get("nni_reduction_pct", 0.0)))
+
+    return denoised_parts, {
+        "parts_count": len(parts),
+        "seam_lock_radius_mm": round(r_lock, 3),
+        "seam_blend_radius_mm": round(r_blend, 3),
+        "seam_locked_vertices_total": int(total_locked),
+        "mean_nni_reduction_pct": round(float(np.mean(red_pcts)) if red_pcts else 0.0, 2),
+    }

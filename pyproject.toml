@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-3d-to-cad"
-version = "0.6.2"
+version = "0.7.0"
 description = "Convert AI 3D meshes (Tripo 3.5, Hunyuan3D, Meshy, Trellis, GLB/STL) to STEP/B-Rep CAD, multi-part 3D prints, Bambu G-code & injection-molding DFM | AI 3D 模型转 STEP 实体、3D打印拆件切片与注塑 DFM 工程图引擎"
 readme = "README.md"
 license = { text = "MIT" }
