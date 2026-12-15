@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripo-prod"
+version = "0.6.2"
+description = "Production-grade Tripo 3.5 AI mesh optimizer: 7-stage remeshing, 3D printing & Bambu slicing, DFA assembly, NURBS/STEP CAD, injection-molding DFM & 2D drawings | 面向 Tripo 3.5 的落地级产品网格重整、3D打印切片、DFA装配、STEP逆向与注塑DFM工程图引擎"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "SuijiFan" }]
+requires-python = ">=3.11"
+keywords = [
+    "tripo3d",
+    "ai-3d",
+    "3d-printing",
+    "bambu-studio",
+    "cad",
+    "step",
+    "dfm",
+    "injection-molding",
+    "blender",
+    "cadquery",
+    "mesh-processing",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "trimesh>=4.4",
+    "manifold3d>=2.5",
+    "fast-simplification>=0.1.7",
+    "cadquery>=2.4",
+    "shapely>=2.0",
+    "networkx>=3.2",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+    "scikit-learn>=1.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/SuijiFan/tripo-prod-optimizer"
+Repository = "https://github.com/SuijiFan/tripo-prod-optimizer"
+Issues = "https://github.com/SuijiFan/tripo-prod-optimizer/issues"
+Changelog = "https://github.com/SuijiFan/tripo-prod-optimizer/blob/main/CHANGELOG.md"
+
+[project.scripts]
+tripo-prod = "tripo_prod.cli:main"
+tripo-v35 = "tripo_prod.tripo_v35:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tripo_prod*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

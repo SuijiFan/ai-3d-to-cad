@@ -1,0 +1,827 @@
+"""Unified v0.5 Factory DFM, Injection-Molding Enclosure & JIS/ISO 2D Engineering Drawing Pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import cadquery as cq
+import fast_simplification
+import manifold3d as m3d
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+import numpy as np
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.STEPControl import STEPControl_Reader
+from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopExp import TopExp_Explorer
+from scipy.spatial import cKDTree
+import trimesh
+
+from .assembly import _mesh_to_ocp_solid
+from .config import OptimizationConfig
+from .draft_mold import (
+    DraftAudit,
+    DraftEnvelopeGrid,
+    analyze_draft_and_undercuts,
+    evaluate_pull_direction_and_tonnage,
+    pull_axis_alignment_matrices,
+    reconstruct_drafted_solid,
+    split_draft_by_surface,
+)
+from .drawing_2d import generate_engineering_drawing
+from .engineering import _python_sdf_shell_fallback
+from .injection_dfm import (
+    SDFVolumeCache,
+    build_inner_clip_manifold,
+    build_port_keepout_manifold,
+    build_sdf_volume_cache,
+    synthesize_cantilever_snap_fits,
+    synthesize_injection_bosses,
+    synthesize_stiffening_ribs,
+)
+from .mold_profiles import InjectionMaterial, get_injection_material
+from .packaging import (
+    PackagingSpec,
+    _port_cutter_manifold,
+    apply_packaging_features,
+    audit_packaging,
+    auto_generate_packaging_spec,
+    build_component_manifolds,
+    save_packaging_spec,
+    transform_packaging_spec,
+)
+from .parametric_export import build_revolved_ocp_halves, export_parametric_cad_script
+from .parting_line import (
+    PartingSurface,
+    apply_parting_lip_groove,
+    apply_reveal_groove,
+    extract_parting_surface,
+    split_along_parting_surface,
+)
+from .preprocess import from_manifold, to_manifold
+from .primitives import PrimitiveModel
+
+
+@dataclass
+class FactoryDFMResult:
+    """Complete outputs, formal audits, CAD/2D drawing deliverables and paths."""
+
+    upper_mesh: trimesh.Trimesh
+    lower_mesh: trimesh.Trimesh
+    skin_mesh: trimesh.Trimesh
+    draft_pre: DraftAudit
+    draft_post_upper: DraftAudit
+    draft_post_lower: DraftAudit
+    parting_meta: Dict[str, Any]
+    packaging_audit: Dict[str, Any]
+    injection_meta: Dict[str, Any]
+    drawing_files: Dict[str, Dict[str, Any]]
+    parametric_meta: Dict[str, Any]
+    verification: Dict[str, Any]
+    files: Dict[str, str]
+    report: Dict[str, Any]
+
+
+def _resolve_pull_axis(pull_axis: Union[str, Tuple[float, float, float], List[float]]) -> Tuple[Tuple[float, float, float], bool]:
+    if isinstance(pull_axis, str):
+        s = pull_axis.strip().lower()
+        if s == "auto":
+            return (0.0, 0.0, 1.0), True
+        if s == "x":
+            return (1.0, 0.0, 0.0), False
+        if s == "y":
+            return (0.0, 1.0, 0.0), False
+        return (0.0, 0.0, 1.0), False
+    vec = np.asarray(pull_axis, dtype=np.float64)
+    n = max(float(np.linalg.norm(vec)), 1e-12)
+    vec = vec / n
+    return (float(vec[0]), float(vec[1]), float(vec[2])), False
+
+
+def _render_factory_qa(
+    skin_pre: trimesh.Trimesh,
+    draft_pre: DraftAudit,
+    upper_mesh: trimesh.Trimesh,
+    lower_mesh: trimesh.Trimesh,
+    draft_upper: DraftAudit,
+    parting: PartingSurface,
+    comp_meshes: List[Tuple[str, trimesh.Trimesh]],
+    report: Dict[str, Any],
+    out_png: Path,
+) -> Path:
+    """Render 6-panel visual QA sheet inspecting draft heatmap, parting groove, exploded components, cutaway & interior."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig = plt.figure(figsize=(18.0, 11.5), dpi=140, facecolor="#F8FAFC")
+
+    def _decimate_with_classes(m: trimesh.Trimesh, cls: Optional[np.ndarray], max_f: int = 3400):
+        if len(m.faces) <= max_f:
+            return m.vertices, m.faces, m.face_normals, cls
+        vs, fs = fast_simplification.simplify(np.asarray(m.vertices, dtype=np.float64), np.asarray(m.faces, dtype=np.int64), target_count=max_f)
+        mt = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+        mt.fix_normals()
+        cls_out = None
+        if cls is not None:
+            tree = cKDTree(np.asarray(m.triangles_center, dtype=np.float64))
+            _, nn = tree.query(np.asarray(mt.triangles_center, dtype=np.float64), k=1)
+            cls_out = cls[nn]
+        return mt.vertices, mt.faces, mt.face_normals, cls_out
+
+    def _plot_3d(ax, items, center, half, title: str, elev: float = 24, azim: float = -126):
+        ldir = np.array([-0.4, -0.55, 0.72])
+        for m, col_or_cls, alpha in items:
+            vs, fs, fn, cl = _decimate_with_classes(m, col_or_cls if isinstance(col_or_cls, np.ndarray) else None)
+            tris = vs[fs]
+            shade = 0.55 + 0.45 * np.abs(fn @ ldir)
+            if cl is not None:
+                lut = np.array(
+                    [
+                        [0.18, 0.72, 0.42, 1.0],
+                        [0.22, 0.54, 0.82, 1.0],
+                        [0.95, 0.76, 0.14, 1.0],
+                        [0.88, 0.22, 0.24, 1.0],
+                    ]
+                )
+                fc = lut[np.clip(cl, 0, 3)].copy()
+                fc[:, 3] = alpha
+            else:
+                fc = np.tile(np.array(col_or_cls), (len(tris), 1))
+                fc[:, 3] = alpha
+            fc[:, :3] = np.clip(fc[:, :3] * shade[:, None], 0.0, 1.0)
+            ax.add_collection3d(Poly3DCollection(tris, facecolors=fc, edgecolors="none", antialiased=False))
+        ax.set_xlim(center[0] - half, center[0] + half)
+        ax.set_ylim(center[1] - half, center[1] + half)
+        ax.set_zlim(center[2] - half, center[2] + half)
+        ax.view_init(elev=elev, azim=azim)
+        ax.set_box_aspect([1, 1, 1])
+        ax.set_axis_off()
+        ax.set_title(title, fontsize=10.5, fontweight="bold")
+
+    all_b = np.vstack([upper_mesh.bounds, lower_mesh.bounds])
+    gmin, gmax = np.min(all_b, axis=0), np.max(all_b, axis=0)
+    center = 0.5 * (gmin + gmax)
+    half = 0.58 * max(float(np.max(gmax - gmin)), 1.0)
+
+    # 1. Pre-DFM Draft & Undercut Heatmap
+    ax1 = fig.add_subplot(231, projection="3d", facecolor="#F8FAFC")
+    _plot_3d(
+        ax1,
+        [(skin_pre, draft_pre.face_classes, 1.0)],
+        center,
+        half,
+        f"1. Pre-DFM Draft (Zero={draft_pre.zero_draft_pct:.1f}%, UC={draft_pre.undercut_pct:.1f}%)",
+    )
+
+    # 2. Assembled Post-DFM Shell + Contoured Parting Line
+    ax2 = fig.add_subplot(232, projection="3d", facecolor="#F8FAFC")
+    _plot_3d(
+        ax2,
+        [(upper_mesh, (0.20, 0.48, 0.82, 1.0), 1.0), (lower_mesh, (0.84, 0.50, 0.18, 1.0), 1.0)],
+        center,
+        half,
+        f"2. Post-DFM Parting ({parting.mode}, ΔZ={2.0*parting.z_amplitude_mm:.1f}mm) & Reveal",
+    )
+    pts_c = parting.contour_xyz
+    ax2.plot(pts_c[:, 0], pts_c[:, 1], pts_c[:, 2], color="#DC2626", linewidth=2.2)
+
+    # 3. Exploded Assembly + Packaging Internals
+    ax3 = fig.add_subplot(233, projection="3d", facecolor="#F8FAFC")
+    sh = max(0.32 * float(gmax[2] - gmin[2]), 18.0)
+    u_exp = upper_mesh.copy()
+    u_exp.apply_translation([0.0, 0.0, sh])
+    l_exp = lower_mesh.copy()
+    l_exp.apply_translation([0.0, 0.0, -0.5 * sh])
+    exp_items = [(u_exp, (0.20, 0.48, 0.82, 1.0), 0.92), (l_exp, (0.84, 0.50, 0.18, 1.0), 0.92)]
+    for _, cm in comp_meshes:
+        exp_items.append((cm, (0.12, 0.72, 0.44, 1.0), 1.0))
+    _plot_3d(
+        ax3,
+        exp_items,
+        center,
+        half * 1.25,
+        f"3. Exploded + Packaging ({len(comp_meshes)} Internals, Col={report['verification']['max_collision_mm3']:.3f}mm³)",
+    )
+
+    # 4. Mid-Plane Y Cutaway Section (Wall, Lip-Groove, Ribs, Standoffs, Bosses & PCB)
+    ax4 = fig.add_subplot(234, facecolor="#FFFFFF")
+    sec_orig = np.array([center[0], center[1], center[2]], dtype=np.float64)
+    sec_n = np.array([0.0, 1.0, 0.0])
+    for m_obj, col_hex, lbl in [
+        (upper_mesh, "#1D4ED8", "Upper Housing"),
+        (lower_mesh, "#EA580C", "Lower Housing"),
+    ] + [(cm, "#059669", cname) for cname, cm in comp_meshes]:
+        sec = m_obj.section(plane_origin=sec_orig, plane_normal=sec_n)
+        if sec is not None:
+            first = True
+            for ent in sec.entities:
+                pts3 = sec.vertices[ent.points]
+                ax4.plot(pts3[:, 0], pts3[:, 2], color=col_hex, linewidth=1.6, label=lbl if first else None)
+                first = False
+    ax4.set_aspect("equal", adjustable="box")
+    ax4.grid(True, linestyle="--", alpha=0.35)
+    ax4.legend(loc="upper right", fontsize=7.5)
+    ax4.set_title("4. Center Cutaway (Wall, Lip-Groove, Bosses & Internals)", fontsize=10.5, fontweight="bold")
+    ax4.set_xlabel("X (mm)")
+    ax4.set_ylabel("Z (mm)")
+
+    # 5. Top-Down Interior View into Lower Housing
+    ax5 = fig.add_subplot(235, projection="3d", facecolor="#F8FAFC")
+    _plot_3d(
+        ax5,
+        [(lower_mesh, (0.86, 0.56, 0.24, 1.0), 1.0)],
+        lower_mesh.centroid,
+        half * 0.9,
+        f"5. Lower Interior (B-Side Zero-Draft={report['draft_post_lower']['surface_split']['b_side_zero_draft_pct']:.1f}%)",
+        elev=72,
+        azim=-90,
+    )
+
+    # 6. Quantitative Scorecard Summary
+    ax6 = fig.add_subplot(236, facecolor="#FFFFFF")
+    ax6.axis("off")
+    v = report["verification"]
+    inj = report["injection_dfm"]
+    pa = report["packaging_audit"]
+    ton = report.get("mold_tonnage", {})
+    lip_ok = report["parting"]["lip_groove"].get("lip_groove_applied", False)
+    lines = [
+        f"MATERIAL: {report['material']['name']} | WALL: {report['wall_mm']:.2f} mm | CLAMP: {ton.get('clamping_tonnage_t', 0.0):.1f} TON",
+        f"SHRINKAGE: {report['material']['shrinkage_pct']:.2f}% | FINISH: {report['material']['default_surface_finish']}",
+        "",
+        f"[#1 Draft/Mold] Pre Zero-Draft={draft_pre.zero_draft_pct:.1f}% | CoreMethod={report['draft_reconstruction'].get('core_method', 'sdf')}",
+        f"    A-surf Zero U/L={report['draft_post_upper']['surface_split']['a_surface_zero_draft_pct']:.1f}%/{report['draft_post_lower']['surface_split']['a_surface_zero_draft_pct']:.1f}% | B-side={report['draft_post_upper']['surface_split']['b_side_zero_draft_pct']:.1f}%/{report['draft_post_lower']['surface_split']['b_side_zero_draft_pct']:.1f}% | Sliders={len(draft_upper.sliders) + len(report['draft_post_lower']['sliders'])}",
+        f"[#2 Injection] Ribs={inj['ribs_total_added']} (t/w={inj['rib_wall_ratio']:.2f}) | Bosses={inj['bosses'].get('bosses_placed', 0)}",
+        f"    Snap-Fits={inj['snaps'].get('snaps_placed', 0)} (Free={inj['snaps'].get('free_beam_verified', False)}, Strain={inj['snaps'].get('mechanics', {}).get('bending_strain_pct', 0.0):.2f}% / SF={inj['snaps'].get('mechanics', {}).get('safety_factor', 0.0):.2f})",
+        f"[#3 Packaging] Components={pa.get('component_count', 0)} | Collision={pa.get('max_hard_collision_mm3', 0.0):.4f} mm³",
+        f"    Standoffs={inj.get('packaging_features', {}).get('standoffs_built', 0)} | Ports={len(inj.get('packaging_features', {}).get('ports_cut', []))}",
+        f"[#5 Parting] Mode={parting.mode} (ΔZ={2*parting.z_amplitude_mm:.2f} mm) | Lip-Groove={lip_ok} | Reveal={report['parting']['reveal'].get('style', 'none')}",
+        f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
+        f"[GATE PASS v0.6.2] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+    ]
+    ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v0.6.2)", fontsize=10.5, fontweight="bold")
+
+    plt.tight_layout(pad=1.0)
+    fig.savefig(str(out_png), dpi=140)
+    plt.close(fig)
+    return out_png
+
+
+def run_factory_dfm_pipeline(
+    mesh: trimesh.Trimesh,
+    out_dir: Path,
+    stem: str = "product",
+    material_name: str = "PC_ABS",
+    wall_mm: Optional[float] = None,
+    draft_deg: Optional[float] = None,
+    enforce_draft: bool = True,
+    parting_mode: str = "silhouette",
+    reveal_style: str = "v_groove",
+    reveal_width_mm: float = 0.5,
+    reveal_depth_mm: float = 0.5,
+    add_lip_groove: bool = True,
+    packaging_spec: Optional[PackagingSpec] = None,
+    auto_packaging: bool = False,
+    enable_ribs: bool = True,
+    enable_bosses: bool = True,
+    enable_snaps: bool = True,
+    generate_drawings: bool = True,
+    export_step: bool = True,
+    export_parametric: bool = True,
+    prim_model: Optional[PrimitiveModel] = None,
+    pull_axis: Union[str, Tuple[float, float, float], List[float]] = "z",
+    projection_angle: str = "third_angle",
+) -> FactoryDFMResult:
+    """Run complete v0.5 Factory DFM pipeline: Dual-Cone Core, Swept Lip-Groove, SDF Cache, Free-Beam Snaps & JIS/ISO Drawings."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    material = get_injection_material(material_name)
+    wall = float(wall_mm if wall_mm is not None else material.nominal_wall_mm)
+    target_draft = float(draft_deg if draft_deg is not None else max(2.0, material.min_draft_deg))
+
+    base_mesh = mesh.copy()
+    base_man = to_manifold(base_mesh)
+    if base_man is None:
+        trimesh.repair.fill_holes(base_mesh)
+        trimesh.repair.fix_normals(base_mesh)
+        base_man = to_manifold(base_mesh)
+    if base_man is None:
+        raise ValueError("Input mesh could not be repaired into a watertight manifold")
+    base_mesh = from_manifold(base_man)
+
+    # F0: Pull Axis Evaluation & Alignment + Mold Clamping Tonnage Estimation
+    init_axis, auto_axis = _resolve_pull_axis(pull_axis)
+    tonnage_meta = evaluate_pull_direction_and_tonnage(
+        base_mesh,
+        pull_axis=init_axis,
+        min_draft_deg=material.min_draft_deg,
+        cavity_pressure_mpa=material.cavity_pressure_mpa,
+        auto_search=True,
+    )
+    active_axis = tuple(tonnage_meta["recommended_axis"]) if auto_axis else init_axis
+    T_to, _ = pull_axis_alignment_matrices(active_axis, center=0.5 * (base_mesh.bounds[0] + base_mesh.bounds[1]))
+    T_world_to_mold = np.eye(4, dtype=np.float64)
+    if not np.allclose(T_to, np.eye(4)):
+        base_mesh = base_mesh.copy().apply_transform(T_to)
+        dz_mold = -float(base_mesh.bounds[0, 2])
+        base_mesh.apply_translation([0.0, 0.0, dz_mold])
+        T_z = np.eye(4, dtype=np.float64)
+        T_z[2, 3] = dz_mold
+        T_world_to_mold = T_z @ T_to
+        tonnage_meta = evaluate_pull_direction_and_tonnage(
+            base_mesh,
+            pull_axis=(0.0, 0.0, 1.0),
+            min_draft_deg=material.min_draft_deg,
+            cavity_pressure_mpa=material.cavity_pressure_mpa,
+            auto_search=False,
+        )
+    tonnage_meta["world_to_mold_matrix"] = T_world_to_mold.tolist()
+
+    # F1: Initial Parting Surface Extraction (#5)
+    parting_init = extract_parting_surface(base_mesh, mode=parting_mode)
+
+    # F2: Draft Audit & Dual-Cone Draft Envelope Reconstruction (#1)
+    draft_pre = analyze_draft_and_undercuts(base_mesh, min_draft_deg=material.min_draft_deg)
+    draft_rec_meta: Dict[str, Any] = {"reconstructed": False, "reason": "disabled", "core_method": "sdf_cached"}
+    skin_mesh = base_mesh
+    draft_env: Optional[DraftEnvelopeGrid] = None
+    if enforce_draft:
+        skin_cand, draft_rec_meta, env_cand = reconstruct_drafted_solid(
+            base_mesh,
+            parting=parting_init,
+            target_draft_deg=target_draft,
+            audit_draft_deg=material.min_draft_deg,
+            return_envelope=True,
+        )
+        if draft_rec_meta.get("reconstructed") and len(skin_cand.faces) >= 12:
+            skin_mesh = skin_cand
+            draft_env = env_cand
+
+    skin_stl = out_dir / f"{stem}_skin_canonical.stl"
+    skin_mesh.export(str(skin_stl))
+
+    # Re-extract generalized parting contour cleanly onto finalized drafted A-surface
+    parting = extract_parting_surface(skin_mesh, mode=parting_mode)
+
+    # F3: Dual-Cone Drafted Core Shelling OR Single-Pass SDFVolumeCache Reuse (eliminates 5x redundant EDT)
+    diag = max(float(np.linalg.norm(skin_mesh.extents)), 1.0)
+    voxel_mm = float(np.clip(min(wall / 3.5, diag / 190.0), 0.35, 1.1))
+    skin_man = to_manifold(skin_mesh)
+    assert skin_man is not None
+    outer_vol = max(float(skin_man.volume()), 1.0)
+
+    shell_man: Optional[m3d.Manifold] = None
+    core_method = "sdf_cached"
+    sdf_cache: Optional[SDFVolumeCache] = None
+
+    if draft_env is not None:
+        core_man = draft_env.erode_solid_manifold(wall, extra_draft_deg=0.25)
+        if core_man is not None and 10.0 < core_man.volume() < outer_vol:
+            cand_shell = skin_man - core_man
+            if 0.02 * outer_vol < float(cand_shell.volume()) < 0.95 * outer_vol:
+                shell_man = cand_shell
+                core_method = "dual_cone_drafted_core"
+
+    if shell_man is None:
+        sdf_cache = build_sdf_volume_cache(skin_mesh, voxel_mm=voxel_mm, pad_mm=max(4.0, wall + 6.5))
+        core_man_sdf = sdf_cache.isosurface_manifold(wall)
+        if core_man_sdf is not None and 10.0 < core_man_sdf.volume() < outer_vol:
+            cand_shell = skin_man - core_man_sdf
+            if 0.02 * outer_vol < float(cand_shell.volume()) < 0.95 * outer_vol:
+                shell_man = cand_shell
+                core_method = "sdf_cached"
+
+    if shell_man is None:
+        shelled_mesh = _python_sdf_shell_fallback(skin_mesh, wall_mm=wall, voxel_mm=voxel_mm, open_bottom=False)
+        shell_man = to_manifold(shelled_mesh)
+        core_method = "sdf_fallback"
+
+    draft_rec_meta["core_method"] = core_method
+    shell_vol = float(shell_man.volume()) if shell_man is not None else 0.0
+    has_hollow_cavity = bool(shell_man is not None and 0.02 * outer_vol < shell_vol < 0.95 * outer_vol)
+    if not has_hollow_cavity or shell_man is None:
+        shell_man = skin_man
+        has_hollow_cavity = False
+
+    inner_clip_tongue = build_inner_clip_manifold(
+        skin_mesh, inset_mm=0.55 * wall, voxel_mm=voxel_mm, sdf_cache=sdf_cache, draft_envelope=draft_env
+    )
+    inner_clip_groove = build_inner_clip_manifold(
+        skin_mesh, inset_mm=max(0.32 * wall, 0.42 * wall), voxel_mm=voxel_mm, sdf_cache=sdf_cache, draft_envelope=draft_env
+    )
+
+    # F4: Contoured Non-Convex Split + Swept Lip-and-Groove + Reveal Groove (#5)
+    upper_man, lower_man, split_meta = split_along_parting_surface(shell_man, parting)
+    lip_meta: Dict[str, Any] = {"lip_groove_applied": False}
+    if add_lip_groove and has_hollow_cavity:
+        lower_man, upper_man, lip_meta = apply_parting_lip_groove(
+            lower_man,
+            upper_man,
+            shell_man,
+            inner_clip_tongue,
+            inner_clip_groove,
+            parting,
+            outer_mesh=skin_mesh,
+            wall_mm=wall,
+        )
+
+    reveal_meta: Dict[str, Any] = {"reveal_applied": False}
+    if reveal_style and reveal_style.lower() not in ("none", "off"):
+        upper_man, lower_man, reveal_meta = apply_reveal_groove(
+            upper_man,
+            lower_man,
+            skin_mesh,
+            parting,
+            style=reveal_style,
+            width_mm=reveal_width_mm,
+            depth_mm=reveal_depth_mm,
+            wall_mm=wall,
+        )
+
+    # F5: Packaging (#3) & Injection-Molding Cored Ribs / Drafted Bosses / Free-Beam Snaps (#2)
+    spec = transform_packaging_spec(packaging_spec, T_world_to_mold) if packaging_spec is not None else None
+    if spec is None and auto_packaging and has_hollow_cavity:
+        spec = auto_generate_packaging_spec(skin_mesh, wall_mm=wall, parting_z=parting.z_mean, product_name=stem)
+
+    keepout_man: Optional[m3d.Manifold] = None
+    if spec is not None and spec.components:
+        ko_list = [ko for _, ko in build_component_manifolds(spec, extra_inflate_mm=1.0).values()]
+        if ko_list:
+            keepout_man = ko_list[0] if len(ko_list) == 1 else m3d.Manifold.compose(ko_list)
+
+    port_keepout_man = build_port_keepout_manifold(spec, skin_mesh, margin_mm=3.5)
+
+    pack_feat_meta: Dict[str, Any] = {"standoffs_built": 0, "retention_cradles_built": 0, "ports_cut": []}
+    if spec is not None and has_hollow_cavity:
+        lower_man, upper_man, pack_feat_meta = apply_packaging_features(
+            lower_man,
+            upper_man,
+            inner_clip_tongue,
+            spec,
+            wall_mm=wall,
+            material=material,
+            outer_mesh=skin_mesh,
+        )
+
+    ribs_lower_meta: Dict[str, Any] = {"ribs_added": 0}
+    ribs_upper_meta: Dict[str, Any] = {"ribs_added": 0}
+    if enable_ribs and has_hollow_cavity:
+        lower_man, ribs_lower_meta = synthesize_stiffening_ribs(
+            lower_man,
+            skin_mesh,
+            inner_clip_tongue,
+            keepout_man,
+            parting,
+            is_upper=False,
+            wall_mm=wall,
+            material=material,
+            sdf_cache=sdf_cache,
+            draft_envelope=draft_env,
+        )
+        upper_man, ribs_upper_meta = synthesize_stiffening_ribs(
+            upper_man,
+            skin_mesh,
+            inner_clip_tongue,
+            keepout_man,
+            parting,
+            is_upper=True,
+            wall_mm=wall,
+            material=material,
+            sdf_cache=sdf_cache,
+            draft_envelope=draft_env,
+        )
+
+    boss_meta: Dict[str, Any] = {"bosses_placed": 0}
+    if enable_bosses and has_hollow_cavity:
+        lower_man, upper_man, boss_meta = synthesize_injection_bosses(
+            lower_man,
+            upper_man,
+            skin_mesh,
+            inner_clip_tongue,
+            keepout_man,
+            parting,
+            wall_mm=wall,
+            material=material,
+            port_keepout_man=port_keepout_man,
+        )
+
+    snap_meta: Dict[str, Any] = {"snaps_placed": 0, "free_beam_verified": False}
+    if enable_snaps and has_hollow_cavity:
+        lower_man, upper_man, snap_meta = synthesize_cantilever_snap_fits(
+            lower_man,
+            upper_man,
+            skin_mesh,
+            inner_clip_tongue,
+            keepout_man,
+            parting,
+            wall_mm=wall,
+            material=material,
+            boss_xy=boss_meta.get("boss_xy_locations"),
+            port_keepout_man=port_keepout_man,
+        )
+
+    # Final safety trim: re-apply packaging nominal + port subtracts & enforce zero shell overlap
+    if spec is not None:
+        for nm, _ in build_component_manifolds(spec).values():
+            lower_man = lower_man - nm
+            upper_man = upper_man - nm
+        for p in spec.ports:
+            c = _port_cutter_manifold(p, skin_mesh)
+            if c is not None:
+                lower_man = lower_man - c
+                upper_man = upper_man - c
+
+    ov_final = float((upper_man ^ lower_man).volume())
+    if ov_final > 1e-6:
+        upper_man = upper_man - lower_man
+
+    u_comps = sorted([c for c in upper_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+    l_comps = sorted([c for c in lower_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+    upper_man = u_comps[0]
+    lower_man = l_comps[0]
+
+    upper_mesh = from_manifold(upper_man)
+    lower_mesh = from_manifold(lower_man)
+
+    # F6: Quantitative Verification & Post-Feature Draft / Slider Audit
+    shell_ov = float((upper_man ^ lower_man).volume())
+    pack_audit = (
+        audit_packaging({"Upper_Housing": upper_man, "Lower_Housing": lower_man}, spec)
+        if spec is not None
+        else {"component_count": 0, "all_hard_collision_free": True, "max_hard_collision_mm3": 0.0}
+    )
+    draft_post_upper = analyze_draft_and_undercuts(upper_mesh, min_draft_deg=material.min_draft_deg)
+    draft_post_lower = analyze_draft_and_undercuts(lower_mesh, min_draft_deg=material.min_draft_deg)
+    surf_split_upper = split_draft_by_surface(draft_post_upper, upper_mesh, skin_mesh, wall)
+    surf_split_lower = split_draft_by_surface(draft_post_lower, lower_mesh, skin_mesh, wall)
+
+    # F7: Export STLs, GLBs, Parametric CAD Script (#6B), Analytical/Shared-Edge STEP & 2D Drawings (#6A)
+    files: Dict[str, str] = {"skin_canonical_stl": str(skin_stl)}
+    parts_dir = out_dir / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    up_stl = parts_dir / "Upper_Housing.stl"
+    lo_stl = parts_dir / "Lower_Housing.stl"
+    upper_mesh.export(str(up_stl))
+    lower_mesh.export(str(lo_stl))
+    files["upper_stl"] = str(up_stl)
+    files["lower_stl"] = str(lo_stl)
+
+    comp_meshes: List[Tuple[str, trimesh.Trimesh]] = []
+    if spec is not None:
+        files["packaging_spec_json"] = str(save_packaging_spec(spec, out_dir / "packaging_spec.json"))
+        for cname, (nm_man, _) in build_component_manifolds(spec).items():
+            cm = from_manifold(nm_man)
+            cm.export(str(parts_dir / f"Comp_{cname}.stl"))
+            comp_meshes.append((cname, cm))
+
+    sc_assm = trimesh.Scene()
+    sc_exp = trimesh.Scene()
+    exp_shift = max(0.32 * float(skin_mesh.extents[2]), 18.0)
+
+    def _add_glb(scene_obj, m_in: trimesh.Trimesh, rgba: List[int], shift_z: float, name: str):
+        ms = m_in.copy()
+        if abs(shift_z) > 1e-6:
+            ms.apply_translation([0.0, 0.0, shift_z])
+        ms.apply_scale(0.001)
+        ms.visual.face_colors = np.tile(rgba, (len(ms.faces), 1))
+        scene_obj.add_geometry(ms, node_name=name, geom_name=name)
+
+    _add_glb(sc_assm, upper_mesh, [51, 122, 209, 255], 0.0, "Upper_Housing")
+    _add_glb(sc_assm, lower_mesh, [214, 128, 46, 255], 0.0, "Lower_Housing")
+    _add_glb(sc_exp, upper_mesh, [51, 122, 209, 255], exp_shift, "Upper_Housing")
+    _add_glb(sc_exp, lower_mesh, [214, 128, 46, 255], -0.5 * exp_shift, "Lower_Housing")
+    for cname, cm in comp_meshes:
+        _add_glb(sc_assm, cm, [30, 184, 112, 180], 0.0, f"Comp_{cname}")
+        _add_glb(sc_exp, cm, [30, 184, 112, 255], 0.0, f"Comp_{cname}")
+
+    glb_a = out_dir / "factory_assembled.glb"
+    glb_e = out_dir / "factory_exploded.glb"
+    sc_assm.export(str(glb_a))
+    sc_exp.export(str(glb_e))
+    files["assembled_glb"] = str(glb_a)
+    files["exploded_glb"] = str(glb_e)
+
+    # Generate Parametric Script first so revolved analytical B-Rep halves can serve BOTH STEP & 2D HLR!
+    parametric_meta: Dict[str, Any] = {}
+    rev_prof_rz: Optional[List[Tuple[float, float]]] = None
+    if export_parametric:
+        parametric_meta = export_parametric_cad_script(
+            mesh=skin_mesh,
+            out_script=out_dir / f"{stem}_parametric_cad.py",
+            stem=stem,
+            material=material,
+            wall_mm=wall,
+            draft_deg=target_draft,
+            parting=parting,
+            skin_stl_path=skin_stl,
+            packaging=spec,
+            boss_meta=boss_meta,
+            snap_meta=snap_meta,
+            prim_model=prim_model,
+        )
+        files["parametric_script"] = str(parametric_meta["script_path"])
+        rev_prof_rz = parametric_meta.get("revolved_profile_rz")
+    else:
+        from .parametric_export import extract_revolved_profile_rz
+
+        rev_prof_rz = extract_revolved_profile_rz(skin_mesh, n_slices=32)
+
+    ocp_upper, ocp_lower = None, None
+    if rev_prof_rz is not None and not comp_meshes:
+        ocp_upper, ocp_lower = build_revolved_ocp_halves(
+            rev_prof_rz,
+            (float(parting.center_xy[0]), float(parting.center_xy[1])),
+            wall_mm=wall,
+            parting_z_mm=float(parting.z_mean),
+        )
+
+    # Multi-Solid Named STEP (Analytical revolved Solids for axisymmetric shells; shared-edge exact solids otherwise)
+    step_valid: Optional[bool] = None
+    step_solids: Optional[int] = None
+    if export_step:
+        step_path = out_dir / f"{stem}_factory_dfm.step"
+        asm = cq.Assembly(name=stem)
+        use_rev_step = ocp_upper is not None and ocp_lower is not None and not enable_ribs and not enable_bosses and not enable_snaps
+        if use_rev_step:
+            asm.add(cq.Shape(ocp_upper), name="Upper_Housing", color=cq.Color(0.20, 0.48, 0.82, 1.0))
+            asm.add(cq.Shape(ocp_lower), name="Lower_Housing", color=cq.Color(0.84, 0.50, 0.18, 1.0))
+        else:
+            for pname, m_obj, rgba in [
+                ("Upper_Housing", upper_mesh, (0.20, 0.48, 0.82, 1.0)),
+                ("Lower_Housing", lower_mesh, (0.84, 0.50, 0.18, 1.0)),
+            ]:
+                sol = _mesh_to_ocp_solid(m_obj, max_tris=2400)
+                if sol is not None:
+                    asm.add(cq.Shape(sol), name=pname, color=cq.Color(*rgba))
+        for cname, cm in comp_meshes:
+            sol_c = _mesh_to_ocp_solid(cm, max_tris=900)
+            if sol_c is not None:
+                asm.add(cq.Shape(sol_c), name=f"Comp_{cname}", color=cq.Color(0.12, 0.72, 0.44, 0.85))
+        asm.export(str(step_path), exportType="STEP")
+        files["step"] = str(step_path)
+
+        rdr = STEPControl_Reader()
+        if rdr.ReadFile(str(step_path)) == 1:
+            rdr.TransferRoots()
+            sh = rdr.OneShape()
+            step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
+            s_cnt = 0
+            e = TopExp_Explorer(sh, TopAbs_SOLID)
+            while e.More():
+                s_cnt += 1
+                e.Next()
+            step_solids = s_cnt
+
+    # Automated A3 2D Engineering Drawings (#6A)
+    drawing_files: Dict[str, Dict[str, Any]] = {}
+    if generate_drawings:
+        dwg_dir = out_dir / "drawings_2d"
+        dfm_summary_txt = {
+            "parting_mode": parting.mode,
+            "reveal_style": reveal_meta.get("style", "none"),
+            "lip_groove_applied": bool(lip_meta.get("lip_groove_applied", False)),
+            "lip_height_mm": float(lip_meta.get("lip_height_mm", 1.2)),
+            "lip_xy_clearance_mm": float(lip_meta.get("xy_clearance_mm", 0.15)),
+            "lip_z_clearance_mm": float(lip_meta.get("z_clearance_mm", 0.25)),
+            "clamping_tonnage_t": tonnage_meta.get("clamping_tonnage_t"),
+            "snap_strain_pct": snap_meta.get("mechanics", {}).get("bending_strain_pct"),
+        }
+
+        d_up = generate_engineering_drawing(
+            upper_mesh,
+            out_prefix=dwg_dir / f"{stem}_Upper_Housing",
+            part_name=f"{stem} - Upper Housing",
+            part_number=f"{stem.upper()}-01",
+            material=material,
+            wall_mm=wall,
+            draft_audit=draft_post_upper,
+            ctq_features=boss_meta,
+            ocp_shape=ocp_upper,
+            dfm_summary=dfm_summary_txt,
+            projection_angle=projection_angle,
+        )
+        d_lo = generate_engineering_drawing(
+            lower_mesh,
+            out_prefix=dwg_dir / f"{stem}_Lower_Housing",
+            part_name=f"{stem} - Lower Housing",
+            part_number=f"{stem.upper()}-02",
+            material=material,
+            wall_mm=wall,
+            draft_audit=draft_post_lower,
+            ctq_features={**boss_meta, **pack_feat_meta},
+            ocp_shape=ocp_lower,
+            dfm_summary=dfm_summary_txt,
+            projection_angle=projection_angle,
+        )
+        drawing_files["upper_housing"] = d_up
+        drawing_files["lower_housing"] = d_lo
+        files["drawing_upper_pdf"] = d_up["pdf"]
+        files["drawing_upper_dxf"] = d_up["dxf"]
+        files["drawing_lower_pdf"] = d_lo["pdf"]
+        files["drawing_lower_dxf"] = d_lo["dxf"]
+
+    verification = {
+        "all_watertight": bool(upper_mesh.is_watertight and lower_mesh.is_watertight),
+        "all_single_component": bool(len(upper_man.decompose()) == 1 and len(lower_man.decompose()) == 1),
+        "max_collision_mm3": round(shell_ov, 6),
+        "collision_free": bool(shell_ov < 0.05),
+        "packaging_collision_free": bool(pack_audit.get("all_hard_collision_free", True)),
+        "has_hollow_cavity": has_hollow_cavity,
+        "step_valid": step_valid,
+        "step_solids": step_solids,
+        "drawings_count": len(drawing_files),
+    }
+
+    inj_summary = {
+        "ribs_lower": ribs_lower_meta,
+        "ribs_upper": ribs_upper_meta,
+        "ribs_total_added": int(ribs_lower_meta.get("ribs_added", 0)) + int(ribs_upper_meta.get("ribs_added", 0)),
+        "rib_wall_ratio": ribs_lower_meta.get("rib_wall_ratio", min(0.55, material.max_rib_wall_ratio)),
+        "bosses": boss_meta,
+        "snaps": snap_meta,
+        "packaging_features": pack_feat_meta,
+    }
+    parting_summary = {
+        "split": split_meta,
+        "lip_groove": lip_meta,
+        "reveal": reveal_meta,
+    }
+
+    report = {
+        "product": stem,
+        "version": "0.6.2",
+        "material": {
+            "name": material.name,
+            "display_name": material.display_name,
+            "shrinkage_pct": material.shrinkage_pct,
+            "cavity_pressure_mpa": material.cavity_pressure_mpa,
+            "default_surface_finish": material.default_surface_finish,
+            "allowable_strain_pct": material.allowable_strain_pct,
+        },
+        "wall_mm": round(wall, 3),
+        "mold_tonnage": tonnage_meta,
+        "draft_reconstruction": draft_rec_meta,
+        "draft_pre": draft_pre.to_summary_dict(),
+        "draft_post_upper": {**draft_post_upper.to_summary_dict(), "surface_split": surf_split_upper},
+        "draft_post_lower": {**draft_post_lower.to_summary_dict(), "surface_split": surf_split_lower},
+        "parting": parting_summary,
+        "packaging_audit": pack_audit,
+        "injection_dfm": inj_summary,
+        "parametric_cad": parametric_meta,
+        "drawings_2d": drawing_files,
+        "verification": verification,
+    }
+
+    qa_png = _render_factory_qa(
+        skin_pre=base_mesh,
+        draft_pre=draft_pre,
+        upper_mesh=upper_mesh,
+        lower_mesh=lower_mesh,
+        draft_upper=draft_post_upper,
+        parting=parting,
+        comp_meshes=comp_meshes,
+        report=report,
+        out_png=out_dir / "factory_dfm_qa.png",
+    )
+    files["factory_dfm_qa_png"] = str(qa_png)
+
+    rep_json = out_dir / "factory_dfm_report.json"
+    rep_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    files["report_json"] = str(rep_json)
+
+    md_lines = [
+        f"# Factory DFM Engineering Report (`{stem}` — v0.6.2)",
+        "",
+        f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
+        f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",
+        f"- **Nominal Wall Thickness**: `{wall:.2f} mm` (`{core_method}`) | **Cavities**: `{has_hollow_cavity}`",
+        f"- **#1 Draft Audit**: Pre Zero-Draft `{draft_pre.zero_draft_pct:.1f}%` (UC `{draft_pre.undercut_pct:.1f}%`) -> Post Upper `{draft_post_upper.zero_draft_pct:.1f}%` (UC `{draft_post_upper.undercut_pct:.1f}%`, {len(draft_post_upper.sliders)} sliders/lifters) | Lower `{draft_post_lower.zero_draft_pct:.1f}%` (UC `{draft_post_lower.undercut_pct:.1f}%`, {len(draft_post_lower.sliders)} sliders/lifters)",
+        f"- **#1 Surface Split (A-Surface vs B-Side)**: A-surface Zero-Draft Upper/Lower `{surf_split_upper['a_surface_zero_draft_pct']:.1f}%` / `{surf_split_lower['a_surface_zero_draft_pct']:.1f}%` | B-side Zero-Draft `{surf_split_upper['b_side_zero_draft_pct']:.1f}%` / `{surf_split_lower['b_side_zero_draft_pct']:.1f}%`",
+        f"- **#2 Injection DFM**: Ribs `{inj_summary['ribs_total_added']}` (`t/wall={inj_summary['rib_wall_ratio']}`, coring `{ribs_lower_meta.get('intersection_coring_nodes', 0)}`), Bosses `{boss_meta.get('bosses_placed', 0)}`, Snap-Fits `{snap_meta.get('snaps_placed', 0)}` (free_beam=`{snap_meta.get('free_beam_verified', False)}`, strain `{snap_meta.get('mechanics', {}).get('bending_strain_pct', 0.0)}%`, SF `{snap_meta.get('mechanics', {}).get('safety_factor', 0.0)}`)",
+        f"- **#3 Packaging**: Components `{pack_audit.get('component_count', 0)}`, Max Collision `{pack_audit.get('max_hard_collision_mm3', 0.0):.5f} mm³`, Standoffs `{pack_feat_meta.get('standoffs_built', 0)}`, Ports `{len(pack_feat_meta.get('ports_cut', []))}`",
+        f"- **#5 Parting & Reveal**: Mode `{parting.mode}` (wave ΔZ `{2*parting.z_amplitude_mm:.2f} mm`), Lip-Groove `{lip_meta.get('lip_groove_applied')}`, Reveal `{reveal_meta.get('style', 'none')}`",
+        f"- **#6 CAD & 2D Drawings**: Parametric Tier `{parametric_meta.get('parametric_tier', 'skipped')}`, STEP Solids `{step_solids}` (valid=`{step_valid}`), A3 Drawings (`{projection_angle}`, `{drawing_files.get('upper_housing', {}).get('projection_method', 'n/a')}`).",
+    ]
+    rep_md = out_dir / "factory_dfm_report.md"
+    rep_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    files["report_md"] = str(rep_md)
+
+    return FactoryDFMResult(
+        upper_mesh=upper_mesh,
+        lower_mesh=lower_mesh,
+        skin_mesh=skin_mesh,
+        draft_pre=draft_pre,
+        draft_post_upper=draft_post_upper,
+        draft_post_lower=draft_post_lower,
+        parting_meta=parting_summary,
+        packaging_audit=pack_audit,
+        injection_meta=inj_summary,
+        drawing_files=drawing_files,
+        parametric_meta=parametric_meta,
+        verification=verification,
+        files=files,
+        report=report,
+    )

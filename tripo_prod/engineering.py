@@ -1,0 +1,352 @@
+"""Stage 5: Manufacturing & 3D-printing conditioning (watertight manifold, SDF hollowing, DFM audit)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import manifold3d as m3d
+import numpy as np
+from scipy.ndimage import distance_transform_edt
+from shapely.geometry import MultiPoint, Point
+import trimesh
+
+from .blender_backend import run_blender_sdf_shell
+from .config import OptimizationConfig
+from .preprocess import from_manifold, to_manifold, vtk_isosurface
+
+
+def punch_paired_drain_and_vent_holes(
+    mesh: trimesh.Trimesh,
+    wall_mm: float = 3.0,
+    hole_diam_mm: float = 4.5,
+) -> Tuple[trimesh.Trimesh, Dict[str, Any]]:
+    """Punch paired bottom drain hole and top/rear vent hole through a closed hollow shell for SLA/SLS escape."""
+    man = to_manifold(mesh)
+    if man is None or len(mesh.faces) == 0:
+        return mesh.copy(), {"holes_added": 0, "reason": "invalid_manifold"}
+
+    bmin, bmax = mesh.bounds
+    ext = bmax - bmin
+    cx, cy = 0.5 * float(bmin[0] + bmax[0]), 0.5 * float(bmin[1] + bmax[1])
+    r = max(float(hole_diam_mm) * 0.5, 1.2)
+    depth = max(float(wall_mm) * 3.0, 6.0)
+
+    drain_cyl = m3d.Manifold.cylinder(depth, r, r, 36, True).translate([cx, cy, float(bmin[2]) + float(wall_mm) * 0.5])
+    vent_xy = (cx, cy + 0.22 * float(ext[1]))
+    vent_z = float(bmax[2]) - float(wall_mm) * 0.5
+    try:
+        locs, _, _ = mesh.ray.intersects_location(
+            ray_origins=np.array([[vent_xy[0], vent_xy[1], float(bmax[2]) + 10.0]]),
+            ray_directions=np.array([[0.0, 0.0, -1.0]]),
+            multiple_hits=False,
+        )
+        if len(locs) > 0:
+            vent_z = float(locs[0][2]) - float(wall_mm) * 0.5
+    except Exception:
+        pass
+    vent_cyl = m3d.Manifold.cylinder(depth, r * 0.85, r * 0.85, 32, True).translate([vent_xy[0], vent_xy[1], vent_z])
+
+    res = man - drain_cyl - vent_cyl
+    if res.status() != m3d.Error.NoError or res.num_tri() == 0:
+        return mesh.copy(), {"holes_added": 0, "reason": "boolean_error"}
+
+    out_mesh = from_manifold(res)
+    return out_mesh, {
+        "holes_added": 2,
+        "hole_diam_mm": float(hole_diam_mm),
+        "drain_xy_mm": [cx, cy],
+        "vent_xyz_mm": [float(vent_xy[0]), float(vent_xy[1]), float(vent_z)],
+        "watertight": bool(out_mesh.is_watertight),
+    }
+
+
+def _python_sdf_shell_fallback(
+    mesh: trimesh.Trimesh,
+    wall_mm: float,
+    voxel_mm: float,
+    open_bottom: bool = False,
+    drain_hole_mm: Optional[float] = None,
+) -> trimesh.Trimesh:
+    """Pure-Python SDF hollowing fallback using distance_transform_edt + VTK FlyingEdges3D + manifold3d."""
+    bmin, bmax = mesh.bounds
+    pad = max(3.0 * voxel_mm, wall_mm)
+    grid_min = bmin - pad
+    grid_max = bmax + pad
+    shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
+    if np.prod(shape) > 220**3:
+        scale_up = float((np.prod(shape) / (200**3)) ** (1.0 / 3.0))
+        voxel_mm *= scale_up
+        shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
+
+    vox = mesh.voxelized(pitch=voxel_mm).fill()
+    occ = np.zeros(shape, dtype=bool)
+    origin_idx = np.round((vox.translation - grid_min) / voxel_mm).astype(int)
+    vx = vox.matrix
+    x0, y0, z0 = origin_idx
+    x1, y1, z1 = min(shape[0], x0 + vx.shape[0]), min(shape[1], y0 + vx.shape[1]), min(shape[2], z0 + vx.shape[2])
+    occ[max(0, x0) : x1, max(0, y0) : y1, max(0, z0) : z1] = vx[
+        max(0, -x0) : (x1 - x0), max(0, -y0) : (y1 - y0), max(0, -z0) : (z1 - z0)
+    ]
+
+    dist_in = (distance_transform_edt(occ) * voxel_mm).astype(np.float32)
+    if float(np.max(dist_in)) <= float(wall_mm):
+        return mesh
+
+    inner_mesh = vtk_isosurface(dist_in, origin=grid_min, spacing=voxel_mm, level=float(wall_mm))
+    if len(inner_mesh.faces) == 0:
+        return mesh
+
+    man_outer = to_manifold(mesh)
+    man_inner = to_manifold(inner_mesh)
+    if man_outer is None or man_inner is None:
+        return mesh
+
+    if open_bottom:
+        import math
+
+        in_mesh = from_manifold(man_inner)
+        in_min_z = float(in_mesh.bounds[0, 2]) if len(in_mesh.vertices) else float(bmin[2]) + wall_mm
+        slice_h = max(wall_mm * 0.7, 2.5 * voxel_mm)
+        bot_plug = man_inner.trim_by_plane([0.0, 0.0, -1.0], -(in_min_z + slice_h))
+        drop_total = max((in_min_z - float(bmin[2])) + wall_mm * 0.8, wall_mm * 1.4)
+        n_steps = max(2, int(math.ceil(drop_total / max(slice_h * 0.65, voxel_mm))))
+        for k in range(1, n_steps + 1):
+            man_inner = man_inner + bot_plug.translate([0.0, 0.0, -drop_total * (k / n_steps)])
+    res = man_outer - man_inner
+    if (not open_bottom) and drain_hole_mm:
+        cx, cy = 0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1])
+        import manifold3d as m3d
+
+        cutter = m3d.Manifold.cylinder(
+            wall_mm * 3.0, drain_hole_mm * 0.5, drain_hole_mm * 0.5, 48, True
+        ).translate([cx, cy, bmin[2] + wall_mm * 0.5])
+        res = res - cutter
+
+    return from_manifold(res)
+
+
+def audit_dfm(mesh: trimesh.Trimesh, config: OptimizationConfig) -> Dict[str, Any]:
+    """Run quantitative DFM audit: wall thickness, overhangs, draft angles, and standing stability."""
+    if len(mesh.faces) == 0:
+        return {}
+
+    # 1. Wall thickness via inward ray casting
+    n_samples = min(3000, max(600, len(mesh.faces) // 10))
+    pts, f_idx = trimesh.sample.sample_surface(mesh, n_samples, seed=17)
+    normals = mesh.face_normals[f_idx]
+    diag = max(float(np.linalg.norm(mesh.extents)), 1e-6)
+    eps = max(1e-3, 0.0002 * diag)
+
+    origins = pts - eps * normals
+    directions = -normals
+    try:
+        locs, idx_ray, _ = mesh.ray.intersects_location(
+            ray_origins=origins,
+            ray_directions=directions,
+            multiple_hits=False,
+        )
+        if len(locs) > 0:
+            dists = np.linalg.norm(locs - origins[idx_ray], axis=1) + eps
+            # Filter tiny grazing self-hits and huge far skips
+            valid = dists > max(0.05, 5.0 * eps)
+            dists = dists[valid]
+        else:
+            dists = np.array([], dtype=np.float64)
+    except Exception:
+        dists = np.array([], dtype=np.float64)
+
+    if len(dists) > 0:
+        wall_stats = {
+            "wall_min_mm": float(np.min(dists)),
+            "wall_p05_mm": float(np.percentile(dists, 5)),
+            "wall_median_mm": float(np.median(dists)),
+            "thin_wall_pct": float(100.0 * np.mean(dists < config.min_wall_mm)),
+            "ray_samples": int(len(dists)),
+        }
+    else:
+        wall_stats = {
+            "wall_min_mm": 0.0,
+            "wall_p05_mm": 0.0,
+            "wall_median_mm": 0.0,
+            "thin_wall_pct": 0.0,
+            "ray_samples": 0,
+        }
+
+    # 2. Overhang area fraction (build direction +Z, excluding bottom plate contact faces)
+    z_min = float(mesh.bounds[0, 2])
+    fc = mesh.triangles_center
+    fn = mesh.face_normals
+    fa = mesh.area_faces
+    total_area = max(float(np.sum(fa)), 1e-9)
+
+    cos_oh = np.cos(np.radians(config.overhang_deg))
+    non_base = fc[:, 2] > (z_min + 0.5)
+    overhang_mask = non_base & (fn[:, 2] < -cos_oh)
+    overhang_pct = float(100.0 * np.sum(fa[overhang_mask]) / total_area)
+
+    # 3. Draft angle audit (pull axis Z)
+    sin_draft = np.sin(np.radians(config.draft_min_deg))
+    zero_draft_mask = np.abs(fn[:, 2]) < sin_draft
+    zero_draft_pct = float(100.0 * np.sum(fa[zero_draft_mask]) / total_area)
+
+    # 4. Standing stability & base contact
+    v = mesh.vertices
+    base_pts = v[v[:, 2] <= z_min + 0.35][:, :2]
+    base_area = float(np.sum(fa[(fc[:, 2] <= z_min + 0.35) & (fn[:, 2] < -0.9)]))
+    com = mesh.center_mass[:2] if mesh.is_watertight else np.mean(v[:, :2], axis=0)
+
+    is_stable = False
+    stability_margin_mm = 0.0
+    if len(base_pts) >= 3:
+        hull = MultiPoint(base_pts).convex_hull
+        com_pt = Point(float(com[0]), float(com[1]))
+        if hull.geom_type == "Polygon":
+            is_stable = bool(hull.contains(com_pt) or hull.touches(com_pt))
+            dist_edge = float(hull.exterior.distance(com_pt))
+            stability_margin_mm = dist_edge if is_stable else -dist_edge
+
+    return {
+        **wall_stats,
+        "overhang_area_pct": overhang_pct,
+        "zero_draft_area_pct": zero_draft_pct,
+        "base_contact_area_mm2": base_area,
+        "center_of_mass_xy_mm": [float(com[0]), float(com[1])],
+        "standing_stable": is_stable,
+        "stability_margin_mm": float(stability_margin_mm),
+    }
+
+
+def _ensure_flat_ground_contact(cur: trimesh.Trimesh, config: OptimizationConfig) -> trimesh.Trimesh:
+    """Micro-trim bottom contact tip/lip so rounded feet or open-bottom voxel rims sit flush on z=0."""
+    if not (config.seat_ground and config.ground_flat_tol_mm > 0 and len(cur.faces) > 0):
+        return cur
+    z_min = float(cur.bounds[0, 2])
+    fc_g = cur.triangles_center
+    fn_g = cur.face_normals
+    fa_g = cur.area_faces
+    base_area = float(np.sum(fa_g[(fc_g[:, 2] <= z_min + 0.35) & (fn_g[:, 2] < -0.9)]))
+    total_area = max(float(np.sum(fa_g)), 1e-9)
+    if base_area < 0.01 * total_area:
+        diag_g = max(float(np.linalg.norm(cur.extents)), 1e-6)
+        trim_mm = min(float(config.ground_flat_tol_mm), 0.002 * diag_g)
+        man_g = to_manifold(cur)
+        if man_g is not None:
+            try:
+                import manifold3d as m3d
+
+                man_trim = man_g.trim_by_plane([0.0, 0.0, 1.0], z_min + trim_mm)
+                if man_trim.status() == m3d.Error.NoError and man_trim.num_tri() >= 12:
+                    cur = from_manifold(man_trim)
+            except Exception:
+                pass
+    cur.apply_translation([0.0, 0.0, -float(cur.bounds[0, 2])])
+    return cur
+
+
+def condition_for_manufacturing(
+    mesh: trimesh.Trimesh,
+    config: OptimizationConfig,
+    work_dir: Path,
+) -> Tuple[trimesh.Trimesh, Dict[str, Any]]:
+    """Ensure watertight manifold, perform optional SDF constant-wall shelling, and audit DFM."""
+    cur = mesh.copy()
+    man = to_manifold(cur)
+    if man is None:
+        trimesh.repair.fill_holes(cur)
+        trimesh.repair.fix_normals(cur)
+        man = to_manifold(cur)
+    if man is not None:
+        cur = from_manifold(man)
+
+    # Flush ground-contact micro-trim before shelling
+    cur = _ensure_flat_ground_contact(cur, config)
+
+    pre_vol = float(cur.volume) if cur.is_watertight else 0.0
+    shell_meta: Dict[str, Any] = {"shelled": False}
+
+    if config.shell_wall_mm is not None and config.shell_wall_mm > 0:
+        diag = max(float(np.linalg.norm(cur.extents)), 1e-6)
+        voxel_mm = config.sdf_voxel_mm
+        if voxel_mm is None:
+            voxel_mm = float(np.clip(min(config.shell_wall_mm / 4.0, diag / 240.0), 0.35, 1.5))
+
+        used_backend = "none"
+        if config.use_blender and Path(config.blender_exe).exists():
+            work_dir.mkdir(parents=True, exist_ok=True)
+            in_stl = work_dir / "_tmp_pre_shell.stl"
+            out_stl = work_dir / "_tmp_post_shell.stl"
+            cur.export(str(in_stl))
+            try:
+                bstats = run_blender_sdf_shell(
+                    blender_exe=config.blender_exe,
+                    in_stl=in_stl,
+                    out_stl=out_stl,
+                    wall_mm=config.shell_wall_mm,
+                    voxel_mm=voxel_mm,
+                    open_bottom=config.open_bottom,
+                    drain_hole_mm=None,
+                    fillet_iters=config.sdf_fillet_iters,
+                    mean_iters=config.sdf_mean_iters,
+                )
+                shelled = trimesh.load(str(out_stl), force="mesh", process=False)
+                shelled.merge_vertices()
+                trimesh.repair.fix_winding(shelled)
+                trimesh.repair.fix_normals(shelled)
+                s_man = to_manifold(shelled)
+                if s_man is not None and s_man.volume() > 0:
+                    cur = from_manifold(s_man)
+                    used_backend = "blender_sdf"
+                    shell_meta.update(bstats)
+            finally:
+                for tmp in (in_stl, out_stl):
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+        else:
+            cur = _python_sdf_shell_fallback(
+                cur,
+                wall_mm=config.shell_wall_mm,
+                voxel_mm=voxel_mm,
+                open_bottom=config.open_bottom,
+                drain_hole_mm=None,
+            )
+            used_backend = "python_edt_sdf"
+
+        if (not config.open_bottom) and config.drain_hole_mm is not None and config.drain_hole_mm > 0:
+            cur, drain_info = punch_paired_drain_and_vent_holes(
+                cur,
+                wall_mm=float(config.shell_wall_mm),
+                hole_diam_mm=float(config.drain_hole_mm),
+            )
+            shell_meta["drain_holes"] = drain_info
+
+        post_vol = float(cur.volume) if cur.is_watertight else 0.0
+        shell_meta.update(
+            {
+                "shelled": True,
+                "backend": used_backend,
+                "target_wall_mm": float(config.shell_wall_mm),
+                "voxel_mm": float(voxel_mm),
+                "open_bottom": bool(config.open_bottom),
+                "volume_before_mm3": pre_vol,
+                "volume_after_mm3": post_vol,
+                "material_saved_pct": float(100.0 * (pre_vol - post_vol) / max(pre_vol, 1e-9)),
+            }
+        )
+
+    # Flush trim + re-seat strictly on z=0 after any shelling/filtering
+    cur = _ensure_flat_ground_contact(cur, config)
+
+    dfm = audit_dfm(cur, config)
+    meta = {
+        "watertight": bool(cur.is_watertight),
+        "n_verts": int(len(cur.vertices)),
+        "n_faces": int(len(cur.faces)),
+        "volume_mm3": float(cur.volume) if cur.is_watertight else 0.0,
+        "shell": shell_meta,
+        "dfm": dfm,
+    }
+    return cur, meta

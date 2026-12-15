@@ -1,0 +1,218 @@
+<div align="center">
+
+# tripo-prod-optimizer (`tripo_prod` v0.6.2)
+
+[English](README.md) | **简体中文**
+
+[![Version](https://img.shields.io/badge/version-v0.6.2-blue.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
+[![Tests](https://img.shields.io/badge/tests-45%2F45%20passing-brightgreen.svg)](#单元测试与回归验证)
+[![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#tripo-35-全链路原生适配)
+
+**面向 Tripo 3.5 与通用三维网格的工业落地级优化、3D 打印摆盘与拓竹切片、DFA 多部件机械装配、三层逆向 STEP 建模、工厂注塑 DFM 及 JIS/ISO A3 工程图纸引擎。**
+
+*Production-grade Tripo 3.5 AI 3D mesh optimizer: 7-stage remeshing, 3D printing & Bambu Studio slicing, DFA multi-part joinery, NURBS/STEP CAD, injection-molding DFM & JIS/ISO 2D engineering drawings.*
+
+</div>
+
+---
+
+## 效果与输出实景
+
+| 表面重整、基元识别与偏差质检 | DFA 多部件拆装与零干涉 STEP |
+| :---: | :---: |
+| <img src="docs/assets/surface_qa_comparison.png" width="460" alt="表面优化与偏差对比质检" /> | <img src="docs/assets/dfa_assembly_qa.png" width="460" alt="DFA 多部件拆装与步进导出质检" /> |
+| **Stage 0–7 网格重整 + 斑马纹 / 偏差热图**<br/>保折角双边法向滤波、GlobFit 解析基元拟合、对称矫正及原始网格偏差分布评估（`smart_speaker_dock`）。 | **零干涉多部件自动拆分与机械连接件**<br/>自动拓扑分件、`dowel_keyed` / `dovetail` / `rabbet_lip` / `screw_boss` 实体接口生成、装配扫掠无碰撞验真与多实体 STEP 导出（`cantilever_stool`）。 |
+
+| 工厂注塑模具 DFM 与内部堆叠 | JIS / ISO A3 矢量工程图输出 |
+| :---: | :---: |
+| <img src="docs/assets/factory_dfm_qa.png" width="460" alt="工厂注塑 DFM 与内腔结构质检" /> | <img src="docs/assets/jis_a3_drawing_preview.png" width="460" alt="JIS 第三角法 A3 工程图预览" /> |
+| **Dual-Cone 双锥面 B 面真拔模与 3D 止口**<br/>连续球形侵蚀 B 面内腔、消肉十字加强筋、带火山口防缩水螺丝柱、自由悬臂卡扣与 PCB/电池/端口内部堆叠验证。 | **矢量 PDF / SVG / DXF + `DETAIL B (5:1)` 局部放大**<br/>支持 JIS 第三角法 / ISO 第一角法投影、剖视图 A-A 局部壁厚标引、锁模吨位 CTQ 参数表与端口高度尺寸链。 |
+
+---
+
+## 核心能力与五大生产交付链路
+
+`tripo-prod-optimizer` 可将原生 Tripo AI 生成网格（`.glb` / `.gltf` / `.3mf` / `.obj` / `.stl` —— 完整支持 **Tripo H3.5 `v3.5-20261108`**、**Texture v3.5 `v3.5-20260815` `--delight`** 与 **Tripo P2 `P2-20260801` `--quad`**）转化为可落地的工程级交付物：
+
+1. **渲染与作品集展示级（`.glb`, `.obj`, `.blend`）**
+   - 拓扑级 UV 接缝焊接、自动找正置平与原点归中、Nelder-Mead 双边对称校准、尺度感知双边去噪（`density_boost` + 2-hop/3-hop 及千万面分块累加）、凹凸感知语义分区、Smart UV 展平与加权法线。
+   - **Blender 5.3 Cycles 四通道 PBR + `COLOR_0` 顶点色重烘焙**：支持 `--delight` 消除阴影后的 `BaseColor`（自动隔离开源 Metallic 以防漫反射黑图）、`Roughness`、`Metallic`、`Normal` 完整烘焙，及无贴图纯顶点色（`COLOR_0`）GLB 自动连接 `ShaderNodeAttribute` 烘出纹理；超面数自动执行 `render_max_faces=150000` Collapse 渲染代理并支持 P2 四边面恢复。
+2. **3D 打印与增材制造直出级（`.stl`, `.3mf`, `.gcode.3mf`）**
+   - 多候选摆盘方向优化（内置 `bambu_x1c`、`bambu_a1_mini`、`sla_resin`、`sls_nylon`），返回精确包含底面微削量 `dz_seat` 的 4×4 `T_full` 齐次变换矩阵；支持 **PCA `45°` / `58°` 斜放候选**与 Z 向长细比 / 10 段内部细颈防层间断裂惩罚（`audit_structural_printability`、`--wall-loops`）。
+   - `open_bottom` 非破坏连续 SDF 抽壳、去重配对排液/排气孔（`punch_paired_drain_and_vent_holes`）、4 槽公差测试块 `tolerance_coupon.stl`、`PAHT_CF` / `PPS_CF` 高性能耗材与 A1 mini 原生 `@BBL A1M` 耗材匹配及切片前硬件-耗材相容性拦截（`check_hardware_material_compatibility`），调用**拓竹 Bambu Studio CLI 离线实切**并审计层数、耗材克重与出界状态。
+3. **DFA 多部件机械装配级（`parts/*.stl`, `assembly_assembled.glb`, `assembly_exploded.glb`, `assembly_cad.step`, `assembly_qa.png`）**
+   - 同时支持 **H3.5 原生多部件 GLB（`--strategy native_parts`）** 与单一体模型的拓扑/打印体积自动拆分（`functional` / `build_volume`）。
+   - 合成零干涉 `manifold3d` 实体连接件（**`dowel_keyed`** D 形防呆销、**`dovetail`** 燕尾榫、**`rabbet_lip`** 阶梯止口、**`screw_boss`** 螺丝柱+防转销），支持原生分件空气隙跨缝桥接（`seam_gap_mm`）与 **`0.85 mm` 薄壁盲孔防刺穿护栏**（超薄外观壁自动退让为 `flush_seam`），提供装配路径扫掠防干涉校验、共享拓扑 OCCT 多实体 STEP、JSON BOM 表与分步装配指南。
+4. **3 级逆向 B-Rep CAD 级（`.step`, `.py`，基于 OpenCascade `OCP` 与 `CadQuery`）**
+   - 自动路由至 **Tier A** 旋转体精确扫描曲面 `Geom_SurfaceOfRevolution`（`BRepPrimAPI_MakeRevol`）、**Tier B** GlobFit 解析平面/圆柱/圆锥/球面与共享边拓扑缝合，或 **Tier C** `Geom_BezierSurface` PN-Quad 双三次 Coons 闭合 NURBS 实体，强制经 `BRepCheck_Analyzer` 与有界 Chamfer 表面偏差校核。
+5. **工厂注塑模具 DFM 与 JIS/ISO A3 工程图纸级（`factory-dfm`）**
+   - 覆盖 `ABS`、`PC_ABS`、`PC`、`PP`、`PA66_GF30` 等热塑性工程塑料的全流程模具与结构设计：
+     - **Dual-Cone 双锥面 B 面真拔模与锁模吨位**：2-plate 射线拔模/倒扣分类、空间+法向滑块/斜顶物理聚类（`side_slider` vs `angled_lifter`）、正交开模轴自动寻优与锁模力估算（`TON`）、A 面圆锥投影拔模重建与连续球形 Minkowski 侵蚀平滑 B 面内腔（`DraftEnvelopeGrid`）。
+     - **注塑防缩水筋、火山口螺丝柱与自由悬臂卡扣**：单趟平滑 `SDFVolumeCache`、带十字交汇消肉芯柱的 `1.6°` 拔模加强筋、带火山口根部减肉的 M2/M2.5/M3 螺丝柱、带后端避让空隙的自由悬臂卡扣及动态 3D 端口避让检查。
+     - **电子元器件堆叠与非 Z 轴开模坐标同步**：JSON `PackagingSpec`（PCB、柱状/软包电池、扬声器）或自动布局、带长宽正交轴保真（`_component_basis`）的碰撞/净距审计，以及在 `pull_axis != ±Z` 自动旋转模具轴时通过 `transform_packaging_spec()` 同步旋正内部器件坐标。
+     - **非凸轮廓分模与 3D 扫掠止口 + JIS/ISO A3 出图**：正则化 Shepard IDW 曲率分模面、防自交 3D 扫掠公母止口（`0.15 mm` 径向 / `0.25 mm` 轴向间隙）与多种美工缝（`v_groove` / `u_groove` / `step_offset`）；输出**矢量 PDF + SVG + R2010 DXF + PNG**，支持 JIS 第三角法 / ISO 第一角法、OCCT `HLRBRep_Algo` 精确投影曲线、`DETAIL B (5:1)` 放大图及可复用 CadQuery 参数化脚本。
+
+---
+
+## Tripo 3.5 全链路原生适配
+
+- **云端模型与配方守卫（`tripo_v35.py` + `tripo_v35_adapter.py`）**：原生适配 **H3.5 (`v3.5-20261108`)**、**Texture v3.5 (`v3.5-20260815` `--delight`)** 与 **Tripo P2 (`P2-20260801` `--quad`)**，发包前即拦截退役 `v2.5` 模型与冲突参数组合，全链严格执行 `KEY_REDACT_RE` 密钥脱敏。
+- **账本指纹校验与单位/场景树保留**：自动匹配 `--tripo-task-json` 账本（支持 `glb_sha256` / 路径精准消歧与 7 天过期提醒），自动将 `--auto-size` 米制网格缩放至毫米，保留 glTF/3MF `Scene.graph` 组件节点变换，并为 `cloud-post` 下载结果自动落盘同级 `.task.json` Sidecar。
+- **百万至 500 万面超密网格全入口防御**：采样代理诊断（`max_diag_faces=350k`，向量化体积与 CSR 连通计数跳过百万面邻接表）、超 `650k` 面前置 C++ `manifold3d` 精确预降维至 `600k`（可用 `--working-faces -1` 关闭）、`>320k` 锁定 2-hop 与分块双边滤波、以及无 Embree 时共享 `25k`/`40k` 有界距离代理（彻底消除纯 Python R-tree 卡死），重叠 H3.5 原生分件使用精确 C++ 布尔并集而非模糊体素重构。
+- **无头云端工作流 + Workbench 4 视图预览**：内置 `generate`、`cloud-post`（`segment|complete|decimate|texture|convert`）、`task`（`status|wait|download`）独立子命令，支持 `--dry-run` 与 `--then`（`diagnose | preview | optimize | print-opt | assemble | factory-dfm`）参数透传，及支持 `.3mf` 场景图的 Blender 5.3 `BLENDER_WORKBENCH` 四向灰模拼图预览（`preview`）。
+
+---
+
+## 安装部署与环境变量配置
+
+### 1. 安装包与命令行入口
+
+需 **Python 3.11 – 3.13** 环境：
+
+```bash
+git clone https://github.com/SuijiFan/tripo-prod-optimizer.git
+cd tripo-prod-optimizer
+pip install -e .
+```
+
+安装后全局提供两条 CLI 命令：
+- `tripo-prod`（主工程管线入口 `tripo_prod.cli:main`）
+- `tripo-v35`（内置无外部依赖 Tripo v3 CLI 入口 `tripo_prod.tripo_v35:main`）
+
+### 2. 可选外部软件与环境变量配置
+
+系统会自动在 Windows、macOS、Linux 常见安装路径与 `PATH` 中探测 Blender 与 Bambu Studio；如有自定义路径或云端调用需求，可按需配置以下环境变量：
+
+| 环境变量 | 用途 | 默认行为 |
+| --- | --- | --- |
+| `TRIPO_API_KEY` | Tripo OpenAPI v3 密钥（`tsk_*`） | 仅在执行云端 `generate` / `cloud-post` / `task` 时于内存读取，绝不落盘明文 |
+| `TRIPO_API_BASE` | 覆盖 Tripo API 地址 | `https://openapi.tripo3d.ai/v3` |
+| `TRIPO_V35_CLI` | 覆盖 `tripo_v35.py` 路径 | 默认使用内置 `tripo_prod/tripo_v35.py` |
+| `TRIPO_BLENDER_EXE` / `BLENDER_EXE` | 指定 Blender 可执行文件（4.2–5.3+） | 自动扫描常用系统/Steam 安装目录与 `PATH` |
+| `TRIPO_BAMBU_EXE` / `BAMBU_STUDIO_EXE` | 指定 Bambu Studio 命令行可执行文件 | 自动扫描常用系统安装目录与 `PATH` |
+| `TRIPO_BBL_PROFILE_DIR` | 指定 Bambu Studio `resources/profiles/BBL` 配置文件目录 | 由已探测到的 Bambu 安装目录自动推导 |
+
+无 Blender 或无拓竹环境时，核心几何清理、STEP 导出、DFA 装配拆分与注塑 DFM / 2D 图纸同样可纯 Python + OpenCascade 独立运行（`--no-blender`、`--no-slice`）。
+
+---
+
+## 模块架构一览
+
+| 阶段 / 链路 | 核心模块 | 关键算法与工程守卫 |
+| --- | --- | --- |
+| **Tripo 3.5 接入与云端桥** | `tripo_v35.py`, `tripo_v35_adapter.py` | 无依赖 Tripo v3 CLI、密钥正则脱敏、SHA-256 账本校验、`Scene.graph` 节点保留、`auto_size` 米→毫米缩放、P2 四边面识别 |
+| **0–2. 诊断、预处理与对齐** | `diagnostics.py`, `preprocess.py`, `alignment.py` | `350k` 采样诊断、CSR 连通统计、`25k` 有界距离代理、多部件 C++ 精确布尔并集、找正置平与 Nelder-Mead 双边对称 |
+| **3–4. 去噪、基元与部件** | `denoising.py`, `primitives.py`, `parts.py` | 尺度感知双边滤波（`>320k` 2-hop + 分块累计）、`GlobFit` 解析约束、凹凸感知与 H3.5 原生分件映射 |
+| **5. 工程抽壳与审校** | `engineering.py`, `blender_backend.py` | `open_bottom` Blender/连续 EDT 抽壳、底面微削、`punch_paired_drain_and_vent_holes` 去重配对打孔、射线壁厚审计 |
+| **5B. 3D 打印摆盘与切片** | `print_profiles.py`, `print_optimizer.py` | `bambu_x1c`/`bambu_a1_mini`/`sla_resin`/`sls_nylon`、`PAHT_CF`/`PPS_CF`/`@BBL A1M` 兼容校验、`45°`/`58°` 防断裂倾斜、拓竹离线切片 |
+| **5C. DFA 多部件机械装配** | `assembly.py` | 功能分割与打印体积分割、4 类 `manifold3d` 实体接口、`seam_gap_mm` 跨缝延伸、`0.85 mm` 薄壁盲孔防刺穿护栏、扫掠验真与 STEP |
+| **5D. 工厂注塑模具 DFM** | `mold_profiles.py`, `draft_mold.py`, `parting_line.py`, `injection_dfm.py`, `packaging.py`, `factory_pipeline.py` | 双锥面 B 面真拔模、滑块/斜顶聚类与锁模吨位、`pull_axis` 联动 `transform_packaging_spec`、非凸分模+3D止口、消肉筋/火山口螺丝柱/自由臂卡扣 |
+| **6–7. 导出、工程图与 QA** | `cad_exporter.py`, `drawing_2d.py`, `parametric_export.py`, `exporters.py`, `visual_qa.py`, `reporting.py` | 3 级 OCCT STEP 与 CadQuery 脚本、`HLRBRep_Algo` JIS/ISO A3 矢量图、Cycles 4 通道 + `COLOR_0` PBR 烘焙、Workbench 4 视图、Clay/Zebra QA |
+
+---
+
+## CLI 命令行与预设参数
+
+### 内置预设（`--preset`）
+`auto`、`hard-surface`、`hybrid`、`organic`、`print-ready`、`cad-ready`、`tripo-h35`、`tripo-h35-parts`、`tripo-p2-quad`。
+
+### 常用指令示例
+
+```bash
+# 0. 无头调用 Tripo 3.5 生成 / 云端后处理 / 任务状态与下载（支持 --dry-run 与 --then 下游流水线）
+tripo-prod generate --mode multiview --front front.png --back back.png --recipe portfolio --dry-run
+tripo-prod generate --mode image --image lamp.png --recipe parts --task-json lamp.task.json -o lamp_h35.glb --then assemble --then-printer bambu_x1c
+tripo-prod cloud-post convert --task-id <TASK_ID> --format 3MF --flatten-bottom --pivot-to-center-bottom -o print_ready.3mf --then preview
+tripo-prod task download <TASK_ID> -o downloaded.glb --then optimize --then-preset tripo-h35
+
+# 1. Blender 5.3 Workbench 四向灰模快速审图（支持 .glb/.stl/.obj/.3mf 多部件场景树）
+tripo-prod preview path/to/model_h35.glb -o out/preview
+
+# 2. 原始模型拓扑诊断与 Tripo 3.5 元数据检查
+tripo-prod diagnose path/to/model.glb --tripo-task-json path/to/tripo-task.json
+
+# 3. 7 阶段产品级全量重整 -> 展示 GLB/BLEND（自动保留 --delight PBR 或 COLOR_0 顶点色）+ CAD STEP + STL
+tripo-prod optimize product.glb -o out/opt --preset tripo-h35 --preserve-textures auto --exports glb,stl,step,blend
+
+# 4. 3D 打印摆盘（含细颈防断裂检测与 --wall-loops）、抽壳排液孔、公差测试块与拓竹离线切片
+tripo-prod print-opt figure.glb -o out/print --preset organic --printer bambu_a1_mini --material PLA --target-height-mm 180 --shell-wall-mm 3.0 --open-bottom --wall-loops 4
+
+# 5. DFA 多部件拆装（H3.5 原生分件直进或自动拆分 -> 零干涉 STEP 与拓竹切片）
+tripo-prod assemble lamp_parts.glb -o out/asm --strategy native_parts --printer bambu_x1c --material PLA --joint-type dowel_keyed
+
+# 6. 工厂注塑外壳 DFM -> A/B 面真拔模、3D 扫掠止口、电子元器件堆叠、多实体 STEP 与 JIS A3 图纸
+tripo-prod factory-dfm speaker.glb -o out/factory --material PC_ABS --wall-mm 2.2 --pull-axis auto --projection third_angle --parting-mode silhouette --reveal v_groove --auto-packaging
+
+# 7. 运行内建基准测试集
+tripo-prod benchmark --suite synthetic
+tripo-prod benchmark --suite assembly
+tripo-prod benchmark --suite factory
+```
+
+### Python API 调用示例
+
+```python
+from tripo_prod import get_preset_config, optimize_tripo_model
+
+cfg = get_preset_config("tripo-h35", target_height_mm=160.0, exports=("glb", "stl", "step"))
+result = optimize_tripo_model("model.glb", out_dir="out/api_run", config=cfg, preset="tripo-h35")
+print(result.files, result.report["stage5_engineering"]["watertight"])
+```
+
+---
+
+## 实测基准表现
+
+### 1. 工厂注塑 DFM 4 场景全量测试（`benchmarks/factory_dfm_suite.py`）
+
+4 个典型外壳与雕塑案例全部通过（`all_watertight=True`、`all_single_component=True`、`max_collision_mm3=0.0`、`packaging_collision_free=True`、3D 扫掠止口激活 **4/4**、STEP 有效且输出上下壳 JIS 第三角法 A3 矢量工程图与 `DETAIL B`）：
+
+| 场景 | 材料 / 壁厚 / 锁模吨位 | A/B 面零拔模比例优化 | 内部堆叠、3D 止口与注塑结构 | 分模方式 / 参数化层级 | STEP 与 2D 图纸产物 |
+| --- | --- | --- | --- | --- | --- |
+| `smart_speaker_enclosure` | `PC_ABS` / `2.20 mm` / **`47.87 TON`** | A 面 `67.6% → 2.1% / 1.2%`；B 面降至 `5.2% / 17.5%`；滑块合并且减至 `18` 个 | `2` 内部器件（`0.0 mm³` 干涉），`4` PCB 柱、`2` 端口，**止口=ON**（`323 mm³` 公舌），`26` 筋（`20` 消肉孔），`4×` M2.5 火山柱，`4×` 自由臂卡扣 | `silhouette`（`ΔZ=1.46 mm`），`v_groove` / `hybrid_organic_parametric_dfm` | `3` 个 STEP 实体，`2×` JIS A3（`PDF/SVG/DXF/PNG` + `DETAIL B`） |
+| `organic_handheld_controller` | `ABS` / `2.20 mm` / **`34.75 TON`** | A 面 `1.0% → 1.8% / 1.1%`；B 面 `32.8% / 24.9%`；`16` 个滑块/斜顶 | `2` 内部器件（`0.0 mm³` 干涉），`4` 柱、`2` 端口，**止口=ON**（`277 mm³` 公舌），`18` 筋（`20` 消肉孔），`4×` M2.5 柱，自由臂卡扣（应变 `2.125%`） | `silhouette`（`ΔZ=12.13 mm`），`v_groove` / `hybrid_organic_parametric_dfm` | `3` 个 STEP 实体，`2×` JIS A3（`PDF/SVG/DXF/PNG` + `DETAIL B`） |
+| `ergonomic_vessel_injection` | `PP` / `2.50 mm` / **`54.08 TON`** | A 面 `11.6% → 28.8% / 1.5%`；B 面降至 `15.7% / 3.1%` | 闭合中空 PP 上下壳，**止口=ON**（`557 mm³` 公舌，`0.0 mm³` 干涉） | `planar`（`z=69.12 mm`），`step_offset` / **`native_analytical_revolved`** | **`2` 个解析旋转 STEP 实体**，**原生 `ocp_hlr` 矢量 A3 图纸** + `DETAIL B` |
+| 实测有机雕塑壳体参考 | `ABS` / `2.20 mm` / **`67.98 TON`** | A 面 `1.7% → 1.8% / 2.4%`；B 面 `6.6% / 8.0%`；滑块收敛至 `50` 组 | 中空闭合壳，**止口=ON**（母槽切削 `35.7 mm³`），`28` 加强筋（`25` 消肉孔） | `silhouette`（`ΔZ=30.85 mm`），`v_groove` / `hybrid_organic_parametric_dfm` | `1` STEP 实体 + 壳体，`2×` JIS A3（`PDF/SVG/DXF/PNG` + `DETAIL B`） |
+
+### 2. 3D 打印与 DFA 多部件拆装 5 场景全量测试（`benchmarks/production_assembly_suite.py`）
+
+全流程通过**拓竹 Bambu Studio CLI 离线实切**（`outside_bed=False`）与 OpenCascade `BRepCheck_Analyzer` 校验：
+
+| 场景 | 拆分部件数 / 策略 | 连接件类型 | 干涉 / 装配扫掠 | 多实体 STEP 校验 | 拓竹 X1C 真实 `.gcode.3mf` |
+| --- | --- | --- | --- | --- | --- |
+| `smart_speaker_dock` | `2`（顶盖肩部） | `screw_boss`（2× M3 + 防呆销） | `0.0 mm³` / `PASS` | `2` 实体（有效） | `1` 盘，`14.68 MB`，`442` 层，`253.98 g`，`~6.1 h`，`outside_bed=False` |
+| `ergonomic_vessel`（`3 mm` 抽壳） | `2`（颈部过渡） | `rabbet_lip`（2.5 mm 阶梯止口） | `0.0 mm³` / `PASS` | `2` 实体（有效） | `1` 盘，`34.92 MB`，`615` 层，`157.78 g`，`~4.2 h`，`outside_bed=False` |
+| `cantilever_stool`（`0.55×` X1C） | `5`（座面 + 4 腿） | `4× dowel_keyed`（D 形榫） | `0.0 mm³` / `PASS` | `5` 全尺寸实体（有效） | `2` 盘，`39.35 MB`，`109` 层，`347.64 g`，`~12.4 h`，`outside_bed=False` |
+| `200 mm` 中空雕塑打印件 | `1`（自动摆盘支撑降 `-33.2%`） | 单件抽壳（`3.07 mm` 壁厚） | `—` | `—` | `1` 盘，`86.57 MB`，`993` 层，`171.76 g`，`~7.3 h`，`outside_bed=False` |
+| `260 mm` 50 万面实测椅 | `4`（功能 + 热床超限拆分） | `3× dowel_keyed` | `6.4e-14 mm³` / `PASS` | `3` 实体 + `1` 壳体（有效） | `3` 盘，`146.86 MB`，`1,189` 层，`1,008.34 g`，`~35.7 h`，`outside_bed=False` |
+
+---
+
+## 诚实工程边界（v0.6.2）
+
+- **不包含 Moldflow 热流道仿真与结构 FEA**：浇口位置优化、熔接线热强度、冷却水路、翘曲预测及疲劳寿命仍需在开钢模前使用专业模流与有限元软件评审；开钢模前同样必须执行实物 T1 试模。
+- **`factory-dfm` 面向单一合并外壳**：`assemble` 已完整支持 H3.5 原生多部件 GLB 与空气隙跨缝插接销，但 `factory-dfm` 目前对单个闭合壳体做双片上下模拆模；多件注塑外壳产品需分别对每个壳体件独立执行 `factory-dfm`。
+- **深度结构倒扣忠实告警而不破坏造型**：双锥面重建可自动拉直浅口袋与垂直侧壁，对于艺术雕塑类深倒扣/多跨桥悬空结构，算法会保留原生几何并聚类输出 `side_slider` / `angled_lifter` 滑块斜顶报告供模具工程师确认。
+- **离线实机与云端边界**：`45/45` 回归测试全部在本地离线真机运行通过（包含 Blender 5.3 Cycles / Workbench 与 Bambu Studio X1C / `@BBL A1M` 实切）；云端 `generate` / `cloud-post` / `task` 使用 `--dry-run` 与本地 mock 验真，不消耗付费 Tripo API 积分。
+
+---
+
+## 单元测试与回归验证
+
+```bash
+python -u tests/test_tripo_v35_cli.py
+python -u tests/test_tripo_v35_adaptation.py
+python -u tests/test_pipeline_stages.py
+python -u tests/test_print_and_assembly.py
+python -u tests/test_factory_dfm.py
+```
+
+覆盖 **45/45 全部通过的单元测试**（`7 + 14 + 9 + 6 + 9`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与 `1.0 mm` 空气隙桥接销、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色 Cycles 重烘焙、`.3mf` 多节点白模 4 视图 `preview`、超密网格 `25k`/`40k` 有界距离代理加速、`T_full` 底面微削对齐与细颈 `45°`/`58°` 防 Z 向断裂摆盘、`@BBL A1M` 切片与硬件-耗材相容性拦截、薄壁 `0.85 mm` 盲孔防刺穿护栏、PCB XY 正交轴保真及非 Z 轴开模 `PackagingSpec` 同步旋转。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。欢迎通过 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 PR 或在 Issues 中交流，版本演进详情请见 [CHANGELOG.md](CHANGELOG.md)。

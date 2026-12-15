@@ -1,0 +1,995 @@
+"""Stage 6A: 3-Tier OpenCascade (OCP) B-Rep / NURBS STEP exporter with round-trip verification.
+
+Tier A: Exact Geom_SurfaceOfRevolution (BRepPrimAPI_MakeRevol) for axisymmetric vessels/products.
+Tier B: Analytical planes, cylinders, cones, spheres + unified facets (>=55% analytical area).
+Tier C: Watertight PN-Quad bicubic Bezier NURBS closed solid (Geom_BezierSurface) for organic/hybrid products (<55% analytical).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import fast_simplification
+import numpy as np
+from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_MakeEdge,
+    BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakePolygon,
+    BRepBuilderAPI_MakeSolid,
+    BRepBuilderAPI_MakeWire,
+    BRepBuilderAPI_Sewing,
+)
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepLib import BRepLib
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
+from OCP.GCE2d import GCE2d_MakeSegment
+from OCP.Geom import (
+    Geom_BezierSurface,
+    Geom_ConicalSurface,
+    Geom_CylindricalSurface,
+    Geom_SphericalSurface,
+)
+from OCP.GeomAbs import (
+    GeomAbs_BSplineSurface,
+    GeomAbs_C2,
+    GeomAbs_Cone,
+    GeomAbs_Cylinder,
+    GeomAbs_Plane,
+    GeomAbs_Sphere,
+    GeomAbs_SurfaceOfRevolution,
+)
+from OCP.GeomAPI import GeomAPI_PointsToBSpline
+from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Pnt2d
+from OCP.Interface import Interface_Static
+from OCP.ShapeFix import ShapeFix_Face, ShapeFix_Shape, ShapeFix_Shell, ShapeFix_Solid
+from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+from OCP.STEPControl import STEPControl_AsIs, STEPControl_Reader, STEPControl_Writer
+from OCP.TColgp import TColgp_Array1OfPnt, TColgp_Array2OfPnt
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS, TopoDS_Compound
+from scipy.spatial import cKDTree
+from shapely.geometry import Polygon
+import trimesh
+
+from .blender_backend import run_blender_quad_remesh_for_nurbs
+from .config import OptimizationConfig
+from .diagnostics import bounded_closest_distances
+from .primitives import PrimitiveModel, PrimitivePatch
+
+
+def _orthonormal_basis(axis: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    a = axis / np.maximum(np.linalg.norm(axis), 1e-15)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.85 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(a, ref)
+    u /= np.linalg.norm(u)
+    v = np.cross(a, u)
+    return u, v, a
+
+
+def _extract_patch_boundary_loops(faces: np.ndarray, face_indices: np.ndarray) -> List[List[int]]:
+    """Extract ordered closed vertex boundary loops for a subset of mesh faces."""
+    sub = faces[face_indices]
+    directed: Dict[Tuple[int, int], int] = {}
+    all_edges = []
+    for f in sub:
+        for a, b in ((int(f[0]), int(f[1])), (int(f[1]), int(f[2])), (int(f[2]), int(f[0]))):
+            all_edges.append((a, b))
+            directed[(a, b)] = directed.get((a, b), 0) + 1
+
+    adj: Dict[int, List[int]] = {}
+    for a, b in all_edges:
+        if (b, a) not in directed:
+            adj.setdefault(a, []).append(b)
+
+    loops: List[List[int]] = []
+    while adj:
+        start = next(iter(adj))
+        cur = start
+        loop = [start]
+        visited_edges = set()
+        for _ in range(len(all_edges) + 5):
+            nbrs = adj.get(cur)
+            if not nbrs:
+                break
+            nxt = nbrs.pop(0)
+            if not nbrs:
+                adj.pop(cur, None)
+            if (cur, nxt) in visited_edges:
+                break
+            visited_edges.add((cur, nxt))
+            if nxt == start:
+                if len(loop) >= 3:
+                    loops.append(loop)
+                break
+            loop.append(nxt)
+            cur = nxt
+    return loops
+
+
+def _polygon_area_2d(xy: np.ndarray) -> float:
+    x, y = xy[:, 0], xy[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def _simplify_2d_uv_loop(uv: np.ndarray, u_tol: float, v_tol: float) -> np.ndarray:
+    if len(uv) <= 4:
+        return uv
+    kept = [uv[0]]
+    for pt in uv[1:]:
+        du = abs(pt[0] - kept[-1][0])
+        dv = abs(pt[1] - kept[-1][1])
+        if du > u_tol * 0.25 or dv > v_tol * 0.25:
+            kept.append(pt)
+    if len(kept) > 3:
+        du = abs(kept[-1][0] - kept[0][0])
+        dv = abs(kept[-1][1] - kept[0][1])
+        if du <= u_tol * 0.25 and dv <= v_tol * 0.25:
+            kept.pop()
+    return np.asarray(kept, dtype=np.float64)
+
+
+def _split_azimuthal_subsets(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    face_indices: np.ndarray,
+    ref_origin: np.ndarray,
+    u_dir: np.ndarray,
+    v_dir: np.ndarray,
+) -> List[np.ndarray]:
+    """Split >170 deg quadric patches across the azimuthal seam to prevent periodic p-curve wrap."""
+    fc = np.mean(verts[faces[face_indices]], axis=1)
+    diff_fc = fc - ref_origin
+    angles = np.arctan2(diff_fc @ v_dir, diff_fc @ u_dir)
+    angles_02 = np.mod(angles, 2.0 * np.pi)
+    sorted_a = np.sort(angles_02)
+    gaps = np.diff(np.concatenate([sorted_a, [sorted_a[0] + 2.0 * np.pi]]))
+    span = float(2.0 * np.pi - np.max(gaps))
+
+    if span > np.radians(170.0):
+        sub_sets = [
+            face_indices[(angles >= -np.pi) & (angles < 0.0)],
+            face_indices[(angles >= 0.0) & (angles <= np.pi)],
+        ]
+        if len(sub_sets[0]) == 0 or len(sub_sets[1]) == 0:
+            return [face_indices]
+        return sub_sets
+    return [face_indices]
+
+
+def _build_plane_face(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    patch: PrimitivePatch,
+    diag: float,
+) -> Optional[Any]:
+    """Construct trimmed OCCT Geom_Plane face with outer + inner hole wires."""
+    loops = _extract_patch_boundary_loops(faces, patch.face_indices)
+    if not loops:
+        return None
+
+    normal = patch.params["normal"]
+    offset = float(patch.params["offset"])
+    u, v, n = _orthonormal_basis(normal)
+    origin = offset * n
+
+    poly_loops: List[Tuple[float, np.ndarray]] = []
+    simp_tol = max(0.05, 0.0008 * diag)
+    min_loop_area = max(0.25, 1e-4 * float(patch.area))
+    for lp in loops:
+        pts3 = verts[lp]
+        pts3 = pts3 - ((pts3 @ n) - offset)[:, None] * n[None, :]
+        pts2 = np.column_stack([(pts3 - origin) @ u, (pts3 - origin) @ v])
+        if len(pts2) >= 3:
+            try:
+                pg = Polygon(pts2)
+                if not pg.is_valid:
+                    pg = pg.buffer(0)
+                if pg.geom_type == "MultiPolygon" and len(pg.geoms) > 0:
+                    pg = max(pg.geoms, key=lambda g: g.area)
+                if pg.is_valid and not pg.is_empty and pg.geom_type == "Polygon":
+                    if len(pg.exterior.coords) > 12:
+                        pg = pg.simplify(simp_tol, preserve_topology=True)
+                    if pg.geom_type == "Polygon" and not pg.is_empty:
+                        pts2 = np.asarray(pg.exterior.coords[:-1], dtype=np.float64)
+            except Exception:
+                pass
+        if len(pts2) < 3:
+            continue
+        area2 = _polygon_area_2d(pts2)
+        if abs(area2) < min_loop_area:
+            continue
+        poly_loops.append((area2, pts2))
+
+    if not poly_loops:
+        return None
+
+    poly_loops.sort(key=lambda t: -abs(t[0]))
+    pln = gp_Pln(gp_Ax3(gp_Pnt(*origin), gp_Dir(*n), gp_Dir(*u)))
+
+    def make_wire(pts2: np.ndarray, want_ccw: bool):
+        area2 = _polygon_area_2d(pts2)
+        arr = pts2 if (area2 > 0) == want_ccw else pts2[::-1]
+        pb = BRepBuilderAPI_MakePolygon()
+        for x2, y2 in arr:
+            p3 = origin + x2 * u + y2 * v
+            pb.Add(gp_Pnt(float(p3[0]), float(p3[1]), float(p3[2])))
+        pb.Close()
+        if not pb.IsDone():
+            return None
+        return pb.Wire()
+
+    outer_w = make_wire(poly_loops[0][1], want_ccw=True)
+    if outer_w is None:
+        return None
+
+    fb = BRepBuilderAPI_MakeFace(pln, outer_w, True)
+    for _, hole_pts2 in poly_loops[1:]:
+        hw = make_wire(hole_pts2, want_ccw=False)
+        if hw is not None:
+            fb.Add(hw)
+
+    if not fb.IsDone():
+        return None
+    ff = ShapeFix_Face(fb.Face())
+    ff.Perform()
+    face = ff.Face()
+    if BRepCheck_Analyzer(face).IsValid():
+        return face
+    return None
+
+
+def _build_uv_trimmed_faces(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    sub_sets: List[np.ndarray],
+    geom_surf: Any,
+    uv_from_pts: Callable[[np.ndarray], np.ndarray],
+    metric_scale: Tuple[float, float],
+    want_ccw: bool,
+    diag: float,
+    v_tol: Optional[float] = None,
+) -> List[Any]:
+    """Build valid 2D-trimmed faces on any periodic quadric OCCT surface with metric simplification & Bnd_Box check."""
+    simp_mm = max(0.08, 0.0015 * diag)
+    su, sv = max(float(metric_scale[0]), 1e-4), max(float(metric_scale[1]), 1e-4)
+    v_simplify_tol = float(v_tol) if v_tol is not None else simp_mm
+
+    built_faces: List[Any] = []
+    for fset in sub_sets:
+        if len(fset) < 4:
+            continue
+        loops = _extract_patch_boundary_loops(faces, fset)
+        if not loops:
+            return []
+
+        uv_loops = []
+        for lp in loops:
+            uv = uv_from_pts(verts[lp])
+            ang_unwrap = np.unwrap(uv[:, 0])
+            mean_a = float(np.mean(ang_unwrap))
+            if mean_a < 0:
+                ang_unwrap += 2.0 * np.pi * np.ceil(-mean_a / (2.0 * np.pi))
+            uv = np.column_stack([ang_unwrap, uv[:, 1]])
+            uv_mm = np.column_stack([uv[:, 0] * su, uv[:, 1] * sv])
+            try:
+                pg = Polygon(uv_mm)
+                if not pg.is_valid:
+                    pg = pg.buffer(0)
+                if pg.geom_type == "MultiPolygon" and len(pg.geoms) > 0:
+                    pg = max(pg.geoms, key=lambda g: g.area)
+                if pg.is_valid and not pg.is_empty and pg.geom_type == "Polygon":
+                    pg = pg.simplify(simp_mm, preserve_topology=True)
+                    if pg.geom_type == "Polygon" and not pg.is_empty:
+                        arr_mm = np.asarray(pg.exterior.coords[:-1], dtype=np.float64)
+                        uv = np.column_stack([arr_mm[:, 0] / su, arr_mm[:, 1] / sv])
+            except Exception:
+                pass
+            uv = _simplify_2d_uv_loop(uv, u_tol=0.005, v_tol=v_simplify_tol)
+            if len(uv) >= 3:
+                uv_loops.append((abs(_polygon_area_2d(uv)), uv))
+
+        if not uv_loops:
+            return []
+        uv_loops.sort(key=lambda t: -t[0])
+
+        _, outer_uv = uv_loops[0]
+        if (_polygon_area_2d(outer_uv) > 0) != want_ccw:
+            outer_uv = outer_uv[::-1]
+
+        wb = BRepBuilderAPI_MakeWire()
+        ok = True
+        for i in range(len(outer_uv)):
+            p1 = outer_uv[i]
+            p2 = outer_uv[(i + 1) % len(outer_uv)]
+            if np.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 1e-6:
+                continue
+            seg = GCE2d_MakeSegment(gp_Pnt2d(float(p1[0]), float(p1[1])), gp_Pnt2d(float(p2[0]), float(p2[1]))).Value()
+            e = BRepBuilderAPI_MakeEdge(seg, geom_surf)
+            if not e.IsDone():
+                ok = False
+                break
+            wb.Add(e.Edge())
+        if not ok or not wb.IsDone():
+            return []
+
+        wire = wb.Wire()
+        BRepLib.BuildCurves3d_s(wire)
+        fb = BRepBuilderAPI_MakeFace(geom_surf, wire, True)
+        if not fb.IsDone():
+            return []
+        ff = ShapeFix_Face(fb.Face())
+        ff.Perform()
+        face = ff.Face()
+        if not BRepCheck_Analyzer(face).IsValid():
+            return []
+
+        f_verts = verts[np.unique(faces[fset].ravel())]
+        pmin, pmax = np.min(f_verts, axis=0), np.max(f_verts, axis=0)
+        box = Bnd_Box()
+        BRepBndLib.Add_s(face, box)
+        xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+        pad = 0.15 * diag
+        if (
+            xmin < pmin[0] - pad
+            or ymin < pmin[1] - pad
+            or zmin < pmin[2] - pad
+            or xmax > pmax[0] + pad
+            or ymax > pmax[1] + pad
+            or zmax > pmax[2] + pad
+        ):
+            return []
+        built_faces.append(face)
+
+    return built_faces
+
+
+def _build_cylinder_faces(verts: np.ndarray, faces: np.ndarray, patch: PrimitivePatch, diag: float) -> List[Any]:
+    axis = patch.params["axis"]
+    center = patch.params["center"]
+    radius = float(patch.params["radius"])
+    outward = bool(patch.params.get("outward", True))
+    u_dir, v_dir, ax = _orthonormal_basis(axis)
+    sub_sets = _split_azimuthal_subsets(verts, faces, patch.face_indices, center, u_dir, v_dir)
+    cyl_surf = Geom_CylindricalSurface(gp_Ax3(gp_Pnt(*center), gp_Dir(*ax), gp_Dir(*u_dir)), radius)
+
+    def uv_fn(pts3: np.ndarray) -> np.ndarray:
+        d = pts3 - center
+        return np.column_stack([np.arctan2(d @ v_dir, d @ u_dir), d @ ax])
+
+    return _build_uv_trimmed_faces(
+        verts, faces, sub_sets, cyl_surf, uv_fn, (radius, 1.0), outward, diag
+    )
+
+
+def _build_cone_faces(verts: np.ndarray, faces: np.ndarray, patch: PrimitivePatch, diag: float) -> List[Any]:
+    apex = patch.params["apex"]
+    axis = patch.params["axis"]
+    half_angle = float(patch.params["half_angle"])
+    outward = bool(patch.params.get("outward", True))
+    u_dir, v_dir, ax = _orthonormal_basis(axis)
+
+    patch_verts = verts[np.unique(faces[patch.face_indices].ravel())]
+    z_vals = (patch_verts - apex) @ ax
+    z_mid = float(np.median(z_vals))
+    if z_mid <= 0.02 * diag:
+        return []
+    ref_origin = apex + z_mid * ax
+    r_mid = float(z_mid * np.tan(half_angle))
+    cos_ha = max(float(np.cos(half_angle)), 1e-4)
+
+    sub_sets = _split_azimuthal_subsets(verts, faces, patch.face_indices, ref_origin, u_dir, v_dir)
+    cone_surf = Geom_ConicalSurface(gp_Ax3(gp_Pnt(*ref_origin), gp_Dir(*ax), gp_Dir(*u_dir)), half_angle, r_mid)
+
+    def uv_fn(pts3: np.ndarray) -> np.ndarray:
+        d = pts3 - ref_origin
+        return np.column_stack([np.arctan2(d @ v_dir, d @ u_dir), (d @ ax) / cos_ha])
+
+    return _build_uv_trimmed_faces(
+        verts, faces, sub_sets, cone_surf, uv_fn, (max(r_mid, 1.0), 1.0), outward, diag
+    )
+
+
+def _build_sphere_faces(verts: np.ndarray, faces: np.ndarray, patch: PrimitivePatch, diag: float) -> List[Any]:
+    center = patch.params["center"]
+    radius = float(patch.params["radius"])
+    outward = bool(patch.params.get("outward", True))
+    u_dir, v_dir, ax = _orthonormal_basis(np.array([0.0, 0.0, 1.0]))
+
+    patch_verts = verts[np.unique(faces[patch.face_indices].ravel())]
+    lats = np.arcsin(np.clip(((patch_verts - center) @ ax) / max(radius, 1e-6), -1.0, 1.0))
+    if float(np.max(np.abs(lats))) > np.radians(82.0):
+        return []
+
+    cos_ref = max(float(np.cos(np.mean(lats))), 0.25)
+    sub_sets = _split_azimuthal_subsets(verts, faces, patch.face_indices, center, u_dir, v_dir)
+    sph_surf = Geom_SphericalSurface(gp_Ax3(gp_Pnt(*center), gp_Dir(*ax), gp_Dir(*u_dir)), radius)
+
+    def uv_fn(pts3: np.ndarray) -> np.ndarray:
+        d = pts3 - center
+        return np.column_stack([
+            np.arctan2(d @ v_dir, d @ u_dir),
+            np.arcsin(np.clip((d @ ax) / max(radius, 1e-6), -0.9999, 0.9999)),
+        ])
+
+    return _build_uv_trimmed_faces(
+        verts,
+        faces,
+        sub_sets,
+        sph_surf,
+        uv_fn,
+        (radius * cos_ref, radius),
+        outward,
+        diag,
+        v_tol=max(0.08, 0.0015 * diag) / max(radius, 1e-6),
+    )
+
+
+def _build_facet_faces(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    face_indices: np.ndarray,
+    max_tris: int = 3500,
+) -> List[Any]:
+    """Build planar B-Rep faces for fallback/freeform patch triangles (decimated cleanly to stay lightweight)."""
+    sub_f = faces[face_indices]
+    uniq_v, inv = np.unique(sub_f.ravel(), return_inverse=True)
+    sub_v = verts[uniq_v]
+    local_f = inv.reshape(-1, 3)
+
+    if len(local_f) > max_tris:
+        try:
+            v_s, f_s = fast_simplification.simplify(
+                sub_v.astype(np.float64),
+                local_f.astype(np.int64),
+                target_count=max_tris,
+                agg=5,
+            )
+            if len(f_s) >= 4:
+                sub_v, local_f = v_s, f_s
+        except Exception:
+            pass
+
+    out_faces: List[Any] = []
+    for tri in local_f:
+        p0, p1, p2 = sub_v[tri[0]], sub_v[tri[1]], sub_v[tri[2]]
+        if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
+            continue
+        pb = BRepBuilderAPI_MakePolygon()
+        pb.Add(gp_Pnt(float(p0[0]), float(p0[1]), float(p0[2])))
+        pb.Add(gp_Pnt(float(p1[0]), float(p1[1]), float(p1[2])))
+        pb.Add(gp_Pnt(float(p2[0]), float(p2[1]), float(p2[2])))
+        pb.Close()
+        if not pb.IsDone():
+            continue
+        fb = BRepBuilderAPI_MakeFace(pb.Wire(), True)
+        if fb.IsDone():
+            out_faces.append(fb.Face())
+    return out_faces
+
+
+def _sew_and_solidify(face_list: List[Any], tol: float, unify: bool = False) -> Tuple[Any, bool]:
+    """Sew faces tightly and convert single closed valid shell to TopoDS_Solid without dropping faces."""
+    sewer = BRepBuilderAPI_Sewing(tol)
+    for fc in face_list:
+        sewer.Add(fc)
+    sewer.Perform()
+    cand = sewer.SewedShape()
+    if not BRepCheck_Analyzer(cand).IsValid():
+        return None, False
+
+    if unify:
+        try:
+            up = ShapeUpgrade_UnifySameDomain(cand, True, True, False)
+            up.Build()
+            u_shape = up.Shape()
+            if BRepCheck_Analyzer(u_shape).IsValid():
+                cand = u_shape
+        except Exception:
+            pass
+
+    closed_solid = False
+    n_shells = 0
+    sh_exp = TopExp_Explorer(cand, TopAbs_SHELL)
+    first_shell = None
+    while sh_exp.More():
+        if first_shell is None:
+            first_shell = TopoDS.Shell_s(sh_exp.Current())
+        n_shells += 1
+        sh_exp.Next()
+
+    if n_shells == 1 and first_shell is not None:
+        sf_shell = ShapeFix_Shell(first_shell)
+        sf_shell.Perform()
+        fixed_shell = sf_shell.Shell()
+        if BRepCheck_Analyzer(fixed_shell).IsValid() and BRep_Tool.IsClosed_s(fixed_shell):
+            solid_maker = BRepBuilderAPI_MakeSolid(fixed_shell)
+            if solid_maker.IsDone():
+                cand_solid = solid_maker.Solid()
+                sf_solid = ShapeFix_Solid(cand_solid)
+                sf_solid.Perform()
+                cand_solid = sf_solid.Solid()
+                s_faces = 0
+                fe = TopExp_Explorer(cand_solid, TopAbs_FACE)
+                while fe.More():
+                    s_faces += 1
+                    fe.Next()
+                c_faces = 0
+                fe2 = TopExp_Explorer(cand, TopAbs_FACE)
+                while fe2.More():
+                    c_faces += 1
+                    fe2.Next()
+                if BRepCheck_Analyzer(cand_solid).IsValid() and s_faces >= int(0.95 * c_faces):
+                    cand = cand_solid
+                    closed_solid = True
+    return cand, closed_solid
+
+
+def _verify_step_roundtrip(step_path: Path, ref_mesh: trimesh.Trimesh) -> Dict[str, Any]:
+    """Read back exported STEP via STEPControl_Reader and compute validity, surface breakdown, and surface Chamfer."""
+    reader = STEPControl_Reader()
+    status = reader.ReadFile(str(step_path))
+    if status != 1:
+        return {"step_readable": False}
+
+    reader.TransferRoots()
+    shape = reader.OneShape()
+    is_valid_raw = bool(BRepCheck_Analyzer(shape).IsValid())
+    if is_valid_raw:
+        is_valid_healed = True
+        eval_shape = shape
+    else:
+        sf = ShapeFix_Shape(shape)
+        sf.Perform()
+        eval_shape = sf.Shape()
+        is_valid_healed = bool(BRepCheck_Analyzer(eval_shape).IsValid())
+
+    surf_counts = {"plane": 0, "cylinder": 0, "cone": 0, "sphere": 0, "revol": 0, "bspline": 0, "other": 0}
+    total_faces = 0
+    exp = TopExp_Explorer(eval_shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face_s(exp.Current())
+        total_faces += 1
+        st = BRepAdaptor_Surface(face).GetType()
+        if st == GeomAbs_Plane:
+            surf_counts["plane"] += 1
+        elif st == GeomAbs_Cylinder:
+            surf_counts["cylinder"] += 1
+        elif st == GeomAbs_Cone:
+            surf_counts["cone"] += 1
+        elif st == GeomAbs_Sphere:
+            surf_counts["sphere"] += 1
+        elif st == GeomAbs_SurfaceOfRevolution:
+            surf_counts["revol"] += 1
+        elif st == GeomAbs_BSplineSurface:
+            surf_counts["bspline"] += 1
+        else:
+            surf_counts["other"] += 1
+        exp.Next()
+
+    n_shells = 0
+    sh_exp = TopExp_Explorer(eval_shape, TopAbs_SHELL)
+    while sh_exp.More():
+        n_shells += 1
+        sh_exp.Next()
+
+    diag = max(float(np.linalg.norm(ref_mesh.extents)), 1e-6)
+    BRepMesh_IncrementalMesh(eval_shape, max(0.08, 0.002 * diag), False, 0.35, True)
+    step_verts: List[List[float]] = []
+    step_tris: List[List[int]] = []
+    v_off = 0
+    f_exp = TopExp_Explorer(eval_shape, TopAbs_FACE)
+    while f_exp.More():
+        face = TopoDS.Face_s(f_exp.Current())
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is not None and tri.NbNodes() >= 3 and tri.NbTriangles() >= 1:
+            trsf = loc.Transformation()
+            for i in range(1, tri.NbNodes() + 1):
+                p = tri.Node(i).Transformed(trsf)
+                step_verts.append([p.X(), p.Y(), p.Z()])
+            for i in range(1, tri.NbTriangles() + 1):
+                n1, n2, n3 = tri.Triangle(i).Get()
+                step_tris.append([v_off + n1 - 1, v_off + n2 - 1, v_off + n3 - 1])
+            v_off += tri.NbNodes()
+        f_exp.Next()
+
+    chamfer_mm = 0.0
+    p95_mm = 0.0
+    if step_tris:
+        step_mesh = trimesh.Trimesh(
+            vertices=np.asarray(step_verts, dtype=np.float64),
+            faces=np.asarray(step_tris, dtype=np.int64),
+            process=False,
+        )
+        step_pts, _ = trimesh.sample.sample_surface(step_mesh, 3000, seed=11)
+        ref_pts, _ = trimesh.sample.sample_surface(ref_mesh, 3000, seed=11)
+        d1 = bounded_closest_distances(ref_mesh, step_pts, max_exact_faces=35000)
+        d2 = bounded_closest_distances(step_mesh, ref_pts, max_exact_faces=35000)
+        chamfer_mm = float(0.5 * (np.mean(d1) + np.mean(d2)))
+        p95_mm = float(max(np.percentile(d1, 95), np.percentile(d2, 95)))
+
+    return {
+        "step_readable": True,
+        "step_valid": bool(is_valid_raw or is_valid_healed),
+        "step_valid_raw": is_valid_raw,
+        "step_valid_healed": is_valid_healed,
+        "total_faces": total_faces,
+        "shells": n_shells,
+        "surface_counts": surf_counts,
+        "roundtrip_chamfer_mm": chamfer_mm,
+        "roundtrip_p95_mm": p95_mm,
+        "file_size_kb": float(step_path.stat().st_size / 1024.0),
+    }
+
+
+def _try_build_surface_of_revolution(
+    mesh: trimesh.Trimesh,
+    out_step: Path,
+    diag: float,
+) -> Optional[Dict[str, Any]]:
+    """Tier A: Exact Geom_SurfaceOfRevolution closed solid for axisymmetric vessels/products."""
+    if len(mesh.faces) < 32:
+        return None
+    bmin, bmax = mesh.bounds
+    h = float(bmax[2] - bmin[2])
+    if h < 0.25 * diag:
+        return None
+
+    cx = 0.5 * float(bmin[0] + bmax[0])
+    cy = 0.5 * float(bmin[1] + bmax[1])
+    pts, _ = trimesh.sample.sample_surface(mesh, 24000, seed=5)
+    z0, z1 = float(bmin[2]), float(bmax[2])
+
+    n_slices = 56
+    z_edges = np.linspace(z0 + 0.008 * h, z1 - 0.008 * h, n_slices + 1)
+    zs: List[float] = []
+    rs: List[float] = []
+    stds: List[float] = []
+    weights: List[int] = []
+
+    for k in range(n_slices):
+        mask = (pts[:, 2] >= z_edges[k]) & (pts[:, 2] < z_edges[k + 1])
+        cnt = int(np.sum(mask))
+        if cnt < 20:
+            continue
+        pk = pts[mask]
+        dx = pk[:, 0] - cx
+        dy = pk[:, 1] - cy
+        r = np.hypot(dx, dy)
+        ang = np.sort(np.arctan2(dy, dx))
+        gaps = np.diff(np.concatenate([ang, [ang[0] + 2.0 * np.pi]]))
+        if float(np.max(gaps)) > np.radians(65.0):
+            return None
+        zs.append(0.5 * float(z_edges[k] + z_edges[k + 1]))
+        rs.append(float(np.median(r)))
+        stds.append(float(np.std(r)))
+        weights.append(cnt)
+
+    if len(zs) < int(0.88 * n_slices):
+        return None
+
+    std_arr = np.asarray(stds, dtype=np.float64)
+    w_arr = np.asarray(weights, dtype=np.float64)
+    mean_std = float(np.sum(std_arr * w_arr) / np.maximum(np.sum(w_arr), 1.0))
+    p95_std = float(np.percentile(std_arr, 95))
+    if mean_std > 0.011 * diag or p95_std > 0.024 * diag:
+        return None
+
+    # Bottom and top end-cap outer radii
+    bot_mask = pts[:, 2] <= z0 + 0.012 * h
+    top_mask = pts[:, 2] >= z1 - 0.012 * h
+    r_bot = float(np.percentile(np.hypot(pts[bot_mask, 0] - cx, pts[bot_mask, 1] - cy), 85)) if np.any(bot_mask) else rs[0]
+    r_top = float(np.percentile(np.hypot(pts[top_mask, 0] - cx, pts[top_mask, 1] - cy), 85)) if np.any(top_mask) else rs[-1]
+
+    r_prof = np.asarray([r_bot] + rs + [r_top], dtype=np.float64)
+    z_prof = np.asarray([z0] + zs + [z1], dtype=np.float64)
+    if float(np.min(r_prof)) < 0.25:
+        return None
+
+    # Gentle 3-tap smoothing on interior profile while keeping top/bottom rim radii exact
+    for _ in range(2):
+        r_new = r_prof.copy()
+        r_new[1:-1] = 0.25 * r_prof[:-2] + 0.50 * r_prof[1:-1] + 0.25 * r_prof[2:]
+        r_prof = r_new
+
+    try:
+        arr = TColgp_Array1OfPnt(1, len(z_prof))
+        for idx, (rk, zk) in enumerate(zip(r_prof, z_prof), 1):
+            arr.SetValue(idx, gp_Pnt(float(cx + rk), float(cy), float(zk)))
+        crv = GeomAPI_PointsToBSpline(arr, 3, 6, GeomAbs_C2, max(0.08, 0.001 * diag)).Curve()
+        p_s = crv.Value(crv.FirstParameter())
+        p_e = crv.Value(crv.LastParameter())
+        if p_s.X() - cx <= 0.2 or p_e.X() - cx <= 0.2:
+            return None
+
+        ax_bot = gp_Pnt(float(cx), float(cy), float(p_s.Z()))
+        ax_top = gp_Pnt(float(cx), float(cy), float(p_e.Z()))
+        wb = BRepBuilderAPI_MakeWire()
+        wb.Add(BRepBuilderAPI_MakeEdge(ax_bot, p_s).Edge())
+        wb.Add(BRepBuilderAPI_MakeEdge(crv).Edge())
+        wb.Add(BRepBuilderAPI_MakeEdge(p_e, ax_top).Edge())
+        wb.Add(BRepBuilderAPI_MakeEdge(ax_top, ax_bot).Edge())
+        if not wb.IsDone():
+            return None
+
+        fb = BRepBuilderAPI_MakeFace(wb.Wire(), True)
+        if not fb.IsDone():
+            return None
+        ff = ShapeFix_Face(fb.Face())
+        ff.Perform()
+        prof_face = ff.Face()
+        if not BRepCheck_Analyzer(prof_face).IsValid():
+            return None
+
+        rev_shape = BRepPrimAPI_MakeRevol(
+            prof_face,
+            gp_Ax1(gp_Pnt(float(cx), float(cy), float(z0)), gp_Dir(0.0, 0.0, 1.0)),
+            2.0 * np.pi,
+        ).Shape()
+        if not BRepCheck_Analyzer(rev_shape).IsValid():
+            return None
+
+        sol_cnt = 0
+        es = TopExp_Explorer(rev_shape, TopAbs_SOLID)
+        while es.More():
+            sol_cnt += 1
+            es.Next()
+
+        w = STEPControl_Writer()
+        w.Transfer(rev_shape, STEPControl_AsIs)
+        ws = w.Write(str(out_step))
+        if ws != 1 or not out_step.exists():
+            return None
+        rt = _verify_step_roundtrip(out_step, mesh)
+        if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.012 * diag:
+            return None
+
+        return {
+            "write_ok": True,
+            "cad_tier": "surface_of_revolution",
+            "is_closed_solid": bool(sol_cnt == 1),
+            "analytical_patches_built": int(rt.get("total_faces", 3)),
+            "analytical_patches_fallback": 0,
+            "analytical_area_pct": 100.0,
+            "facet_area_pct": 0.0,
+            "axisymmetry_rms_mm": mean_std,
+            **rt,
+        }
+    except Exception:
+        return None
+
+
+def _try_build_pn_quad_nurbs_solid(
+    mesh: trimesh.Trimesh,
+    out_step: Path,
+    diag: float,
+    config: OptimizationConfig,
+) -> Optional[Dict[str, Any]]:
+    """Tier C: Watertight PN-Quad bicubic Bezier NURBS closed solid via Blender Quadriflow + Shrinkwrap."""
+    if not (config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists()):
+        return None
+
+    tmp_stl = out_step.parent / "_tmp_nurbs_in.stl"
+    tmp_json = out_step.parent / "_tmp_nurbs_quad.json"
+    mesh.export(str(tmp_stl))
+    try:
+        qmeta = run_blender_quad_remesh_for_nurbs(
+            blender_exe=config.blender_exe,
+            in_stl_mm=tmp_stl,
+            out_json=tmp_json,
+            target_quads=config.cad_nurbs_quads,
+        )
+        payload = json.loads(tmp_json.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    finally:
+        for p in (tmp_stl, tmp_json):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    verts = np.asarray(payload.get("verts", []), dtype=np.float64)
+    normals = np.asarray(payload.get("normals", []), dtype=np.float64)
+    quads = np.asarray(payload.get("quads", []), dtype=np.int64)
+    if len(verts) < 8 or len(quads) < 24:
+        return None
+
+    # Ensure unit vertex normals
+    n_lens = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.divide(normals, np.maximum(n_lens, 1e-12))
+
+    def cubic_edge(p0: np.ndarray, n0: np.ndarray, p1: np.ndarray, n1: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        d = p1 - p0
+        t0 = d - np.dot(d, n0) * n0
+        t1 = d - np.dot(d, n1) * n1
+        return p0 + t0 / 3.0, p1 - t1 / 3.0
+
+    bz_faces: List[Any] = []
+    for i0, i1, i2, i3 in quads:
+        p0, p1, p2, p3 = verts[i0], verts[i1], verts[i2], verts[i3]
+        n0, n1, n2, n3 = normals[i0], normals[i1], normals[i2], normals[i3]
+        P = np.zeros((4, 4, 3), dtype=np.float64)
+        P[0, 0], P[3, 0], P[3, 3], P[0, 3] = p0, p1, p2, p3
+        P[1, 0], P[2, 0] = cubic_edge(p0, n0, p1, n1)
+        P[3, 1], P[3, 2] = cubic_edge(p1, n1, p2, n2)
+        P[1, 3], P[2, 3] = cubic_edge(p3, n3, p2, n2)
+        P[0, 1], P[0, 2] = cubic_edge(p0, n0, p3, n3)
+        for iu in (1, 2):
+            au = iu / 3.0
+            for iv in (1, 2):
+                av = iv / 3.0
+                lu = (1.0 - au) * P[0, iv] + au * P[3, iv]
+                lv = (1.0 - av) * P[iu, 0] + av * P[iu, 3]
+                bi = (
+                    (1.0 - au) * (1.0 - av) * P[0, 0]
+                    + au * (1.0 - av) * P[3, 0]
+                    + (1.0 - au) * av * P[0, 3]
+                    + au * av * P[3, 3]
+                )
+                P[iu, iv] = lu + lv - bi
+
+        arr = TColgp_Array2OfPnt(1, 4, 1, 4)
+        for iu in range(4):
+            for iv in range(4):
+                pt = P[iu, iv]
+                arr.SetValue(iu + 1, iv + 1, gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
+        try:
+            bz = Geom_BezierSurface(arr)
+            fb = BRepBuilderAPI_MakeFace(bz, 1e-5)
+            if fb.IsDone():
+                bz_faces.append(fb.Face())
+        except Exception:
+            continue
+
+    if len(bz_faces) < int(0.95 * len(quads)):
+        return None
+
+    cand_shape, is_closed = _sew_and_solidify(bz_faces, tol=0.05, unify=False)
+    if cand_shape is None:
+        return None
+
+    w = STEPControl_Writer()
+    w.Transfer(cand_shape, STEPControl_AsIs)
+    ws = w.Write(str(out_step))
+    if ws != 1 or not out_step.exists():
+        return None
+
+    rt = _verify_step_roundtrip(out_step, mesh)
+    if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.015 * diag:
+        return None
+
+    return {
+        "write_ok": True,
+        "cad_tier": "pn_quad_nurbs",
+        "is_closed_solid": bool(is_closed),
+        "analytical_patches_built": 0,
+        "analytical_patches_fallback": 0,
+        "analytical_area_pct": 0.0,
+        "nurbs_quad_area_pct": 100.0,
+        "facet_area_pct": 0.0,
+        "nurbs_quad_stats": qmeta,
+        **rt,
+    }
+
+
+def export_hybrid_step(
+    mesh: trimesh.Trimesh,
+    prim_model: PrimitiveModel,
+    out_step: Path,
+    config: OptimizationConfig,
+) -> Dict[str, Any]:
+    """Build 3-Tier OpenCascade B-Rep / NURBS (SoR -> Analytical Hybrid <-> PN-Quad NURBS) and export STEP."""
+    out_step.parent.mkdir(parents=True, exist_ok=True)
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    diag = max(float(np.linalg.norm(mesh.extents)), 1e-6)
+    total_area = max(float(mesh.area), 1e-9)
+
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+
+    # Estimate analytical coverage before deciding between Analytical Hybrid (Tier B) and PN-Quad NURBS (Tier C)
+    est_analytical_area = sum(
+        p.area for p in prim_model.patches.values() if p.ptype in ("plane", "cylinder", "cone", "sphere")
+    )
+    est_analytical_pct = 100.0 * est_analytical_area / total_area
+
+    # Tier A: Exact Surface of Revolution for axisymmetric vessels/turned products
+    if est_analytical_pct < 75.0:
+        sor_res = _try_build_surface_of_revolution(mesh, out_step, diag)
+        if sor_res is not None:
+            return sor_res
+
+    # Tier C: Smooth PN-Quad bicubic NURBS closed solid when freeform dominates (< 55% analytical)
+    if est_analytical_pct < 55.0:
+        nurbs_res = _try_build_pn_quad_nurbs_solid(mesh, out_step, diag, config)
+        if nurbs_res is not None:
+            return nurbs_res
+
+    # Tier B: Analytical Plane / Cylinder / Cone / Sphere + unified facets
+    valid_faces: List[Any] = []
+    analytical_area = 0.0
+    facet_area = 0.0
+    analytical_built = 0
+    fallback_patches = 0
+    total_facet_budget = 6000
+
+    for patch in prim_model.patches.values():
+        built: List[Any] = []
+        if patch.ptype == "plane":
+            pf = _build_plane_face(verts, faces, patch, diag)
+            if pf is not None and BRepCheck_Analyzer(pf).IsValid():
+                built = [pf]
+        elif patch.ptype == "cylinder":
+            cfaces = _build_cylinder_faces(verts, faces, patch, diag)
+            if cfaces and all(BRepCheck_Analyzer(cf).IsValid() for cf in cfaces):
+                built = cfaces
+        elif patch.ptype == "cone":
+            kfaces = _build_cone_faces(verts, faces, patch, diag)
+            if kfaces and all(BRepCheck_Analyzer(kf).IsValid() for kf in kfaces):
+                built = kfaces
+        elif patch.ptype == "sphere":
+            sfaces = _build_sphere_faces(verts, faces, patch, diag)
+            if sfaces and all(BRepCheck_Analyzer(sf).IsValid() for sf in sfaces):
+                built = sfaces
+
+        if built:
+            valid_faces.extend(built)
+            analytical_area += patch.area
+            analytical_built += 1
+        else:
+            if patch.ptype != "freeform":
+                fallback_patches += 1
+            share = max(120, int(total_facet_budget * (patch.area / total_area)))
+            ffaces = _build_facet_faces(verts, faces, patch.face_indices, max_tris=share)
+            valid_ffaces = [ff for ff in ffaces if BRepCheck_Analyzer(ff).IsValid()]
+            valid_faces.extend(valid_ffaces)
+            facet_area += patch.area
+
+    unify_needed = facet_area > 0.05 * total_area
+    tight_tol = float(np.clip(0.0003 * diag, 0.01, 0.05))
+    final_shape, is_closed_solid = _sew_and_solidify(valid_faces, tight_tol, unify=unify_needed)
+    if final_shape is None:
+        final_shape, is_closed_solid = _sew_and_solidify(valid_faces, 0.005, unify=unify_needed)
+
+    def write_and_check(shape_obj: Any) -> Tuple[int, Dict[str, Any]]:
+        w = STEPControl_Writer()
+        w.Transfer(shape_obj, STEPControl_AsIs)
+        ws = w.Write(str(out_step))
+        if ws == 1 and out_step.exists():
+            return ws, _verify_step_roundtrip(out_step, mesh)
+        return ws, {"step_readable": False, "step_valid": False}
+
+    write_status = 0
+    rt: Dict[str, Any] = {"step_readable": False}
+    if final_shape is not None:
+        write_status, rt = write_and_check(final_shape)
+
+    if not rt.get("step_valid_raw", False):
+        builder = BRep_Builder()
+        comp = TopoDS_Compound()
+        builder.MakeCompound(comp)
+        for fc in valid_faces:
+            builder.Add(comp, fc)
+        is_closed_solid = False
+        write_status, rt = write_and_check(comp)
+
+    return {
+        "write_ok": bool(write_status == 1),
+        "cad_tier": "analytical_hybrid",
+        "is_closed_solid": is_closed_solid,
+        "analytical_patches_built": analytical_built,
+        "analytical_patches_fallback": fallback_patches,
+        "analytical_area_pct": float(100.0 * analytical_area / total_area),
+        "facet_area_pct": float(100.0 * facet_area / total_area),
+        **rt,
+    }

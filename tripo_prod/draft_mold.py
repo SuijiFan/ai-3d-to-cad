@@ -1,0 +1,869 @@
+"""Capability #1: Exact core/cavity draft audit, side-slider/lifter planning, and continuous draft envelope reconstruction."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+import fast_simplification
+import manifold3d as m3d
+import numpy as np
+from scipy.spatial import cKDTree
+import trimesh
+
+from .preprocess import from_manifold, to_manifold, vtk_isosurface
+
+if TYPE_CHECKING:
+    from .parting_line import PartingSurface
+
+
+@dataclass
+class SliderPlan:
+    """Recommended mold side-action slider or internal angled lifter mechanism for an undercut cluster."""
+
+    cluster_id: int
+    mechanism_type: str  # "side_slider" | "angled_lifter"
+    pull_direction: List[float]
+    area_mm2: float
+    projected_area_mm2: float
+    min_stroke_mm: float
+    centroid_mm: List[float]
+    face_count: int
+
+
+@dataclass
+class DraftAudit:
+    """Quantitative 2-plate core/cavity moldability audit for a mesh or housing half."""
+
+    pull_axis: List[float]
+    min_draft_deg: float
+    cavity_ok_pct: float
+    core_ok_pct: float
+    zero_draft_pct: float
+    undercut_pct: float
+    face_classes: np.ndarray  # 0=cavity_ok, 1=core_ok, 2=zero_draft, 3=undercut
+    face_draft_deg: np.ndarray
+    sliders: List[SliderPlan]
+    moldable_straight_pull: bool
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "pull_axis": self.pull_axis,
+            "min_draft_deg": round(self.min_draft_deg, 2),
+            "cavity_ok_pct": round(self.cavity_ok_pct, 2),
+            "core_ok_pct": round(self.core_ok_pct, 2),
+            "zero_draft_pct": round(self.zero_draft_pct, 2),
+            "undercut_pct": round(self.undercut_pct, 2),
+            "moldable_straight_pull": self.moldable_straight_pull,
+            "sliders": [
+                {
+                    "cluster_id": s.cluster_id,
+                    "mechanism_type": s.mechanism_type,
+                    "pull_direction": s.pull_direction,
+                    "area_mm2": round(s.area_mm2, 2),
+                    "projected_area_mm2": round(s.projected_area_mm2, 2),
+                    "min_stroke_mm": round(s.min_stroke_mm, 2),
+                    "centroid_mm": s.centroid_mm,
+                    "face_count": s.face_count,
+                }
+                for s in self.sliders
+            ],
+        }
+
+
+def pull_axis_alignment_matrices(
+    pull_axis: Tuple[float, float, float] | List[float] | np.ndarray,
+    center: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build rigid 4x4 (to_local_z, from_local_z) transforms aligning `pull_axis` with +Z around `center`."""
+    p = np.asarray(pull_axis, dtype=np.float64)
+    p /= max(float(np.linalg.norm(p)), 1e-12)
+    z_ax = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(p, z_ax), -1.0, 1.0))
+
+    if dot > 1.0 - 1e-8:
+        eye = np.eye(4, dtype=np.float64)
+        return eye, eye.copy()
+
+    if dot < -1.0 + 1e-8:
+        R3 = np.diag([1.0, -1.0, -1.0])
+    else:
+        v = np.cross(p, z_ax)
+        s = float(np.linalg.norm(v))
+        vx = np.array(
+            [
+                [0.0, -v[2], v[1]],
+                [v[2], 0.0, -v[0]],
+                [-v[1], v[0], 0.0],
+            ],
+            dtype=np.float64,
+        )
+        R3 = np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - dot) / max(s * s, 1e-15))
+
+    c = np.zeros(3, dtype=np.float64) if center is None else np.asarray(center, dtype=np.float64)
+    T_to = np.eye(4, dtype=np.float64)
+    T_to[:3, :3] = R3
+    T_to[:3, 3] = c - R3 @ c
+
+    T_from = np.eye(4, dtype=np.float64)
+    T_from[:3, :3] = R3.T
+    T_from[:3, 3] = c - R3.T @ c
+    return T_to, T_from
+
+
+def _plan_side_sliders(
+    mesh: trimesh.Trimesh,
+    undercut_mask: np.ndarray,
+    pull_axis: np.ndarray,
+    min_cluster_area_mm2: float = 4.0,
+) -> List[SliderPlan]:
+    """Cluster contiguous undercut faces, filter micro-noise, and merge co-directional physical slider/lifter actions."""
+    uc_indices = np.flatnonzero(undercut_mask)
+    if len(uc_indices) == 0:
+        return []
+
+    uc_set = set(int(i) for i in uc_indices)
+    adj_map: Dict[int, List[int]] = {}
+    for a, b in mesh.face_adjacency:
+        ia, ib = int(a), int(b)
+        if ia in uc_set and ib in uc_set:
+            adj_map.setdefault(ia, []).append(ib)
+            adj_map.setdefault(ib, []).append(ia)
+
+    visited = set()
+    clusters: List[List[int]] = []
+    for f0 in uc_indices:
+        fi = int(f0)
+        if fi in visited:
+            continue
+        comp = []
+        q = deque([fi])
+        visited.add(fi)
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            for nb in adj_map.get(cur, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    q.append(nb)
+        clusters.append(comp)
+
+    fc = np.asarray(mesh.triangles_center, dtype=np.float64)
+    fn = np.asarray(mesh.face_normals, dtype=np.float64)
+    fa = np.asarray(mesh.area_faces, dtype=np.float64)
+    bmin, bmax = mesh.bounds
+    center_w = 0.5 * (bmin + bmax)
+    diag = max(float(np.linalg.norm(mesh.extents)), 1.0)
+    eps = max(0.05, 0.0005 * diag)
+
+    # Candidate horizontal axes orthogonal to pull axis
+    ref = np.array([1.0, 0.0, 0.0]) if abs(pull_axis[0]) < 0.85 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(pull_axis, ref)
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    v = np.cross(pull_axis, u)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    horiz_dirs = [np.cos(a) * u + np.sin(a) * v for a in np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)]
+
+    def _eval_cluster_metrics(c_idx: np.ndarray) -> Tuple[np.ndarray, str, float, float, float, np.ndarray, np.ndarray, np.ndarray]:
+        c_area = float(np.sum(fa[c_idx]))
+        centroid = np.average(fc[c_idx], axis=0, weights=np.maximum(fa[c_idx], 1e-12))
+        rad_dir = centroid - center_w
+        rad_dir = rad_dir - np.dot(rad_dir, pull_axis) * pull_axis
+        rad_n = float(np.linalg.norm(rad_dir))
+        cands = list(horiz_dirs)
+        if rad_n > 1e-3:
+            cands.append(rad_dir / rad_n)
+
+        sample_idx = c_idx if len(c_idx) <= 48 else c_idx[np.linspace(0, len(c_idx) - 1, 48, dtype=int)]
+        pts = fc[sample_idx] + eps * fn[sample_idx]
+        best_dir = cands[-1]
+        best_score = -1.0
+        best_escape = 0.0
+        for d in cands:
+            try:
+                hits = mesh.ray.intersects_any(
+                    ray_origins=pts,
+                    ray_directions=np.tile(d, (len(pts), 1)),
+                )
+                esc = float(np.mean(~hits))
+            except Exception:
+                esc = 0.0
+            proj_align = float(np.mean(np.maximum(fn[sample_idx] @ d, 0.0)))
+            sc = esc + 0.15 * proj_align
+            if sc > best_score:
+                best_score = sc
+                best_dir = d
+                best_escape = esc
+
+        mech = "side_slider" if best_escape >= 0.45 else "angled_lifter"
+        cl_pts = mesh.vertices[np.unique(mesh.faces[c_idx].ravel())]
+        c_bmin = np.min(cl_pts, axis=0)
+        c_bmax = np.max(cl_pts, axis=0)
+        proj_c = cl_pts @ best_dir
+        span_along = float(np.max(proj_c) - np.min(proj_c))
+        if mech == "side_slider":
+            box_ext = float(np.max(np.array([bmin, bmax]) @ best_dir))
+            to_edge = max(0.0, float(box_ext - np.min(proj_c)))
+            stroke = max(span_along, min(to_edge, span_along + 8.0)) + 3.0
+        else:
+            stroke = max(span_along + 2.5, 4.0)
+        proj_area = float(np.sum(fa[c_idx] * np.maximum(np.abs(fn[c_idx] @ best_dir), 0.1)))
+        return best_dir, mech, span_along, stroke, proj_area, centroid, c_bmin, c_bmax
+
+    # Step 1: Filter micro-staircase / sub-threshold noise clusters
+    prelim: List[Dict[str, Any]] = []
+    for comp in clusters:
+        c_idx = np.asarray(comp, dtype=np.int64)
+        c_area = float(np.sum(fa[c_idx]))
+        if c_area < min_cluster_area_mm2 or len(c_idx) < 4:
+            continue
+        best_dir, mech, span_along, stroke, proj_area, centroid, c_bmin, c_bmax = _eval_cluster_metrics(c_idx)
+        # Filter voxel/facet micro-steps narrower than 0.35 mm along pull direction
+        if span_along < 0.35 and c_area < 20.0:
+            continue
+        prelim.append(
+            {
+                "idx": c_idx,
+                "dir": best_dir,
+                "mech": mech,
+                "centroid": centroid,
+                "bmin": c_bmin,
+                "bmax": c_bmax,
+            }
+        )
+
+    if not prelim:
+        return []
+
+    # Step 2: Spatial + pull-direction secondary aggregation so fragmented islands merge into physical actions
+    n_p = len(prelim)
+    cos_thresh = float(np.cos(np.radians(25.0)))
+    gap_thresh = float(np.clip(0.12 * diag, 12.0, 22.0))
+    merge_adj: Dict[int, List[int]] = {i: [] for i in range(n_p)}
+    for i in range(n_p):
+        bi0, bi1 = prelim[i]["bmin"], prelim[i]["bmax"]
+        di = prelim[i]["dir"]
+        mi = prelim[i]["mech"]
+        for j in range(i + 1, n_p):
+            if mi != prelim[j]["mech"]:
+                continue
+            if float(np.dot(di, prelim[j]["dir"])) < cos_thresh:
+                continue
+            bj0, bj1 = prelim[j]["bmin"], prelim[j]["bmax"]
+            # Minimum 3D distance between axis-aligned cluster bounding boxes
+            gap_vec = np.maximum(0.0, np.maximum(bi0 - bj1, bj0 - bi1))
+            if float(np.linalg.norm(gap_vec)) <= gap_thresh:
+                merge_adj[i].append(j)
+                merge_adj[j].append(i)
+
+    visited_p = set()
+    merged_groups: List[np.ndarray] = []
+    for i in range(n_p):
+        if i in visited_p:
+            continue
+        grp_idx: List[np.ndarray] = []
+        q = deque([i])
+        visited_p.add(i)
+        while q:
+            cur = q.popleft()
+            grp_idx.append(prelim[cur]["idx"])
+            for nb in merge_adj[cur]:
+                if nb not in visited_p:
+                    visited_p.add(nb)
+                    q.append(nb)
+        merged_groups.append(np.concatenate(grp_idx))
+
+    plans: List[SliderPlan] = []
+    merged_groups.sort(key=lambda idx_arr: -float(np.sum(fa[idx_arr])))
+    for cid, c_idx in enumerate(merged_groups):
+        c_area = float(np.sum(fa[c_idx]))
+        best_dir, mech, _, stroke, proj_area, centroid, _, _ = _eval_cluster_metrics(c_idx)
+        plans.append(
+            SliderPlan(
+                cluster_id=cid,
+                mechanism_type=mech,
+                pull_direction=[round(float(x), 4) for x in best_dir],
+                area_mm2=c_area,
+                projected_area_mm2=proj_area,
+                min_stroke_mm=float(stroke),
+                centroid_mm=[round(float(x), 2) for x in centroid],
+                face_count=len(c_idx),
+            )
+        )
+    return plans
+
+
+def analyze_draft_and_undercuts(
+    mesh: trimesh.Trimesh,
+    pull_axis: Tuple[float, float, float] = (0.0, 0.0, 1.0),
+    min_draft_deg: float = 1.5,
+) -> DraftAudit:
+    """Exact 2-plate core/cavity visibility & draft angle classification using ray casting."""
+    p = np.asarray(pull_axis, dtype=np.float64)
+    p /= max(float(np.linalg.norm(p)), 1e-12)
+
+    fn = np.asarray(mesh.face_normals, dtype=np.float64)
+    fc = np.asarray(mesh.triangles_center, dtype=np.float64)
+    fa = np.asarray(mesh.area_faces, dtype=np.float64)
+    tot_area = max(float(np.sum(fa)), 1e-12)
+
+    dots = np.clip(fn @ p, -1.0, 1.0)
+    face_draft_deg = np.degrees(np.arcsin(np.abs(dots)))
+    sin_a = float(np.sin(np.radians(min_draft_deg)))
+
+    classes = np.full(len(fn), 2, dtype=np.int32)  # default zero_draft (2)
+    pos_idx = np.flatnonzero(dots >= sin_a)
+    neg_idx = np.flatnonzero(dots <= -sin_a)
+
+    diag = max(float(np.linalg.norm(mesh.extents)), 1.0)
+    eps = max(0.03, 0.0003 * diag)
+
+    if len(pos_idx) > 0:
+        try:
+            origins_p = fc[pos_idx] + eps * fn[pos_idx]
+            dirs_p = np.tile(p, (len(pos_idx), 1))
+            hits_p = mesh.ray.intersects_any(ray_origins=origins_p, ray_directions=dirs_p)
+            classes[pos_idx] = np.where(hits_p, 3, 0)
+        except Exception:
+            classes[pos_idx] = 0
+
+    if len(neg_idx) > 0:
+        try:
+            origins_n = fc[neg_idx] + eps * fn[neg_idx]
+            dirs_n = np.tile(-p, (len(neg_idx), 1))
+            hits_n = mesh.ray.intersects_any(ray_origins=origins_n, ray_directions=dirs_n)
+            classes[neg_idx] = np.where(hits_n, 3, 1)
+        except Exception:
+            classes[neg_idx] = 1
+
+    cav_pct = float(100.0 * np.sum(fa[classes == 0]) / tot_area)
+    core_pct = float(100.0 * np.sum(fa[classes == 1]) / tot_area)
+    zd_pct = float(100.0 * np.sum(fa[classes == 2]) / tot_area)
+    uc_pct = float(100.0 * np.sum(fa[classes == 3]) / tot_area)
+
+    sliders = _plan_side_sliders(mesh, classes == 3, p, min_cluster_area_mm2=6.0)
+    moldable = bool(zd_pct < 3.5 and uc_pct < 0.8 and len(sliders) == 0)
+
+    return DraftAudit(
+        pull_axis=[round(float(x), 4) for x in p],
+        min_draft_deg=float(min_draft_deg),
+        cavity_ok_pct=cav_pct,
+        core_ok_pct=core_pct,
+        zero_draft_pct=zd_pct,
+        undercut_pct=uc_pct,
+        face_classes=classes,
+        face_draft_deg=face_draft_deg,
+        sliders=sliders,
+        moldable_straight_pull=moldable,
+    )
+
+
+def split_draft_by_surface(
+    audit: DraftAudit,
+    part_mesh: trimesh.Trimesh,
+    skin_mesh: trimesh.Trimesh,
+    wall_mm: float,
+) -> Dict[str, float]:
+    """Compute area-weighted zero-draft and undercut percentages separately for cosmetic A-surface vs internal B-side."""
+    if len(part_mesh.faces) == 0 or len(skin_mesh.vertices) == 0:
+        return {
+            "a_surface_zero_draft_pct": 0.0,
+            "a_surface_undercut_pct": 0.0,
+            "b_side_zero_draft_pct": 0.0,
+            "b_side_undercut_pct": 0.0,
+            "a_surface_area_pct": 0.0,
+        }
+
+    ref_mesh = skin_mesh
+    if len(skin_mesh.faces) > 60000:
+        try:
+            vs, fs = fast_simplification.simplify(
+                np.asarray(skin_mesh.vertices, dtype=np.float64),
+                np.asarray(skin_mesh.faces, dtype=np.int64),
+                target_count=60000,
+                agg=4,
+            )
+            if len(vs) > 0:
+                ref_mesh = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+        except Exception:
+            ref_mesh = skin_mesh
+
+    tree = cKDTree(np.asarray(ref_mesh.vertices, dtype=np.float64))
+    dists, _ = tree.query(np.asarray(part_mesh.triangles_center, dtype=np.float64), k=1)
+
+    is_a = dists < (0.5 * float(wall_mm))
+    is_b = ~is_a
+
+    fa = np.asarray(part_mesh.area_faces, dtype=np.float64)
+    tot_a = float(np.sum(fa[is_a]))
+    tot_b = float(np.sum(fa[is_b]))
+    tot_all = max(tot_a + tot_b, 1e-12)
+
+    cls = audit.face_classes
+    a_zd = 100.0 * float(np.sum(fa[is_a & (cls == 2)])) / tot_a if tot_a > 1e-9 else 0.0
+    a_uc = 100.0 * float(np.sum(fa[is_a & (cls == 3)])) / tot_a if tot_a > 1e-9 else 0.0
+    b_zd = 100.0 * float(np.sum(fa[is_b & (cls == 2)])) / tot_b if tot_b > 1e-9 else 0.0
+    b_uc = 100.0 * float(np.sum(fa[is_b & (cls == 3)])) / tot_b if tot_b > 1e-9 else 0.0
+
+    return {
+        "a_surface_zero_draft_pct": round(a_zd, 2),
+        "a_surface_undercut_pct": round(a_uc, 2),
+        "b_side_zero_draft_pct": round(b_zd, 2),
+        "b_side_undercut_pct": round(b_uc, 2),
+        "a_surface_area_pct": round(100.0 * tot_a / tot_all, 2),
+    }
+
+
+def _cone_dilate_2d(
+    field: np.ndarray,
+    slope_per_mm: float,
+    pitch: float,
+    total_radius_mm: float,
+    maximize: bool = True,
+) -> np.ndarray:
+    """Exact iterative Euclidean circular-cone dilation on a 2D height grid."""
+    r_px = max(1, int(np.ceil(total_radius_mm / pitch)))
+    step_r = 6
+    n_passes = max(1, int(np.ceil(r_px / step_r)))
+
+    # Precompute Euclidean circular disk kernel offsets
+    offsets: List[Tuple[int, int, float]] = []
+    for di in range(-step_r, step_r + 1):
+        for dj in range(-step_r, step_r + 1):
+            if di == 0 and dj == 0:
+                continue
+            d_euclid = float(np.hypot(di, dj))
+            if d_euclid <= step_r + 0.25:
+                offsets.append((di, dj, slope_per_mm * pitch * d_euclid))
+
+    cur = field.copy()
+    nx, ny = cur.shape
+    for _ in range(n_passes):
+        nxt = cur.copy()
+        for di, dj, delta in offsets:
+            sx0 = max(0, di)
+            sx1 = min(nx, nx + di)
+            dx0 = max(0, -di)
+            dx1 = min(nx, nx - di)
+
+            sy0 = max(0, dj)
+            sy1 = min(ny, ny + dj)
+            dy0 = max(0, -dj)
+            dy1 = min(ny, ny - dj)
+
+            if maximize:
+                cand = cur[sx0:sx1, sy0:sy1] - delta
+                nxt[dx0:dx1, dy0:dy1] = np.maximum(nxt[dx0:dx1, dy0:dy1], cand)
+            else:
+                cand = cur[sx0:sx1, sy0:sy1] + delta
+                nxt[dx0:dx1, dy0:dy1] = np.minimum(nxt[dx0:dx1, dy0:dy1], cand)
+        cur = nxt
+    return cur
+
+
+def _taubin_smooth_inplace(mesh: trimesh.Trimesh, lamb: float = 0.35, nu: float = -0.37, iters: int = 2) -> trimesh.Trimesh:
+    """Fast volume-preserving Taubin laplacian filter via vertex adjacency."""
+    v = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    edges = np.asarray(mesh.edges_unique, dtype=np.int64)
+    if len(edges) == 0:
+        return mesh
+    n_v = len(v)
+    deg = np.zeros(n_v, dtype=np.float64)
+    np.add.at(deg, edges[:, 0], 1.0)
+    np.add.at(deg, edges[:, 1], 1.0)
+    deg = np.maximum(deg, 1.0)
+
+    for _ in range(iters):
+        for w in (lamb, nu):
+            acc = np.zeros_like(v)
+            np.add.at(acc, edges[:, 0], v[edges[:, 1]])
+            np.add.at(acc, edges[:, 1], v[edges[:, 0]])
+            lap = acc / deg[:, None] - v
+            v += w * lap
+    out = trimesh.Trimesh(vertices=v, faces=mesh.faces.copy(), process=False)
+    out.fix_normals()
+    return out
+
+
+@dataclass
+class DraftEnvelopeGrid:
+    """Continuous dual height-field representation of a drafted shell supporting exact B-side spherical erosion."""
+
+    xs: np.ndarray
+    ys: np.ndarray
+    pitch: float
+    dz: float
+    z0: float
+    z1: float
+    U_d: np.ndarray
+    L_d: np.ndarray
+    bmin_local: np.ndarray
+    bmax_local: np.ndarray
+    z_shift_mm: float
+    slope_per_mm: float
+    alpha_eff_deg: float
+    T_from_local: np.ndarray
+
+    def erode_solid_manifold(self, inset_mm: float, extra_draft_deg: float = 0.0) -> Optional[m3d.Manifold]:
+        """Compute smooth, drafted internal core manifold via exact 3D spherical Minkowski erosion on (U_d, L_d)."""
+        w = float(inset_mm)
+        if w <= 0.05:
+            return None
+        nx, ny = self.U_d.shape
+        r_px = max(1, int(np.ceil(w / self.pitch)))
+
+        offsets: List[Tuple[int, int, float]] = []
+        for di in range(-r_px, r_px + 1):
+            for dj in range(-r_px, r_px + 1):
+                d_mm = self.pitch * float(np.hypot(di, dj))
+                if d_mm <= w + 1e-6:
+                    dz_sphere = float(np.sqrt(max(0.0, w * w - d_mm * d_mm)))
+                    offsets.append((di, dj, dz_sphere))
+        if not offsets:
+            offsets = [(0, 0, w)]
+
+        U_in = np.full_like(self.U_d, 1e9)
+        L_in = np.full_like(self.L_d, -1e9)
+        for di, dj, dz_s in offsets:
+            sx0, sx1 = max(0, di), min(nx, nx + di)
+            dx0, dx1 = max(0, -di), min(nx, nx - di)
+            sy0, sy1 = max(0, dj), min(ny, ny + dj)
+            dy0, dy1 = max(0, -dj), min(ny, ny - dj)
+            U_in[dx0:dx1, dy0:dy1] = np.minimum(U_in[dx0:dx1, dy0:dy1], self.U_d[sx0:sx1, sy0:sy1] - dz_s)
+            L_in[dx0:dx1, dy0:dy1] = np.maximum(L_in[dx0:dx1, dy0:dy1], self.L_d[sx0:sx1, sy0:sy1] + dz_s)
+
+        # Optional mild draft steepening on valid core cells without corrupting outer -1e9 margin
+        if extra_draft_deg > 0.0:
+            alpha_core = min(12.0, self.alpha_eff_deg + float(extra_draft_deg))
+            slope_core = 1.0 / np.tan(np.radians(alpha_core))
+            valid_u = U_in > -1e6
+            valid_l = L_in < 1e6
+            u_tmp = np.where(valid_u, U_in, 1e9)
+            l_tmp = np.where(valid_l, L_in, -1e9)
+            u_er = _cone_dilate_2d(u_tmp, slope_per_mm=slope_core, pitch=self.pitch, total_radius_mm=max(3.0, 4.0 * self.pitch), maximize=False)
+            l_er = _cone_dilate_2d(l_tmp, slope_per_mm=slope_core, pitch=self.pitch, total_radius_mm=max(3.0, 4.0 * self.pitch), maximize=True)
+            U_in = np.where(valid_u & (u_er > -1e6), np.minimum(U_in, u_er), U_in)
+            L_in = np.where(valid_l & (l_er < 1e6), np.maximum(L_in, l_er), L_in)
+
+        if not np.any(U_in - L_in > 0.5 * self.dz):
+            return None
+
+        nz = int(np.ceil((self.z1 - self.z0) / self.dz)) + 1
+        zs = self.z0 + np.arange(nz, dtype=np.float64) * self.dz
+        F_in = np.minimum(U_in[:, :, None] - zs[None, None, :], zs[None, None, :] - L_in[:, :, None]).astype(np.float32)
+        origin = np.array([self.xs[0], self.ys[0], self.z0], dtype=np.float64)
+        core_mesh = vtk_isosurface(F_in, origin=origin, spacing=(self.pitch, self.pitch, self.dz), level=0.0)
+        if len(core_mesh.faces) < 12:
+            return None
+
+        core_mesh = _taubin_smooth_inplace(core_mesh, lamb=0.30, nu=-0.32, iters=2)
+        if abs(self.z_shift_mm) > 1e-6:
+            core_mesh.apply_translation([0.0, 0.0, self.z_shift_mm])
+        if not np.allclose(self.T_from_local, np.eye(4)):
+            core_mesh.apply_transform(self.T_from_local)
+
+        man = to_manifold(core_mesh)
+        if man is None or man.volume() <= 1e-2:
+            return None
+        comps = sorted(man.decompose(), key=lambda c: -c.volume())
+        return comps[0]
+
+
+def _projected_area_mm2(mesh: trimesh.Trimesh, pull_axis: Tuple[float, float, float]) -> float:
+    """Compute true 2D projected area (mm^2) orthogonal to `pull_axis` via orthogonal triangle rasterization."""
+    if len(mesh.faces) == 0:
+        return 0.0
+    p = np.asarray(pull_axis, dtype=np.float64)
+    p /= max(float(np.linalg.norm(p)), 1e-12)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(p[0]) < 0.85 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(p, ref)
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    v = np.cross(p, u)
+
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    uv = np.column_stack([verts @ u, verts @ v])
+    umin, vmin = np.min(uv, axis=0)
+    umax, vmax = np.max(uv, axis=0)
+    diag = max(float(np.hypot(umax - umin, vmax - vmin)), 1.0)
+    pitch = float(np.clip(diag / 160.0, 0.4, 2.0))
+    nx = max(4, int(np.ceil((umax - umin) / pitch)) + 1)
+    ny = max(4, int(np.ceil((vmax - vmin) / pitch)) + 1)
+    gx = umin + (np.arange(nx) + 0.5) * pitch
+    gy = vmin + (np.arange(ny) + 0.5) * pitch
+
+    # Fast upward ray cast on 2D orthographic grid
+    GX, GY = np.meshgrid(gx, gy, indexing="ij")
+    c_mid = 0.5 * (mesh.bounds[0] + mesh.bounds[1])
+    ray_o = c_mid + (GX.ravel()[:, None] - (c_mid @ u)) * u[None, :] + (GY.ravel()[:, None] - (c_mid @ v)) * v[None, :] + (diag + 20.0) * p[None, :]
+    ray_d = np.tile(-p, (GX.size, 1))
+    try:
+        hits = mesh.ray.intersects_any(ray_origins=ray_o, ray_directions=ray_d)
+        return float(np.sum(hits)) * (pitch * pitch)
+    except Exception:
+        return float((umax - umin) * (vmax - vmin) * 0.78)
+
+
+def evaluate_pull_direction_and_tonnage(
+    mesh: trimesh.Trimesh,
+    pull_axis: Tuple[float, float, float] = (0.0, 0.0, 1.0),
+    min_draft_deg: float = 1.5,
+    cavity_pressure_mpa: float = 42.0,
+    auto_search: bool = False,
+) -> Dict[str, Any]:
+    """Estimate projected area & injection clamping tonnage; optionally search optimal orthogonal mold pull axis."""
+    eval_mesh = mesh
+    if len(mesh.faces) > 10000:
+        try:
+            vs, fs = fast_simplification.simplify(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+                target_count=10000,
+                agg=3,
+            )
+            cand = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            cand.fix_normals()
+            if len(cand.faces) >= 100:
+                eval_mesh = cand
+        except Exception:
+            eval_mesh = mesh
+
+    def _eval_axis(ax: Tuple[float, float, float]) -> Dict[str, Any]:
+        aud = analyze_draft_and_undercuts(eval_mesh, pull_axis=ax, min_draft_deg=min_draft_deg)
+        proj_mm2 = _projected_area_mm2(eval_mesh, ax)
+        ton = float(proj_mm2 * float(cavity_pressure_mpa) * 1.20 / 9806.65)
+        score = aud.undercut_pct * 3.0 + aud.zero_draft_pct * 0.6 + len(aud.sliders) * 4.0 + 0.08 * ton
+        return {
+            "axis": [round(float(x), 4) for x in ax],
+            "projected_area_mm2": round(proj_mm2, 1),
+            "projected_area_cm2": round(proj_mm2 / 100.0, 2),
+            "clamping_tonnage_t": round(ton, 2),
+            "undercut_pct": round(aud.undercut_pct, 2),
+            "zero_draft_pct": round(aud.zero_draft_pct, 2),
+            "slider_count": len(aud.sliders),
+            "cost_score": round(score, 2),
+        }
+
+    p_in = np.asarray(pull_axis, dtype=np.float64)
+    p_in /= max(float(np.linalg.norm(p_in)), 1e-12)
+    cur = _eval_axis((float(p_in[0]), float(p_in[1]), float(p_in[2])))
+
+    if not auto_search:
+        return {
+            "selected_axis": cur["axis"],
+            "recommended_axis": cur["axis"],
+            "projected_area_cm2": cur["projected_area_cm2"],
+            "clamping_tonnage_t": cur["clamping_tonnage_t"],
+            "cavity_pressure_mpa": float(cavity_pressure_mpa),
+            "safety_factor": 1.20,
+            "candidates": [cur],
+        }
+
+    cands = [_eval_axis(ax) for ax in ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))]
+    best = min(cands, key=lambda d: d["cost_score"])
+    return {
+        "selected_axis": cur["axis"],
+        "recommended_axis": best["axis"],
+        "recommended_clamping_tonnage_t": best["clamping_tonnage_t"],
+        "projected_area_cm2": cur["projected_area_cm2"],
+        "clamping_tonnage_t": cur["clamping_tonnage_t"],
+        "cavity_pressure_mpa": float(cavity_pressure_mpa),
+        "safety_factor": 1.20,
+        "candidates": cands,
+    }
+
+
+def reconstruct_drafted_solid(
+    mesh: trimesh.Trimesh,
+    parting: Optional[PartingSurface] = None,
+    pull_axis: Tuple[float, float, float] = (0.0, 0.0, 1.0),
+    target_draft_deg: float = 2.0,
+    audit_draft_deg: float = 1.5,
+    grid_pitch_mm: Optional[float] = None,
+    return_envelope: bool = False,
+) -> Any:
+    """Reconstruct shallow undercuts & vertical walls into a straight-pull drafted envelope, preserving bridge topologies."""
+    pre_audit = analyze_draft_and_undercuts(mesh, pull_axis=pull_axis, min_draft_deg=audit_draft_deg)
+
+    p = np.asarray(pull_axis, dtype=np.float64)
+    p /= max(float(np.linalg.norm(p)), 1e-12)
+    center_w = 0.5 * (mesh.bounds[0] + mesh.bounds[1])
+    T_to, T_from = pull_axis_alignment_matrices(p, center=center_w)
+    is_eye = bool(np.allclose(T_to, np.eye(4)))
+
+    work_mesh = mesh if is_eye else mesh.copy().apply_transform(T_to)
+
+    bmin, bmax = work_mesh.bounds
+    ext = np.maximum(work_mesh.extents, 1e-6)
+    diag = float(np.linalg.norm(ext))
+
+    # Bridge/arch safety check on 48x48 coarse vertical rays in local +Z space
+    gx = np.linspace(float(bmin[0]) + 0.02 * ext[0], float(bmax[0]) - 0.02 * ext[0], 48)
+    gy = np.linspace(float(bmin[1]) + 0.02 * ext[1], float(bmax[1]) - 0.02 * ext[1], 48)
+    GX, GY = np.meshgrid(gx, gy, indexing="ij")
+    probe_origins = np.column_stack([GX.ravel(), GY.ravel(), np.full(GX.size, float(bmax[2]) + 5.0)])
+    probe_dirs = np.tile(np.array([0.0, 0.0, -1.0]), (GX.size, 1))
+
+    hit_cols = 0
+    multi_bridge_cols = 0
+    try:
+        locs_p, idx_p, _ = work_mesh.ray.intersects_location(
+            ray_origins=probe_origins,
+            ray_directions=probe_dirs,
+            multiple_hits=True,
+        )
+        if len(locs_p) > 0:
+            order = np.argsort(idx_p)
+            s_idx = idx_p[order]
+            s_z = locs_p[order, 2]
+            uniq_cols, split_at = np.unique(s_idx, return_index=True)
+            groups = np.split(s_z, split_at[1:])
+            min_arch_gap = max(15.0, 0.25 * float(ext[2]))
+            for gz in groups:
+                hit_cols += 1
+                zs = np.sort(gz)
+                if len(zs) >= 4:
+                    air_gaps = zs[2::2] - zs[1 : len(zs) - 1 : 2]
+                    if len(air_gaps) > 0 and float(np.max(air_gaps)) > min_arch_gap:
+                        multi_bridge_cols += 1
+    except Exception:
+        pass
+
+    bridge_pct = 100.0 * multi_bridge_cols / max(hit_cols, 1)
+    if bridge_pct > 8.0:
+        fail_meta = {
+            "reconstructed": False,
+            "reason": "multi_bridge_topology_detected",
+            "multi_hit_column_pct": round(bridge_pct, 2),
+            "pre_audit": pre_audit.to_summary_dict(),
+            "post_audit": pre_audit.to_summary_dict(),
+        }
+        return (mesh.copy(), fail_meta, None) if return_envelope else (mesh.copy(), fail_meta)
+
+    # Continuous Euclidean Cone-Dilation Envelope Reconstruction (margin +14 mm supports deep internal core/rib erosion)
+    alpha_eff = float(target_draft_deg) + 0.75
+    slope = 1.0 / np.tan(np.radians(alpha_eff))  # dz / dr
+    half_h = 0.5 * float(ext[2])
+    max_spread = float(half_h / max(slope, 1.0) + 14.0)
+
+    pitch = float(grid_pitch_mm) if grid_pitch_mm is not None else float(np.clip(diag / 185.0, 0.45, 0.90))
+    pad = max(16.0, max_spread + 4.0 * pitch)
+    nx = int(np.ceil((float(ext[0]) + 2.0 * pad) / pitch)) + 1
+    ny = int(np.ceil((float(ext[1]) + 2.0 * pad) / pitch)) + 1
+    if nx * ny > 280 * 280:
+        scale_p = float(np.sqrt((nx * ny) / (260.0 * 260.0)))
+        pitch *= scale_p
+        nx = int(np.ceil((float(ext[0]) + 2.0 * pad) / pitch)) + 1
+        ny = int(np.ceil((float(ext[1]) + 2.0 * pad) / pitch)) + 1
+
+    xs = np.linspace(float(bmin[0]) - pad, float(bmax[0]) + pad, nx)
+    ys = np.linspace(float(bmin[1]) - pad, float(bmax[1]) + pad, ny)
+    XX, YY = np.meshgrid(xs, ys, indexing="ij")
+
+    origins = np.column_stack([XX.ravel(), YY.ravel(), np.full(XX.size, float(bmax[2]) + 5.0)])
+    dirs = np.tile(np.array([0.0, 0.0, -1.0]), (XX.size, 1))
+
+    H_top = np.full(XX.size, -1e9, dtype=np.float64)
+    H_bot = np.full(XX.size, 1e9, dtype=np.float64)
+    try:
+        locs, idx_ray, _ = work_mesh.ray.intersects_location(
+            ray_origins=origins,
+            ray_directions=dirs,
+            multiple_hits=True,
+        )
+        if len(locs) > 0:
+            np.maximum.at(H_top, idx_ray, locs[:, 2])
+            np.minimum.at(H_bot, idx_ray, locs[:, 2])
+    except Exception:
+        pass
+
+    H_top_2d = H_top.reshape(nx, ny)
+    H_bot_2d = H_bot.reshape(nx, ny)
+    if not np.any(H_top_2d > -1e8):
+        fail_meta = {
+            "reconstructed": False,
+            "reason": "ray_sampling_empty",
+            "pre_audit": pre_audit.to_summary_dict(),
+            "post_audit": pre_audit.to_summary_dict(),
+        }
+        return (mesh.copy(), fail_meta, None) if return_envelope else (mesh.copy(), fail_meta)
+
+    # Exact cone dilation guarantees |grad H| <= cot(alpha) everywhere -> |n.z| >= sin(alpha)
+    U_d = _cone_dilate_2d(H_top_2d, slope_per_mm=slope, pitch=pitch, total_radius_mm=max_spread, maximize=True)
+    L_d = _cone_dilate_2d(H_bot_2d, slope_per_mm=slope, pitch=pitch, total_radius_mm=max_spread, maximize=False)
+
+    U_d = np.minimum(U_d, float(bmax[2]))
+    L_d = np.maximum(L_d, float(bmin[2]))
+
+    # Anisotropic finer Z spacing keeps the parting seam crisp without inflating zero-draft triangles
+    dz = 0.65 * pitch
+    z_pad = 3.0 * dz
+    z0 = float(bmin[2]) - z_pad
+    z1 = float(bmax[2]) + z_pad
+    nz = int(np.ceil((z1 - z0) / dz)) + 1
+    zs = z0 + np.arange(nz, dtype=np.float64) * dz
+
+    F = np.minimum(U_d[:, :, None] - zs[None, None, :], zs[None, None, :] - L_d[:, :, None]).astype(np.float32)
+    origin = np.array([xs[0], ys[0], z0], dtype=np.float64)
+    rec = vtk_isosurface(F, origin=origin, spacing=(pitch, pitch, dz), level=0.0)
+    if len(rec.faces) < 12:
+        fail_meta = {
+            "reconstructed": False,
+            "reason": "empty_isosurface",
+            "pre_audit": pre_audit.to_summary_dict(),
+            "post_audit": pre_audit.to_summary_dict(),
+        }
+        return (mesh.copy(), fail_meta, None) if return_envelope else (mesh.copy(), fail_meta)
+
+    rec = _taubin_smooth_inplace(rec, lamb=0.32, nu=-0.34, iters=2)
+    man = to_manifold(rec)
+    if man is not None and man.volume() > 0:
+        comps = sorted(man.decompose(), key=lambda c: -c.volume())
+        rec = from_manifold(comps[0])
+
+    # Snap min Z to exact ground plane z_min of local mesh, then rotate back if custom pull_axis
+    z_shift = float(bmin[2]) - float(rec.bounds[0, 2])
+    rec.apply_translation([0.0, 0.0, z_shift])
+    if not is_eye:
+        rec.apply_transform(T_from)
+
+    envelope = DraftEnvelopeGrid(
+        xs=xs,
+        ys=ys,
+        pitch=pitch,
+        dz=dz,
+        z0=z0,
+        z1=z1,
+        U_d=U_d,
+        L_d=L_d,
+        bmin_local=bmin.copy(),
+        bmax_local=bmax.copy(),
+        z_shift_mm=z_shift,
+        slope_per_mm=slope,
+        alpha_eff_deg=alpha_eff,
+        T_from_local=T_from,
+    )
+
+    # Measure surface deviation & post-reconstruction draft improvement
+    pts_s, _ = trimesh.sample.sample_surface(mesh, min(2000, max(500, len(mesh.faces))), seed=7)
+    try:
+        _, dists, _ = trimesh.proximity.closest_point(rec, pts_s)
+    except Exception:
+        tree = cKDTree(rec.vertices)
+        dists, _ = tree.query(pts_s)
+
+    post_audit = analyze_draft_and_undercuts(rec, pull_axis=pull_axis, min_draft_deg=audit_draft_deg)
+
+    meta = {
+        "reconstructed": True,
+        "target_draft_deg": float(target_draft_deg),
+        "pitch_mm": round(pitch, 3),
+        "mean_dev_mm": round(float(np.mean(dists)), 3),
+        "p95_dev_mm": round(float(np.percentile(dists, 95)), 3),
+        "max_dev_mm": round(float(np.max(dists)), 3),
+        "pre_audit": pre_audit.to_summary_dict(),
+        "post_audit": post_audit.to_summary_dict(),
+    }
+    if return_envelope:
+        return rec, meta, envelope
+    return rec, meta

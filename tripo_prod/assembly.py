@@ -1,0 +1,1823 @@
+"""Design-for-Assembly (DFA) multi-part splitting, mechanical joinery, interference verification, & exports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cadquery as cq
+import fast_simplification
+import manifold3d as m3d
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+import numpy as np
+from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_MakeEdge,
+    BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakePolygon,
+    BRepBuilderAPI_MakeSolid,
+    BRepBuilderAPI_MakeVertex,
+    BRepBuilderAPI_MakeWire,
+    BRepBuilderAPI_Sewing,
+)
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepLib import BRepLib
+from OCP.ShapeFix import ShapeFix_Shell, ShapeFix_Solid
+from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+from OCP.STEPControl import STEPControl_Reader
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS, TopoDS_Shell
+from OCP.gp import gp_Pnt
+from PIL import Image, ImageDraw
+from scipy.spatial import cKDTree
+from shapely.geometry import MultiPolygon, Polygon
+from shapely.ops import polylabel, unary_union
+import trimesh
+
+from .preprocess import from_manifold, to_manifold
+from .primitives import PrimitiveModel
+from .print_optimizer import (
+    _make_d_keyed_pin_manifold,
+    generate_tolerance_coupon,
+    optimize_print_orientation,
+    slice_with_bambu_studio,
+)
+from .print_profiles import (
+    MaterialProfile,
+    PrinterProfile,
+    get_material_profile,
+    get_printer_profile,
+)
+
+
+PART_PALETTE_RGBA = [
+    (0.20, 0.48, 0.82, 1.0),  # Industrial Blue
+    (0.84, 0.50, 0.18, 1.0),  # Anodized Amber
+    (0.20, 0.66, 0.46, 1.0),  # Sage Teal
+    (0.56, 0.38, 0.78, 1.0),  # Slate Purple
+    (0.76, 0.28, 0.34, 1.0),  # Muted Coral
+    (0.32, 0.62, 0.72, 1.0),  # Cerulean
+    (0.55, 0.58, 0.30, 1.0),  # Olive Brass
+    (0.45, 0.47, 0.52, 1.0),  # Graphite
+]
+
+
+@dataclass
+class SplitPlane:
+    """Plane separating parent (-normal side) and child (+normal side)."""
+
+    normal: np.ndarray  # unit (3,) pointing from parent -> child
+    offset: float       # x . normal = offset
+    reason: str
+    joint_type: str = "auto"
+
+
+@dataclass
+class JointRecord:
+    """Mechanical connector synthesized across an assembly interface."""
+
+    joint_id: int
+    parent_part_id: int
+    child_part_id: int
+    joint_type: str
+    plane_normal: np.ndarray
+    plane_offset: float
+    insertion_axis: np.ndarray
+    insertion_depth_mm: float
+    xy_clearance_mm: float
+    z_clearance_mm: float
+    anchor_centers_world: List[List[float]]
+    section_center_world: List[float]
+    hardware_notes: str = ""
+    sweep_max_overlap_mm3: float = 0.0
+    sweep_pass: bool = True
+
+
+@dataclass
+class AssemblyPart:
+    """Single manufacturable component in assembled and print-bed frames."""
+
+    part_id: int
+    name: str
+    role: str
+    mesh_assembled: trimesh.Trimesh
+    mesh_print: trimesh.Trimesh
+    manifold_assembled: m3d.Manifold
+    print_transform: np.ndarray
+    parent_id: Optional[int]
+    insertion_axis: Optional[np.ndarray]
+    extents_print_mm: List[float]
+    volume_mm3: float
+    orientation_audit: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AssemblyVerification:
+    """Quantitative checks across all parts and joints."""
+
+    all_watertight: bool
+    all_single_component: bool
+    max_collision_mm3: float
+    collision_free: bool
+    all_sweeps_pass: bool
+    all_fit_bed: bool
+    step_valid: Optional[bool] = None
+    step_solids: Optional[int] = None
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AssemblyResult:
+    """Complete DFA deliverables, BOM, verification, and file paths."""
+
+    parts: List[AssemblyPart]
+    joints: List[JointRecord]
+    verification: AssemblyVerification
+    slicer_audit: Dict[str, Any]
+    files: Dict[str, str]
+    bom: Dict[str, Any]
+
+
+def _orthonormal_frame(normal: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = np.asarray(normal, dtype=np.float64)
+    n /= max(float(np.linalg.norm(n)), 1e-15)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.85 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, ref)
+    u /= max(float(np.linalg.norm(u)), 1e-15)
+    v = np.cross(n, u)
+    v /= max(float(np.linalg.norm(v)), 1e-15)
+    return u, v, n
+
+
+def _local_to_world_4x4(origin: np.ndarray, u: np.ndarray, v: np.ndarray, n: np.ndarray) -> np.ndarray:
+    M = np.eye(4, dtype=np.float64)
+    M[:3, 0] = u
+    M[:3, 1] = v
+    M[:3, 2] = n
+    M[:3, 3] = origin
+    return M
+
+
+def _orient_ring_coords(coords: np.ndarray, want_ccw: bool) -> np.ndarray:
+    x, y = coords[:, 0], coords[:, 1]
+    area2 = float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    if (area2 > 0) != want_ccw:
+        return coords[::-1].copy()
+    return coords
+
+
+def _extrude_polygon_manifold(poly: Polygon, z0: float, z1: float) -> Optional[m3d.Manifold]:
+    """Extrude a Shapely 2D Polygon (including holes) along local +Z from z0 to z1 as watertight Manifold."""
+    if poly.is_empty or poly.area < 0.25 or z1 <= z0 + 1e-4:
+        return None
+    try:
+        ext = _orient_ring_coords(np.asarray(poly.exterior.coords[:-1], dtype=np.float64), want_ccw=True)
+        rings = [ext]
+        for hole in poly.interiors:
+            hr = np.asarray(hole.coords[:-1], dtype=np.float64)
+            if len(hr) >= 3:
+                rings.append(_orient_ring_coords(hr, want_ccw=False))
+        cs = m3d.CrossSection(rings)
+        man = m3d.Manifold.extrude(cs, float(z1 - z0))
+        if abs(z0) > 1e-9:
+            man = man.translate([0.0, 0.0, float(z0)])
+        if man.status() == m3d.Error.NoError and man.volume() > 1e-3:
+            return man
+    except Exception:
+        return None
+    return None
+
+
+def _slice_polys_2d(
+    mesh: trimesh.Trimesh,
+    origin: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    n: np.ndarray,
+) -> List[Polygon]:
+    """Slice a closed mesh cleanly on plane (origin, n) and return Shapely polygons in local (u, v)."""
+    try:
+        sec = mesh.section(plane_origin=origin, plane_normal=n)
+        if sec is None:
+            return []
+        T_loc_to_w = _local_to_world_4x4(origin, u, v, n)
+        T_w_to_loc = np.linalg.inv(T_loc_to_w)
+        sp, _ = sec.to_2D(T_w_to_loc)
+        polys = [g for g in sp.polygons_full if isinstance(g, Polygon) and g.is_valid and g.area > 0.2]
+        if not polys:
+            # Try buffering invalid tiny artifacts
+            fixed = []
+            for g in sp.polygons_full:
+                gg = g.buffer(0)
+                if isinstance(gg, Polygon) and gg.area > 0.2:
+                    fixed.append(gg)
+                elif isinstance(gg, MultiPolygon):
+                    fixed.extend([sub for sub in gg.geoms if sub.area > 0.2])
+            polys = fixed
+        polys.sort(key=lambda g: -g.area)
+        return polys
+    except Exception:
+        return []
+
+
+def split_solid_cleanly(
+    part_man: m3d.Manifold,
+    normal: np.ndarray,
+    offset: float,
+    min_frag_ratio: float = 0.015,
+    min_frag_thickness_mm: float = 5.0,
+) -> Tuple[List[m3d.Manifold], List[m3d.Manifold]]:
+    """Trim manifold cleanly along x.n = offset, decompose, and re-merge tiny floating shards."""
+    n = np.asarray(normal, dtype=np.float64)
+    n /= max(float(np.linalg.norm(n)), 1e-15)
+    pos_raw = part_man.trim_by_plane(n, float(offset))
+    neg_raw = part_man.trim_by_plane(-n, float(-offset))
+
+    pos_comps = [c for c in pos_raw.decompose() if c.volume() > 1e-2]
+    neg_comps = [c for c in neg_raw.decompose() if c.volume() > 1e-2]
+    if not pos_comps or not neg_comps:
+        return pos_comps, neg_comps
+
+    tot_vol = max(float(part_man.volume()), 1e-6)
+    min_vol = float(min_frag_ratio) * tot_vol
+
+    def thickness_along_n(c: m3d.Manifold) -> float:
+        vp = np.asarray(c.to_mesh().vert_properties[:, :3], dtype=np.float64)
+        proj = vp @ n
+        return float(np.max(proj) - np.min(proj))
+
+    pos_comps.sort(key=lambda c: -c.volume())
+    neg_comps.sort(key=lambda c: -c.volume())
+
+    kept_pos: List[m3d.Manifold] = []
+    kept_neg: List[m3d.Manifold] = []
+
+    for c in pos_comps:
+        if (c.volume() < min_vol or thickness_along_n(c) < min_frag_thickness_mm) and neg_comps:
+            c_br = c + c.translate((-0.03 * n).tolist())
+            neg_comps[0] = neg_comps[0] + c_br
+        else:
+            kept_pos.append(c)
+
+    for c in neg_comps:
+        if (c.volume() < min_vol or thickness_along_n(c) < min_frag_thickness_mm) and (kept_pos or pos_comps):
+            target = kept_pos if kept_pos else pos_comps
+            c_br = c + c.translate((0.03 * n).tolist())
+            target[0] = target[0] + c_br
+        else:
+            kept_neg.append(c)
+
+    if not kept_pos:
+        kept_pos = pos_comps[:1]
+    if not kept_neg:
+        kept_neg = neg_comps[:1]
+
+    # Re-decompose in case merging joined or cleaned topology
+    final_pos = [d for c in kept_pos for d in c.decompose() if d.volume() > 1e-2]
+    final_neg = [d for c in kept_neg for d in c.decompose() if d.volume() > 1e-2]
+    final_pos.sort(key=lambda c: -c.volume())
+    final_neg.sort(key=lambda c: -c.volume())
+    return final_pos, final_neg
+
+
+def _ray_clearance_along(mesh: trimesh.Trimesh, origin_pt: np.ndarray, direction: np.ndarray) -> float:
+    """Measure solid thickness inside `mesh` starting near cut plane along `direction`."""
+    d = np.asarray(direction, dtype=np.float64)
+    d /= max(float(np.linalg.norm(d)), 1e-15)
+    start = origin_pt + 0.35 * d
+    try:
+        locs, _, _ = mesh.ray.intersects_location(
+            ray_origins=np.array([start]),
+            ray_directions=np.array([d]),
+            multiple_hits=True,
+        )
+        if len(locs) > 0:
+            dists = np.linalg.norm(locs - start, axis=1) + 0.35
+            valid = dists[dists > 0.5]
+            if len(valid) > 0:
+                return float(np.min(valid))
+    except Exception:
+        pass
+    ext = np.asarray(mesh.extents, dtype=np.float64)
+    return float(max(np.min(ext) * 0.5, 4.0))
+
+
+def _place_dowel_anchors(poly: Polygon, avail_r: float) -> List[Tuple[float, float]]:
+    """Select 1 or 2 well-spaced interior anchor points inside a solid section polygon."""
+    minx, miny, maxx, maxy = poly.bounds
+    span_x, span_y = maxx - minx, maxy - miny
+    cx, cy = float(poly.centroid.x), float(poly.centroid.y)
+    pt_best = polylabel(poly, tolerance=0.2)
+    bx, by = float(pt_best.x), float(pt_best.y)
+
+    # Try 2 pins along major axis when cross-section is elongated and spacious
+    if max(span_x, span_y) > max(4.8 * avail_r, 38.0):
+        pts = []
+        axis_x = span_x >= span_y
+        for sign in (-0.28, 0.28):
+            tx = bx + (sign * span_x if axis_x else 0.0)
+            ty = by + (0.0 if axis_x else sign * span_y)
+            cand = poly.exterior.distance(Polygon([(tx, ty), (tx+0.01, ty), (tx, ty+0.01)]))
+            # Check point distance to boundary cleanly
+            from shapely.geometry import Point as _Pt
+
+            p_obj = _Pt(tx, ty)
+            if poly.contains(p_obj) and poly.boundary.distance(p_obj) >= avail_r + 1.8:
+                pts.append((tx, ty))
+        if len(pts) == 2:
+            return pts
+    return [(bx, by)]
+
+
+def synthesize_joint(
+    parent_man: m3d.Manifold,
+    child_man: m3d.Manifold,
+    plane_normal: np.ndarray,
+    plane_offset: float,
+    joint_type: str,
+    printer: PrinterProfile,
+    joint_id: int = 0,
+    parent_part_id: int = 0,
+    child_part_id: int = 1,
+    seam_gap_mm: float = 0.0,
+) -> Tuple[m3d.Manifold, m3d.Manifold, JointRecord]:
+    """Synthesize zero-interference 3D mechanical connector between parent (-n) and child (+n)."""
+    u, v, n = _orthonormal_frame(plane_normal)
+    origin = float(plane_offset) * n
+    M_loc_to_w = _local_to_world_4x4(origin, u, v, n)
+
+    parent_mesh = from_manifold(parent_man)
+    child_mesh = from_manifold(child_man)
+
+    # Slice inside child (+d) and parent (-d), probing wider offsets if a Tripo native seam has a chamfer/air gap
+    effective_gap = max(float(seam_gap_mm), 0.0)
+    d_init = max(0.25, 0.5 * effective_gap + 0.35)
+    probe_ds = [d_init] + [d for d in (0.55, 1.1, 1.8, 2.6) if d > d_init + 0.05]
+
+    p_polys: List[Polygon] = []
+    c_polys: List[Polygon] = []
+    inter_polys: List[Polygon] = []
+    for d_try in probe_ds:
+        pp = _slice_polys_2d(parent_mesh, origin - d_try * n, u, v, n)
+        cp = _slice_polys_2d(child_mesh, origin + d_try * n, u, v, n)
+        if not pp or not cp:
+            continue
+        ov = unary_union(pp).intersection(unary_union(cp))
+        cand_ov: List[Polygon] = []
+        if isinstance(ov, Polygon) and ov.area > 0.5:
+            cand_ov = [ov]
+        elif isinstance(ov, MultiPolygon):
+            cand_ov = sorted([g for g in ov.geoms if g.area > 0.5], key=lambda g: -g.area)
+        if cand_ov:
+            p_polys, c_polys, inter_polys = pp, cp, cand_ov
+            effective_gap = max(effective_gap, 2.0 * max(d_try - 0.35, 0.0))
+            break
+
+    if not inter_polys:
+        p_polys = _slice_polys_2d(parent_mesh, origin - 0.1 * n, u, v, n)
+        c_polys = p_polys
+        if p_polys:
+            inter_polys = p_polys
+
+    if not inter_polys:
+        # Degenerate seam fallback with simple 0.04mm flush relief
+        relief_loc = m3d.Manifold.cube([2000.0, 2000.0, 0.25], True).translate([0.0, 0.0, 0.085])
+        parent_out = parent_man - relief_loc.transform(M_loc_to_w[:3, :])
+        rec = JointRecord(
+            joint_id=joint_id,
+            parent_part_id=parent_part_id,
+            child_part_id=child_part_id,
+            joint_type="flush_seam",
+            plane_normal=n.copy(),
+            plane_offset=float(plane_offset),
+            insertion_axis=n.copy(),
+            insertion_depth_mm=0.0,
+            xy_clearance_mm=printer.xy_clearance_mm,
+            z_clearance_mm=printer.z_clearance_mm,
+            anchor_centers_world=[origin.tolist()],
+            section_center_world=origin.tolist(),
+        )
+        return parent_out, child_man, rec
+
+    sec_poly = inter_polys[0]
+    inscribed_pt = polylabel(sec_poly, tolerance=0.15)
+    inscribed_r = float(sec_poly.boundary.distance(inscribed_pt))
+    is_annular = len(sec_poly.interiors) > 0
+    wall_est = float(2.0 * sec_poly.area / max(sec_poly.length, 1e-6)) if is_annular else float(inscribed_r * 2.0)
+
+    resolved_type = joint_type.lower().strip()
+    if resolved_type == "auto":
+        if is_annular and wall_est < 6.5:
+            resolved_type = "rabbet_lip"
+        else:
+            resolved_type = "dowel_keyed"
+
+    xy_tol = float(printer.xy_clearance_mm)
+    z_tol = float(printer.z_clearance_mm)
+    MIN_BLIND_WALL_MM = 0.85
+
+    sec_center_w = (M_loc_to_w @ np.array([inscribed_pt.x, inscribed_pt.y, 0.0, 1.0]))[:3]
+    half_gap = 0.5 * effective_gap
+    p_depth = _ray_clearance_along(parent_mesh, sec_center_w - half_gap * n, -n)
+    c_depth = _ray_clearance_along(child_mesh, sec_center_w + half_gap * n, +n)
+    max_anc_top = max(c_depth - MIN_BLIND_WALL_MM, 0.0)
+    anchor_reach = half_gap + float(min(max(c_depth * 0.65, 0.9), 1.6, max(max_anc_top, 0.9)))
+
+    male_solids: List[m3d.Manifold] = []
+    female_cuts: List[m3d.Manifold] = []
+    anchors_w: List[List[float]] = []
+    insertion_axis = n.copy()
+    insertion_depth = 0.0
+    hw_notes = ""
+
+    # Local flush 0.04 mm relief cut ONLY on actual parent/child mating polygons (preserves any distant re-merged ear stubs)
+    if effective_gap <= 0.15 and min(p_depth, c_depth) > 0.6:
+        for ip in inter_polys:
+            try:
+                rel_poly = ip.buffer(0.25)
+                rel_polys = [rel_poly] if isinstance(rel_poly, Polygon) else list(getattr(rel_poly, "geoms", []))
+                for rp in rel_polys:
+                    if isinstance(rp, Polygon):
+                        rel_m = _extrude_polygon_manifold(rp, -0.04, 0.35)
+                        if rel_m is not None:
+                            female_cuts.append(rel_m)
+            except Exception:
+                pass
+
+    max_lip_p = p_depth - z_tol - MIN_BLIND_WALL_MM
+    max_lip_c = c_depth - MIN_BLIND_WALL_MM
+    if resolved_type == "rabbet_lip" and is_annular and min(max_lip_p, max_lip_c) >= 1.8:
+        lip_len = float(min(4.5, max(1.8, min(p_depth * 0.65, c_depth * 0.75)), max_lip_p, max_lip_c))
+        outer_raw = Polygon(sec_poly.exterior)
+        hole_raw = Polygon(sec_poly.interiors[0])
+        lip_outer = outer_raw.buffer(-0.48 * wall_est, join_style=2)
+        if isinstance(lip_outer, Polygon) and not lip_outer.is_empty:
+            lip_poly = lip_outer.difference(hole_raw.buffer(-0.02))
+        else:
+            lip_poly = Polygon()
+        if isinstance(lip_poly, Polygon) and lip_poly.area > max(1.0, 0.25 * sec_poly.area):
+            lip_man = _extrude_polygon_manifold(lip_poly, -(lip_len + half_gap), anchor_reach)
+            # Groove in parent: +xy_tol outward radially, cleared completely into hollow center
+            sock_poly = lip_outer.buffer(xy_tol, join_style=2).difference(hole_raw.buffer(-1.2))
+            sock_man = _extrude_polygon_manifold(sock_poly, -(lip_len + half_gap + z_tol), half_gap + 0.25)
+            if lip_man is not None and sock_man is not None:
+                male_solids.append(lip_man)
+                female_cuts.append(sock_man)
+                insertion_depth = lip_len
+                ring_c_w = (M_loc_to_w @ np.array([float(sec_poly.centroid.x), float(sec_poly.centroid.y), 0.0, 1.0]))[:3]
+                anchors_w.append(ring_c_w.tolist())
+                hw_notes = f"Stepped rabbet wall lip {lip_len:.1f} mm deep, {xy_tol:.2f}/{z_tol:.2f} mm clearance"
+        if not male_solids:
+            resolved_type = "dowel_keyed"
+    elif resolved_type == "rabbet_lip":
+        resolved_type = "dowel_keyed"
+
+    max_dt_p = p_depth - z_tol - MIN_BLIND_WALL_MM
+    if resolved_type == "dovetail" and not is_annular and inscribed_r >= 5.5 and max_dt_p >= 2.2 and max_anc_top >= 0.9:
+        minx, miny, maxx, maxy = sec_poly.bounds
+        span_x, span_y = maxx - minx, maxy - miny
+        along_u = span_x >= span_y
+        axis_len = span_x if along_u else span_y
+        cross_len = min(2.0 * inscribed_r, span_y if along_u else span_x)
+        dt_w = float(np.clip(cross_len * 0.36, 4.5, 14.0))
+        dt_top = dt_w * 1.28
+        dt_h = float(min(6.5, max(2.2, min(p_depth * 0.55, cross_len * 0.32)), max_dt_p))
+        dt_len = float(np.clip(axis_len * 0.48, 8.0, 36.0))
+        # Build trapezoidal profile in XZ, extrude along Y (or rotate 90deg for U/V)
+        trap = [
+            np.array([
+                [-dt_w * 0.5, 1.5],
+                [dt_w * 0.5, 1.5],
+                [dt_top * 0.5, -dt_h],
+                [-dt_top * 0.5, -dt_h],
+            ])
+        ]
+        tongue_raw = m3d.Manifold.extrude(m3d.CrossSection(trap), dt_len).translate([0.0, -0.5 * dt_len, 0.0])
+        # Extrude puts Z along original Y, so rotate +90deg around X: (x, y_old, z_old) -> (x, -z_old, y_old)
+        # Simpler: build trap in XY where Y = Z_joint? Use rotation 90 deg around X -> wait: let's transform cleanly!
+        # Let's map (X -> cross, Z -> along, -Y -> joint_n): wait exact matrix:
+        R_dt = np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]], dtype=np.float64)
+        # Rotate extruded polygon (X=width, Y=height [-h..1.5], Z=[0..dt_len]): map Y->joint_n, Z->slide axis
+        slope = (dt_top - dt_w) * 0.5 / max(dt_h, 1e-6)
+        hw_0 = dt_w * 0.5 + xy_tol * float(np.hypot(1.0, slope))
+        hw_bot = hw_0 + slope * (dt_h + z_tol)
+        trap_m = [np.array([
+            [-dt_w * 0.5, anchor_reach],
+            [-dt_w * 0.5, -half_gap],
+            [-dt_top * 0.5, -(dt_h + half_gap)],
+            [dt_top * 0.5, -(dt_h + half_gap)],
+            [dt_w * 0.5, -half_gap],
+            [dt_w * 0.5, anchor_reach],
+        ])]
+        sock_m = [np.array([
+            [-hw_0, half_gap + 0.25],
+            [-hw_bot, -(dt_h + half_gap + z_tol)],
+            [hw_bot, -(dt_h + half_gap + z_tol)],
+            [hw_0, half_gap + 0.25],
+        ])]
+        entry_ext = max(0.65 * axis_len + 25.0, dt_len + 20.0)
+        sock_len = 0.5 * dt_len + xy_tol + entry_ext
+        t_raw = m3d.Manifold.extrude(m3d.CrossSection(trap_m), dt_len).translate([0.0, 0.0, -0.5 * dt_len])
+        s_raw = m3d.Manifold.extrude(m3d.CrossSection(sock_m), sock_len).translate([0.0, 0.0, -0.5 * dt_len - xy_tol])
+        Rx90 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+        Rz90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        R_comb = (Rz90 @ Rx90) if along_u else Rx90
+        # Open slide channel side matches +insertion_axis: Rx90 maps +Z_old -> -Y_new, Rz90@Rx90 maps +Z_old -> +X_new
+        T_dt = np.eye(4, dtype=np.float64)
+        T_dt[:3, :3] = R_comb
+        T_dt[:3, 3] = [inscribed_pt.x, inscribed_pt.y, 0.0]
+        male_solids.append(t_raw.transform(T_dt[:3, :]))
+        female_cuts.append(s_raw.transform(T_dt[:3, :]))
+        insertion_axis = (u if along_u else -v).copy()
+        insertion_depth = float(dt_len + 0.25 * axis_len)
+        anchors_w.append(sec_center_w.tolist())
+        hw_notes = f"Self-locking sliding dovetail {dt_w:.1f}->{dt_top:.1f} mm, depth {dt_h:.1f} mm"
+    elif resolved_type == "dovetail":
+        resolved_type = "dowel_keyed"
+
+    max_boss_p = p_depth - 0.3 - MIN_BLIND_WALL_MM
+    if resolved_type == "screw_boss" and not is_annular and inscribed_r >= 5.5 and max_boss_p >= 3.5:
+        pin_r = float(np.clip(min(inscribed_r * 0.35, 3.2), 1.8, 3.2))
+        pin_l = float(np.clip(min(p_depth * 0.55, 7.0), 3.0, 7.0))
+        anchors_2d = _place_dowel_anchors(sec_poly, pin_r + 3.0)
+        # Screw boss center(s): pick inscribed center if 2 alignment pins exist, or add 1 M3 screw + 1 D-pin
+        m3_pt = (float(inscribed_pt.x), float(inscribed_pt.y))
+        if len(anchors_2d) == 2:
+            # Use two ends for M3 screw + heat-set boss, and add 2 small pins inboard
+            m3_pts = anchors_2d
+            pin_pts = [(m3_pt[0], m3_pt[1])]
+        else:
+            m3_pts = [m3_pt]
+            pin_pts = []
+
+        # M3 fastener: child cover has thru hole Ø3.4mm + counterbore Ø6.2mm from top; parent has Ø4.6x7.0mm heat-set insert pocket
+        boss_depth = float(min(7.5, max(3.5, p_depth * 0.65), max_boss_p))
+        for mx, my in m3_pts:
+            insert_hole = m3d.Manifold.cylinder(boss_depth + 0.3, 2.3, 2.3, 32, False).translate([mx, my, -boss_depth])
+            female_cuts.append(insert_hole)
+            # Through clearance hole inside child (+n side) + top counterbore
+            c_depth_here = _ray_clearance_along(
+                child_mesh, (M_loc_to_w @ np.array([mx, my, 0.0, 1.0]))[:3], +n
+            )
+            thru_h = min(c_depth_here + 2.0, 18.0)
+            thru_cyl = m3d.Manifold.cylinder(thru_h, 1.7, 1.7, 28, False).translate([mx, my, -0.1])
+            if c_depth_here > 6.0 and c_depth_here < 22.0:
+                cb_cyl = m3d.Manifold.cylinder(4.0, 3.1, 3.1, 28, False).translate([mx, my, max(c_depth_here - 3.2, 2.8)])
+                thru_cyl = thru_cyl + cb_cyl
+            # Subtract fastener bore from child
+            child_man = child_man - thru_cyl.transform(M_loc_to_w[:3, :])
+            anchors_w.append((M_loc_to_w @ np.array([mx, my, 0.0, 1.0]))[:3].tolist())
+
+        # Alignment pins (anti-shear) alongside M3 screw(s) with blind-floor guard
+        kept_pins = 0
+        for px, py in pin_pts:
+            pw_pin = (M_loc_to_w @ np.array([px, py, 0.0, 1.0]))[:3]
+            loc_p = _ray_clearance_along(parent_mesh, pw_pin - half_gap * n, -n)
+            loc_c = _ray_clearance_along(child_mesh, pw_pin + half_gap * n, +n)
+            max_pin_p = loc_p - z_tol - MIN_BLIND_WALL_MM
+            max_pin_c = loc_c - MIN_BLIND_WALL_MM
+            if max_pin_p < 1.8 or max_pin_c < 0.9:
+                continue
+            eff_pin_l = float(min(pin_l, max_pin_p))
+            eff_anc = half_gap + float(min(max(loc_c * 0.65, 0.9), 1.6, max_pin_c))
+            pin_m = _make_d_keyed_pin_manifold(pin_r, eff_pin_l + half_gap, chamfer=0.6, anchor_extra=eff_anc)
+            R_flip = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=np.float64)
+            T_p = np.eye(4); T_p[:3, :3] = R_flip; T_p[:3, 3] = [px, py, 0.0]
+            male_solids.append(pin_m.transform(T_p[:3, :]))
+            sr = pin_r + xy_tol
+            sock_m = _make_d_keyed_pin_manifold(sr, eff_pin_l + half_gap + z_tol, chamfer=0.1, anchor_extra=half_gap + 0.2)
+            mouth = m3d.Manifold.cylinder(0.6, sr, sr + 0.5, 32, False).translate([0.0, 0.0, -0.45 - half_gap])
+            female_cuts.append((sock_m.transform(T_p[:3, :])) + mouth.translate([px, py, 0.0]))
+            kept_pins += 1
+
+        insertion_depth = max(pin_l if kept_pins else 0.0, boss_depth)
+        hw_notes = f"{len(m3_pts)}x M3x12 SHCS + heat-set brass insert (OD 4.6x{boss_depth:.1f} mm) + {kept_pins} D-pin"
+    elif resolved_type == "screw_boss":
+        resolved_type = "dowel_keyed"
+
+    if not male_solids and resolved_type != "screw_boss":
+        # Default / fallback: robust chamfered dowel_keyed pins (never pierces thin cosmetic exterior floors)
+        resolved_type = "dowel_keyed"
+        pin_r = float(np.clip(inscribed_r * 0.42, 1.6, 7.0))
+        pin_l = float(np.clip(min(12.0, p_depth * 0.65, pin_r * 3.0), 1.8, 12.0))
+        pts_2d = _place_dowel_anchors(sec_poly, pin_r)
+        R_flip = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=np.float64)
+        for px, py in pts_2d:
+            pw = (M_loc_to_w @ np.array([px, py, 0.0, 1.0]))[:3]
+            local_p_depth = _ray_clearance_along(parent_mesh, pw - half_gap * n, -n)
+            local_c_depth = _ray_clearance_along(child_mesh, pw + half_gap * n, +n)
+            max_pl_p = local_p_depth - z_tol - MIN_BLIND_WALL_MM
+            max_anc_c = local_c_depth - MIN_BLIND_WALL_MM
+            if max_pl_p < 1.8 or max_anc_c < 0.9:
+                continue
+
+            pl_in_parent = float(min(pin_l, max(1.8, local_p_depth * 0.68), max_pl_p))
+            pl_reach_parent = pl_in_parent + half_gap
+            anchor_here = half_gap + float(min(max(local_c_depth * 0.65, 0.9), 1.6, max_anc_c))
+
+            T_p = np.eye(4); T_p[:3, :3] = R_flip; T_p[:3, 3] = [px, py, 0.0]
+            pin_m = _make_d_keyed_pin_manifold(pin_r, pl_reach_parent, chamfer=0.75, anchor_extra=anchor_here)
+            male_solids.append(pin_m.transform(T_p[:3, :]))
+
+            sr = pin_r + xy_tol
+            sock_m = _make_d_keyed_pin_manifold(sr, pl_reach_parent + z_tol, chamfer=0.1, anchor_extra=half_gap + 0.3)
+            mouth = m3d.Manifold.cylinder(0.7, sr, sr + 0.55, 36, False).translate([0.0, 0.0, -0.55 - half_gap])
+            female_cuts.append(sock_m.transform(T_p[:3, :]) + mouth.translate([px, py, 0.0]))
+            anchors_w.append(pw.tolist())
+            insertion_depth = max(insertion_depth, pl_reach_parent)
+
+        if male_solids:
+            hw_notes = f"{len(male_solids)}x D-keyed pin r={pin_r:.1f} mm, L={insertion_depth:.1f} mm (gap={effective_gap:.2f} mm), tol={xy_tol:.2f}/{z_tol:.2f} mm"
+        else:
+            resolved_type = "flush_seam"
+            insertion_depth = 0.0
+            anchors_w = [sec_center_w.tolist()]
+            hw_notes = f"Thin-wall blind-floor guard flush mate (parent depth {p_depth:.2f} mm, child depth {c_depth:.2f} mm)"
+
+    # Apply booleans cleanly in world coordinates & check component integrity
+    parent_out = parent_man
+    for fc_m in female_cuts:
+        parent_out = parent_out - fc_m.transform(M_loc_to_w[:3, :])
+
+    child_out = child_man
+    for ms_m in male_solids:
+        cand_c = child_out + ms_m.transform(M_loc_to_w[:3, :])
+        if len(cand_c.decompose()) == len(child_out.decompose()):
+            child_out = cand_c
+
+    # Guard against boolean splitting parent or leftover tiny pin fragment
+    if len(parent_out.decompose()) > 1:
+        p_subs = sorted(parent_out.decompose(), key=lambda c: -c.volume())
+        parent_out = p_subs[0]
+    if len(child_out.decompose()) > 1:
+        c_subs = sorted(child_out.decompose(), key=lambda c: -c.volume())
+        child_out = c_subs[0]
+
+    # Measure sweep insertion check immediately
+    sweep_steps = np.linspace(0.0, max(insertion_depth * 1.4, 2.0), 8)
+    max_ov = 0.0
+    for dist in sweep_steps:
+        shift_w = dist * insertion_axis
+        moved = child_out.translate(shift_w.tolist())
+        ov_vol = float((moved ^ parent_out).volume())
+        max_ov = max(max_ov, ov_vol)
+
+    rec = JointRecord(
+        joint_id=joint_id,
+        parent_part_id=parent_part_id,
+        child_part_id=child_part_id,
+        joint_type=resolved_type,
+        plane_normal=n.copy(),
+        plane_offset=float(plane_offset),
+        insertion_axis=insertion_axis,
+        insertion_depth_mm=float(insertion_depth),
+        xy_clearance_mm=xy_tol,
+        z_clearance_mm=z_tol,
+        anchor_centers_world=anchors_w or [sec_center_w.tolist()],
+        section_center_world=sec_center_w.tolist(),
+        hardware_notes=hw_notes,
+        sweep_max_overlap_mm3=max_ov,
+        sweep_pass=bool(max_ov < 0.05),
+    )
+    return parent_out, child_out, rec
+
+
+def plan_part_splits(
+    mesh: trimesh.Trimesh,
+    prim_model: Optional[PrimitiveModel],
+    printer: PrinterProfile,
+    strategy: str = "auto",
+    joint_type: str = "auto",
+    max_parts: int = 8,
+    enforce_build_volume: bool = True,
+    manual_splits: Optional[List[SplitPlane]] = None,
+) -> List[SplitPlane]:
+    """Plan functional + printer build-volume splits cleanly using topological Z scans & bounding boxes."""
+    if manual_splits:
+        return manual_splits
+
+    splits: List[SplitPlane] = []
+    if len(mesh.faces) == 0:
+        return splits
+
+    bmin, bmax = mesh.bounds
+    ext = bmax - bmin
+    h = float(ext[2])
+
+    # 1. Functional Z profile scan: detect topological leg/seat loop jumps and major cover steps
+    if strategy in ("auto", "functional"):
+        zs = np.linspace(float(bmin[2]) + 0.04 * h, float(bmax[2]) - 0.04 * h, 44)
+        areas: List[float] = []
+        loops: List[int] = []
+        for z in zs:
+            polys = _slice_polys_2d(
+                mesh,
+                np.array([0.0, 0.0, float(z)]),
+                np.array([1.0, 0.0, 0.0]),
+                np.array([0.0, 1.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+            )
+            areas.append(sum(p.area for p in polys))
+            loops.append(len(polys))
+
+        best_z: Optional[float] = None
+        best_reason = ""
+        # Check leg-to-seat / multiple-limbs convergence (loops drops >=2 -> 1 with big area growth)
+        for k in range(1, len(zs)):
+            if loops[k - 1] >= 2 and loops[k] == 1 and areas[k] > 1.8 * max(areas[k - 1], 1.0):
+                # Step ~3 mm below junction so limbs cut squarely near shoulder & seat stays thin/flat
+                best_z = float(zs[k - 1]) - min(3.0, 0.008 * h)
+                best_reason = f"topological_limb_junction ({loops[k-1]}->{loops[k]} loops)"
+                break
+
+        # If no loop merge found, look for neck / top-cap area step
+        if best_z is None:
+            for k in range(int(0.22 * len(zs)), int(0.88 * len(zs))):
+                a_prev, a_cur = max(areas[k - 1], 1.0), max(areas[k], 1.0)
+                ratio = a_cur / a_prev
+                if ratio < 0.52:
+                    # Step slightly below shoulder so wide lower body houses fastener/rabbet solidly
+                    z_cand = max(float(bmin[2]) + 18.0, float(zs[k]) - min(9.0, 0.06 * h))
+                    if z_cand < float(bmax[2]) - 15.0:
+                        best_z = z_cand
+                        best_reason = f"cover_shoulder_transition (area ratio {ratio:.2f})"
+                        break
+                elif ratio > 1.9:
+                    z_cand = min(float(bmax[2]) - 18.0, float(zs[k]) + min(9.0, 0.06 * h))
+                    if z_cand > float(bmin[2]) + 15.0:
+                        best_z = z_cand
+                        best_reason = f"base_flare_transition (area ratio {ratio:.2f})"
+                        break
+
+        if best_z is not None:
+            splits.append(
+                SplitPlane(
+                    normal=np.array([0.0, 0.0, 1.0]),
+                    offset=float(best_z),
+                    reason=best_reason,
+                    joint_type=joint_type,
+                )
+            )
+        elif strategy == "functional":
+            # Force clean mid-plane split maximizing cross section along longest axis
+            ax_i = int(np.argmax(ext))
+            norm = np.zeros(3); norm[ax_i] = 1.0
+            off = 0.5 * float(bmin[ax_i] + bmax[ax_i])
+            splits.append(SplitPlane(normal=norm, offset=off, reason="mid_clamshell_split", joint_type=joint_type))
+
+    # 2. Check printer build-volume overflow if requested and add recursive axis cuts when needed
+    if enforce_build_volume:
+        cur_man = to_manifold(mesh)
+        if cur_man is not None:
+            cur_parts = [cur_man]
+            for sp in splits:
+                nxt: List[m3d.Manifold] = []
+                for pm in cur_parts:
+                    p_l, n_l = split_solid_cleanly(pm, sp.normal, sp.offset)
+                    nxt.extend(p_l + n_l if (p_l and n_l) else [pm])
+                cur_parts = nxt
+
+            bed_lim_xy = max(printer.bed_x_mm, printer.bed_y_mm) - 8.0
+            bed_lim_z = printer.usable_z_mm - 4.0
+
+            def part_overflow_axis(pm: m3d.Manifold) -> Optional[int]:
+                m_p = from_manifold(pm)
+                _, _, o_aud = optimize_print_orientation(m_p, printer)
+                if o_aud.get("fits_bed", True):
+                    return None
+                ext_m = m_p.extents
+                if ext_m[2] > bed_lim_z and ext_m[2] >= max(ext_m[0], ext_m[1]) * 0.85:
+                    return 2
+                return int(np.argmax(ext_m))
+
+            while len(cur_parts) < max_parts:
+                overflows = [(i, pm, part_overflow_axis(pm)) for i, pm in enumerate(cur_parts)]
+                bad = [(i, pm, ax) for i, pm, ax in overflows if ax is not None]
+                if not bad:
+                    break
+                # Split largest overflowing sub-part
+                idx_b, target_pm, ax_i = max(bad, key=lambda t: t[1].volume())
+                t_mesh = from_manifold(target_pm)
+                tb0, tb1 = t_mesh.bounds
+                span = float(tb1[ax_i] - tb0[ax_i])
+                if span < 30.0:
+                    break
+                # Choose offset in [38%, 62%] maximizing cut section area so joint sits in thick zone
+                norm = np.zeros(3); norm[ax_i] = 1.0
+                u_t, v_t, n_t = _orthonormal_frame(norm)
+                best_off = 0.5 * float(tb0[ax_i] + tb1[ax_i])
+                best_area = -1.0
+                for frac in (0.42, 0.48, 0.52, 0.58):
+                    off_c = float(tb0[ax_i] + frac * span)
+                    pls = _slice_polys_2d(t_mesh, off_c * n_t, u_t, v_t, n_t)
+                    ar = sum(g.area for g in pls)
+                    if ar > best_area:
+                        best_area = ar
+                        best_off = off_c
+                splits.append(
+                    SplitPlane(
+                        normal=norm,
+                        offset=best_off,
+                        reason=f"build_volume_overflow_axis_{ax_i}",
+                        joint_type=joint_type,
+                    )
+                )
+                p_l, n_l = split_solid_cleanly(target_pm, norm, best_off)
+                if p_l and n_l:
+                    cur_parts.pop(idx_b)
+                    cur_parts.extend(p_l + n_l)
+                else:
+                    break
+
+    return splits
+
+
+def _mesh_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[Any]:
+    """Convert a watertight Manifold triangle mesh cleanly into a closed valid OCCT TopoDS_Solid."""
+    work = mesh.copy()
+    work.merge_vertices()
+    if len(work.faces) > max_tris:
+        try:
+            vs, fs = None, None
+            for agg_val in (5, 7, 8):
+                vs_c, fs_c = fast_simplification.simplify(
+                    np.asarray(work.vertices, dtype=np.float64),
+                    np.asarray(work.faces, dtype=np.int64),
+                    target_count=max_tris,
+                    agg=agg_val,
+                )
+                vs, fs = vs_c, fs_c
+                if len(fs) <= int(2.2 * max_tris):
+                    break
+            cand = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            cand.merge_vertices()
+            trimesh.repair.fix_winding(cand)
+            man = to_manifold(cand)
+            if man is not None and man.volume() > 0:
+                comps = sorted(man.decompose(), key=lambda c: -c.volume())
+                work = from_manifold(comps[0])
+                work.merge_vertices()
+        except Exception:
+            pass
+
+    verts = np.asarray(work.vertices, dtype=np.float64)
+    faces = np.asarray(work.faces, dtype=np.int64)
+
+    # Fast Path A: Shared-topology closed shell (creates 1 TopoDS_Vertex per vertex and 1 shared TopoDS_Edge per edge)
+    if len(faces) >= 4:
+        try:
+            v_shapes = [BRepBuilderAPI_MakeVertex(gp_Pnt(float(p[0]), float(p[1]), float(p[2]))).Vertex() for p in verts]
+            edge_map: Dict[Tuple[int, int], Any] = {}
+
+            def _get_oriented_edge(ua: int, vb: int) -> Optional[Any]:
+                key = (ua, vb) if ua < vb else (vb, ua)
+                base_e = edge_map.get(key)
+                if base_e is None:
+                    if float(np.linalg.norm(verts[ua] - verts[vb])) < 1e-7:
+                        return None
+                    eb = BRepBuilderAPI_MakeEdge(v_shapes[key[0]], v_shapes[key[1]])
+                    if not eb.IsDone():
+                        return None
+                    base_e = eb.Edge()
+                    edge_map[key] = base_e
+                return base_e if ua < vb else TopoDS.Edge_s(base_e.Reversed())
+
+            builder = BRep_Builder()
+            shell = TopoDS_Shell()
+            builder.MakeShell(shell)
+            n_added = 0
+            n_valid_tris = 0
+            for tri in faces:
+                i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+                if i0 == i1 or i1 == i2 or i2 == i0:
+                    continue
+                p0, p1, p2 = verts[i0], verts[i1], verts[i2]
+                if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
+                    continue
+                n_valid_tris += 1
+                e0 = _get_oriented_edge(i0, i1)
+                e1 = _get_oriented_edge(i1, i2)
+                e2 = _get_oriented_edge(i2, i0)
+                if e0 is None or e1 is None or e2 is None:
+                    continue
+                wb = BRepBuilderAPI_MakeWire(e0, e1, e2)
+                if not wb.IsDone():
+                    continue
+                fb = BRepBuilderAPI_MakeFace(wb.Wire(), True)
+                if fb.IsDone():
+                    builder.Add(shell, fb.Face())
+                    n_added += 1
+
+            if n_added >= int(0.95 * max(n_valid_tris, 1)) and BRep_Tool.IsClosed_s(shell):
+                shell.Closed(True)
+                sm = BRepBuilderAPI_MakeSolid(shell)
+                if sm.IsDone():
+                    sol = sm.Solid()
+                    BRepLib.BuildCurves3d_s(sol)
+                    BRepLib.SameParameter_s(sol, 1e-5, True)
+                    return sol
+        except Exception:
+            pass
+
+    # Path B: Tolerance sewing fallback (handles slight edge gaps or decimation slivers)
+    sewed = None
+    for sew_tol in (0.08, 0.20):
+        sewer = BRepBuilderAPI_Sewing(sew_tol)
+        for tri in faces:
+            p0, p1, p2 = verts[tri[0]], verts[tri[1]], verts[tri[2]]
+            if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
+                continue
+            pb = BRepBuilderAPI_MakePolygon()
+            pb.Add(gp_Pnt(float(p0[0]), float(p0[1]), float(p0[2])))
+            pb.Add(gp_Pnt(float(p1[0]), float(p1[1]), float(p1[2])))
+            pb.Add(gp_Pnt(float(p2[0]), float(p2[1]), float(p2[2])))
+            pb.Close()
+            if pb.IsDone():
+                fb = BRepBuilderAPI_MakeFace(pb.Wire(), True)
+                if fb.IsDone():
+                    sewer.Add(fb.Face())
+        sewer.Perform()
+        sewed = sewer.SewedShape()
+
+        best_sol = None
+        best_nfaces = 0
+        sh_exp = TopExp_Explorer(sewed, TopAbs_SHELL)
+        while sh_exp.More():
+            sh_i = TopoDS.Shell_s(sh_exp.Current())
+            sf_s = ShapeFix_Shell(sh_i)
+            sf_s.Perform()
+            fixed_shell = sf_s.Shell()
+            if BRep_Tool.IsClosed_s(fixed_shell):
+                sm = BRepBuilderAPI_MakeSolid(fixed_shell)
+                if sm.IsDone():
+                    sf_sol = ShapeFix_Solid(sm.Solid())
+                    sf_sol.Perform()
+                    sol = sf_sol.Solid()
+                    if BRepCheck_Analyzer(sol).IsValid():
+                        nf = 0
+                        fe = TopExp_Explorer(sol, TopAbs_FACE)
+                        while fe.More():
+                            nf += 1
+                            fe.Next()
+                        if nf > best_nfaces:
+                            best_nfaces = nf
+                            best_sol = sol
+            sh_exp.Next()
+        if best_sol is not None:
+            return best_sol
+    return sewed
+
+
+def verify_assembly(
+    parts: List[AssemblyPart],
+    joints: List[JointRecord],
+    printer: PrinterProfile,
+) -> AssemblyVerification:
+    """Run 4 formal verification gates: watertight, single-island, all-pair zero collision, & bed fit."""
+    all_wt = all(bool(p.mesh_assembled.is_watertight and p.volume_mm3 > 1e-2) for p in parts)
+    all_single = all(len(p.manifold_assembled.decompose()) == 1 for p in parts)
+
+    max_col = 0.0
+    for i in range(len(parts)):
+        for j in range(i + 1, len(parts)):
+            ov = float((parts[i].manifold_assembled ^ parts[j].manifold_assembled).volume())
+            max_col = max(max_col, ov)
+
+    all_sweeps = all(j.sweep_pass for j in joints)
+    all_fit = all(bool(p.orientation_audit.get("fits_bed", False)) for p in parts)
+
+    notes: List[str] = []
+    if not all_fit:
+        notes.append(f"Some parts exceed {printer.display_name} single-piece envelope; check assembly_bom.json.")
+    return AssemblyVerification(
+        all_watertight=all_wt,
+        all_single_component=all_single,
+        max_collision_mm3=max_col,
+        collision_free=bool(max_col < 0.05),
+        all_sweeps_pass=all_sweeps,
+        all_fit_bed=all_fit,
+        notes=notes,
+    )
+
+
+def _render_assembly_qa(
+    parts: List[AssemblyPart],
+    joints: List[JointRecord],
+    printer: PrinterProfile,
+    out_png: Path,
+) -> Path:
+    """Render 4-panel visual QA sheet: Assembled, Exploded, Joint Clearance Section, & Print Bed Packing."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig = plt.figure(figsize=(14.0, 11.5), dpi=135, facecolor="#F4F6F9")
+
+    # Compute overall bounds
+    all_pts = np.vstack([p.mesh_assembled.bounds for p in parts])
+    gmin, gmax = np.min(all_pts, axis=0), np.max(all_pts, axis=0)
+    center = 0.5 * (gmin + gmax)
+    half = 0.58 * max(float(np.max(gmax - gmin)), 1.0)
+
+    def plot_mesh_collection(ax, m_list: List[Tuple[trimesh.Trimesh, Tuple[float, float, float, float]]], lim_center, lim_half):
+        for m, col in m_list:
+            plot_m = m
+            if len(m.faces) > 3200:
+                vs, fs = fast_simplification.simplify(
+                    np.asarray(m.vertices, dtype=np.float64),
+                    np.asarray(m.faces, dtype=np.int64),
+                    target_count=3200,
+                )
+                plot_m = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+                plot_m.fix_normals()
+            tris = plot_m.vertices[plot_m.faces]
+            ldir = np.array([-0.4, -0.6, 0.69])
+            shade = 0.55 + 0.45 * np.abs(plot_m.face_normals @ ldir)
+            fc_rgba = np.tile(np.array(col), (len(tris), 1))
+            fc_rgba[:, :3] = np.clip(fc_rgba[:, :3] * shade[:, None], 0.0, 1.0)
+            ax.add_collection3d(Poly3DCollection(tris, facecolors=fc_rgba, edgecolors="none", antialiased=False))
+        ax.set_xlim(lim_center[0] - lim_half, lim_center[0] + lim_half)
+        ax.set_ylim(lim_center[1] - lim_half, lim_center[1] + lim_half)
+        ax.set_zlim(lim_center[2] - lim_half, lim_center[2] + lim_half)
+        ax.view_init(elev=22, azim=-126)
+        ax.set_box_aspect([1, 1, 1])
+        ax.set_axis_off()
+
+    # Panel 1: Assembled Multi-Part View
+    ax1 = fig.add_subplot(221, projection="3d", facecolor="#F4F6F9")
+    plot_mesh_collection(
+        ax1,
+        [(p.mesh_assembled, PART_PALETTE_RGBA[i % len(PART_PALETTE_RGBA)]) for i, p in enumerate(parts)],
+        center,
+        half,
+    )
+    ax1.set_title(f"1. Assembled View ({len(parts)} Parts, {len(joints)} Joints)", fontsize=11.5, fontweight="bold")
+
+    # Panel 2: Exploded View
+    ax2 = fig.add_subplot(222, projection="3d", facecolor="#F4F6F9")
+    exp_meshes = []
+    shift_mag = max(0.24 * float(np.linalg.norm(gmax - gmin)), 28.0)
+    # Accumulate offsets per part along insertion axis
+    part_offsets: Dict[int, np.ndarray] = {p.part_id: np.zeros(3) for p in parts}
+    for idx, j in enumerate(joints):
+        part_offsets[j.child_part_id] = j.insertion_axis * (shift_mag * (1.0 + 0.15 * (idx % 2)))
+    for i, p in enumerate(parts):
+        pm = p.mesh_assembled.copy()
+        off_v = part_offsets.get(p.part_id, np.zeros(3))
+        if np.linalg.norm(off_v) < 1e-6 and p.parent_id is not None and p.insertion_axis is not None:
+            off_v = p.insertion_axis * shift_mag
+        pm.apply_translation(off_v)
+        exp_meshes.append((pm, PART_PALETTE_RGBA[i % len(PART_PALETTE_RGBA)]))
+    e_pts = np.vstack([m.bounds for m, _ in exp_meshes])
+    ec = 0.5 * (np.min(e_pts, axis=0) + np.max(e_pts, axis=0))
+    eh = 0.56 * max(float(np.max(np.max(e_pts, axis=0) - np.min(e_pts, axis=0))), 1.0)
+    plot_mesh_collection(ax2, exp_meshes, ec, eh)
+    ax2.set_title("2. Exploded Assembly & Insertion Axes", fontsize=11.5, fontweight="bold")
+
+    # Panel 3: Zoomed Joint Interface Cross-Section (showcase primary structural joint with deepest engagement)
+    ax3 = fig.add_subplot(223, facecolor="#FFFFFF")
+    if joints:
+        j0 = max(joints, key=lambda j: j.insertion_depth_mm)
+        p_parent = next((p for p in parts if p.part_id == j0.parent_part_id), parts[0])
+        p_child = next((p for p in parts if p.part_id == j0.child_part_id), parts[-1])
+        anc = np.asarray(j0.anchor_centers_world[0], dtype=np.float64)
+        u_j, v_j, n_j = _orthonormal_frame(j0.plane_normal)
+        sec_n = u_j  # slice perpendicular to v_j? Use u_j as plane normal -> horizontal coordinate is v_j, vertical is n_j
+        for m_obj, col_hex, lbl in [
+            (p_parent.mesh_assembled, "#1D4ED8", f"Parent ({p_parent.name})"),
+            (p_child.mesh_assembled, "#EA580C", f"Child ({p_child.name})"),
+        ]:
+            sec = m_obj.section(plane_origin=anc, plane_normal=sec_n)
+            if sec is not None:
+                first_lbl = True
+                for ent in sec.entities:
+                    pts3 = sec.vertices[ent.points]
+                    x_s = (pts3 - anc) @ v_j
+                    y_s = (pts3 - anc) @ n_j
+                    ax3.plot(x_s, y_s, color=col_hex, linewidth=1.8, label=lbl if first_lbl else None)
+                    first_lbl = False
+        ax3.axvline(0.0, color="#94A3B8", linestyle=":", linewidth=0.9)
+        ax3.axhline(0.0, color="#64748B", linestyle="--", linewidth=0.9)
+        zoom = (
+            max(float(np.linalg.norm(p_child.mesh_assembled.extents[:2])) * 0.55, 28.0)
+            if j0.joint_type == "rabbet_lip"
+            else max(j0.insertion_depth_mm * 2.2, 22.0)
+        )
+        ax3.set_xlim(-zoom, zoom)
+        ax3.set_ylim(-zoom * 0.85, zoom * 0.85)
+        ax3.set_aspect("equal", adjustable="box")
+        ax3.grid(True, linestyle="--", alpha=0.35)
+        ax3.legend(loc="upper right", fontsize=8.5)
+        ax3.set_title(
+            f"3. Joint Cross-Section ({j0.joint_type}, tol={j0.xy_clearance_mm:.2f}/{j0.z_clearance_mm:.2f} mm)",
+            fontsize=11.0,
+            fontweight="bold",
+        )
+    else:
+        ax3.text(0.5, 0.5, "Single-part print (no joints)", ha="center", va="center")
+
+    # Panel 4: X1C / Printer Bed Layout Simulation
+    ax4 = fig.add_subplot(224, facecolor="#FFFFFF")
+    bw, bd = printer.bed_x_mm, printer.bed_y_mm
+    ax4.add_patch(Rectangle((0, 0), bw, bd, facecolor="#F8FAFC", edgecolor="#334155", linewidth=1.8))
+    if printer.exclusion_xy_mm:
+        ex0, ey0, ex1, ey1 = printer.exclusion_xy_mm
+        ax4.add_patch(Rectangle((ex0, ey0), ex1 - ex0, ey1 - ey0, facecolor="#FEE2E2", edgecolor="#DC2626", hatch="//", label="Bed Keep-Out"))
+
+    # Greedy row packing preview outside keep-out
+    cur_x = (printer.exclusion_xy_mm[2] + 8.0) if printer.exclusion_xy_mm else 10.0
+    cur_y = 10.0
+    row_h = 0.0
+    for idx, p in enumerate(parts):
+        pe = p.mesh_print.extents
+        pw, pd = float(pe[0]), float(pe[1])
+        if cur_x + pw > bw - 8.0:
+            cur_x = 10.0
+            cur_y += row_h + 10.0
+            row_h = 0.0
+        col = PART_PALETTE_RGBA[idx % len(PART_PALETTE_RGBA)]
+        ax4.add_patch(Rectangle((cur_x, cur_y), pw, pd, facecolor=(col[0], col[1], col[2], 0.35), edgecolor=col[:3], linewidth=1.5))
+        ax4.text(cur_x + 0.5 * pw, cur_y + 0.5 * pd, f"P{idx:02d}\n{pw:.0f}×{pd:.0f}", ha="center", va="center", fontsize=8.0, fontweight="bold")
+        cur_x += pw + 10.0
+        row_h = max(row_h, pd)
+
+    ax4.set_xlim(-10, bw + 10)
+    ax4.set_ylim(-10, max(bd + 10, cur_y + row_h + 15))
+    ax4.set_aspect("equal", adjustable="box")
+    ax4.set_xlabel("Bed X (mm)")
+    ax4.set_ylabel("Bed Y (mm)")
+    ax4.set_title(f"4. {printer.display_name} Bed Layout", fontsize=11.0, fontweight="bold")
+
+    plt.tight_layout(pad=1.1)
+    fig.savefig(str(out_png), dpi=140)
+    plt.close(fig)
+    return out_png
+
+
+def _prepare_native_part_manifold(mesh: trimesh.Trimesh) -> Optional[m3d.Manifold]:
+    """Repair an arbitrary Tripo 3.5 native part mesh into a single-island positive-volume Manifold."""
+    if len(mesh.faces) == 0 or len(mesh.vertices) == 0:
+        return None
+    man = to_manifold(mesh)
+    if man is None:
+        from .preprocess import _clean_single_part_manifold
+
+        cleaned, _, _ = _clean_single_part_manifold(mesh.copy(), target_faces=0, voxel_res=96)
+        man = to_manifold(cleaned)
+    if man is None or man.num_tri() == 0:
+        return None
+    if man.volume() < 0:
+        m_inv = from_manifold(man)
+        m_inv.invert()
+        man_inv = to_manifold(m_inv)
+        if man_inv is not None and man_inv.volume() > 0:
+            man = man_inv
+    comps = [c for c in man.decompose() if c.volume() > 1e-2]
+    if not comps:
+        return None
+    comps.sort(key=lambda c: -c.volume())
+    return comps[0]
+
+
+def _estimate_native_contact_plane(
+    p_mesh: trimesh.Trimesh,
+    c_mesh: trimesh.Trimesh,
+    p_pts: np.ndarray,
+    c_pts: np.ndarray,
+    d_pair: float,
+) -> Tuple[np.ndarray, float, float]:
+    """Estimate mating plane (unit normal parent->child, offset, seam_gap_mm) across a native part interface."""
+    tree_p = cKDTree(p_pts)
+    tree_c = cKDTree(c_pts)
+    tol = max(1.8, d_pair + 1.2)
+    dp, _ = tree_p.query(c_pts, k=1)
+    dc, _ = tree_c.query(p_pts, k=1)
+    near_c = c_pts[dp <= tol]
+    near_p = p_pts[dc <= tol]
+    contact_pts = np.vstack([a for a in (near_p, near_c) if len(a) > 0]) if (len(near_p) or len(near_c)) else np.vstack([p_pts, c_pts])
+
+    c_mid = np.mean(contact_pts, axis=0)
+    p_cent = np.asarray(p_mesh.center_mass if p_mesh.is_watertight else np.mean(p_pts, axis=0), dtype=np.float64)
+    c_cent = np.asarray(c_mesh.center_mass if c_mesh.is_watertight else np.mean(c_pts, axis=0), dtype=np.float64)
+    v_pc = c_cent - p_cent
+    v_norm = float(np.linalg.norm(v_pc))
+    v_pc = (v_pc / v_norm) if v_norm > 1e-8 else np.array([0.0, 0.0, 1.0])
+
+    n = v_pc.copy()
+    if len(contact_pts) >= 12:
+        centered = contact_pts - c_mid
+        cov = (centered.T @ centered) / max(len(contact_pts), 1)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        n_pca = eigvecs[:, 0]
+        n_pca /= max(float(np.linalg.norm(n_pca)), 1e-12)
+        if np.dot(n_pca, v_pc) < 0:
+            n_pca = -n_pca
+        if abs(float(np.dot(n_pca, v_pc))) >= 0.35:
+            n = n_pca
+
+    # Snap near-orthogonal interfaces cleanly to cardinal axes (within 14 deg)
+    best_ax = None
+    best_dot = np.cos(np.radians(14.0))
+    for ax in (
+        np.array([1.0, 0.0, 0.0]),
+        np.array([-1.0, 0.0, 0.0]),
+        np.array([0.0, 1.0, 0.0]),
+        np.array([0.0, -1.0, 0.0]),
+        np.array([0.0, 0.0, 1.0]),
+        np.array([0.0, 0.0, -1.0]),
+    ):
+        d = float(np.dot(n, ax))
+        if d >= best_dot:
+            best_dot = d
+            best_ax = ax
+    if best_ax is not None:
+        n = best_ax
+
+    offset = float(np.dot(c_mid, n))
+    seam_gap_mm = float(np.clip(d_pair, 0.0, 3.5))
+    try:
+        tol_f = max(2.5, d_pair + 1.8)
+        p_fc = np.asarray(p_mesh.triangles_center, dtype=np.float64)
+        p_fn = np.asarray(p_mesh.face_normals, dtype=np.float64)
+        c_fc = np.asarray(c_mesh.triangles_center, dtype=np.float64)
+        c_fn = np.asarray(c_mesh.face_normals, dtype=np.float64)
+        if len(p_fc) > 0 and len(c_fc) > 0:
+            dp_f, _ = tree_c.query(p_fc, k=1)
+            dc_f, _ = tree_p.query(c_fc, k=1)
+            p_opp = p_fc[(dp_f <= tol_f) & ((p_fn @ n) >= 0.55)]
+            c_opp = c_fc[(dc_f <= tol_f) & ((c_fn @ n) <= -0.55)]
+            if len(p_opp) > 0 and len(c_opp) > 0:
+                z_p = float(np.median(p_opp @ n))
+                z_c = float(np.median(c_opp @ n))
+                offset = 0.5 * (z_p + z_c)
+                seam_gap_mm = float(np.clip(z_c - z_p, 0.0, 3.5))
+    except Exception:
+        pass
+    return n, offset, seam_gap_mm
+
+
+def design_and_verify_assembly(
+    mesh: trimesh.Trimesh,
+    out_dir: Path,
+    stem: str = "product",
+    printer_name: str = "bambu_x1c",
+    material_name: str = "PLA",
+    strategy: str = "auto",
+    joint_type: str = "auto",
+    max_parts: int = 8,
+    enforce_build_volume: bool = True,
+    manual_splits: Optional[List[SplitPlane]] = None,
+    prim_model: Optional[PrimitiveModel] = None,
+    run_slicer: bool = True,
+    export_step: bool = True,
+    generate_coupon: bool = True,
+    native_parts: Optional[List[Tuple[str, trimesh.Trimesh]]] = None,
+) -> AssemblyResult:
+    """Decompose mesh into interlocking printable components, verify zero collision/sweep, and export all deliverables."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    printer = get_printer_profile(printer_name)
+    material = get_material_profile(material_name)
+
+    @dataclass
+    class _WorkNode:
+        man: m3d.Manifold
+        role: str
+        pref_down: Optional[np.ndarray]
+        parent_idx: Optional[int]
+        ins_axis: Optional[np.ndarray]
+
+    nodes: List[_WorkNode] = []
+    joints: List[JointRecord] = []
+    assembly_mode = "geometric_split"
+
+    # Pass 1A: Tripo 3.5 Native Multi-Part DFA Path (when >=2 valid native parts are present)
+    want_native = (strategy in ("auto", "native_parts")) and (not manual_splits) and (native_parts is not None) and (len(native_parts) >= 2)
+    if want_native and native_parts is not None:
+        prepared: List[Tuple[str, m3d.Manifold, trimesh.Trimesh]] = []
+        for raw_name, p_mesh in native_parts[: max(2, int(max_parts))]:
+            pm_man = _prepare_native_part_manifold(p_mesh)
+            if pm_man is not None:
+                prepared.append((raw_name, pm_man, from_manifold(pm_man)))
+
+        if len(prepared) >= 2:
+            # Order bottom-up so the lowest base part becomes root 0
+            prepared.sort(key=lambda t: (round(float(t[2].bounds[0, 2]), 2), -float(t[1].volume())))
+            k_n = len(prepared)
+            p_names = [t[0] for t in prepared]
+            p_mans = [t[1] for t in prepared]
+            p_meshes = [t[2] for t in prepared]
+
+            samp_pts: List[np.ndarray] = []
+            samp_trees: List[cKDTree] = []
+            for m_i in p_meshes:
+                n_s = min(1500, max(250, len(m_i.faces)))
+                try:
+                    pts_i, _ = trimesh.sample.sample_surface(m_i, n_s, seed=23)
+                except Exception:
+                    pts_i = np.asarray(m_i.vertices, dtype=np.float64)
+                pts_i = np.asarray(pts_i, dtype=np.float64)
+                samp_pts.append(pts_i)
+                samp_trees.append(cKDTree(pts_i))
+
+            edge_scores: Dict[Tuple[int, int], Tuple[float, float]] = {}
+            for i in range(k_n):
+                for j in range(i + 1, k_n):
+                    ov_ij = float((p_mans[i] ^ p_mans[j]).volume())
+                    d_ij = float(np.min(samp_trees[i].query(samp_pts[j], k=1)[0]))
+                    if ov_ij > 1e-3:
+                        sc = 1000.0 + ov_ij
+                    elif d_ij <= 3.5:
+                        sc = 500.0 - d_ij * 100.0
+                    else:
+                        sc = -d_ij
+                    edge_scores[(i, j)] = (sc, d_ij)
+
+            # Build root-first Prim spanning tree
+            in_tree = {0}
+            order = [0]
+            tree_edges: List[Tuple[int, int, float, float]] = []
+            while len(in_tree) < k_n:
+                best_edge = None
+                best_tuple = (-1e12, 0.0)
+                for u_i in order:
+                    for v_j in range(k_n):
+                        if v_j in in_tree:
+                            continue
+                        key = (u_i, v_j) if u_i < v_j else (v_j, u_i)
+                        sc, d_ij = edge_scores[key]
+                        if sc > best_tuple[0]:
+                            best_tuple = (sc, d_ij)
+                            best_edge = (u_i, v_j, sc, d_ij)
+                if best_edge is None:
+                    break
+                in_tree.add(best_edge[1])
+                order.append(best_edge[1])
+                tree_edges.append(best_edge)
+
+            rank = {nid: idx for idx, nid in enumerate(order)}
+
+            # Resolve inter-part intersections cleanly by tree hierarchy order BEFORE joint synthesis
+            for r_i in range(len(order)):
+                a = order[r_i]
+                for r_j in range(r_i + 1, len(order)):
+                    b = order[r_j]
+                    if float((p_mans[a] ^ p_mans[b]).volume()) > 1e-3:
+                        diff = p_mans[b] - p_mans[a]
+                        comps_d = [c for c in diff.decompose() if c.volume() > 1e-2]
+                        if comps_d:
+                            comps_d.sort(key=lambda c: -c.volume())
+                            p_mans[b] = comps_d[0]
+                            p_meshes[b] = from_manifold(p_mans[b])
+
+            parent_map: Dict[int, Optional[int]] = {0: None}
+            ins_map: Dict[int, Optional[np.ndarray]] = {0: None}
+
+            for pid_u, cid_v, _, d_raw in tree_edges:
+                parent_map[cid_v] = pid_u
+                # Re-measure trimmed interface distance cleanly
+                m_u = p_meshes[pid_u]
+                m_v = p_meshes[cid_v]
+                pts_u, _ = trimesh.sample.sample_surface(m_u, min(1500, max(250, len(m_u.faces))), seed=31)
+                pts_v, _ = trimesh.sample.sample_surface(m_v, min(1500, max(250, len(m_v.faces))), seed=37)
+                pts_u = np.asarray(pts_u, dtype=np.float64)
+                pts_v = np.asarray(pts_v, dtype=np.float64)
+                d_cur = float(np.min(cKDTree(pts_u).query(pts_v, k=1)[0]))
+                if d_cur <= 3.5 or d_raw <= 3.5:
+                    p_orig = p_mans[pid_u]
+                    c_orig = p_mans[cid_v]
+                    n_j, off_j, seam_gap_j = _estimate_native_contact_plane(m_u, m_v, pts_u, pts_v, d_cur)
+                    p_cand, c_cand, jrec = synthesize_joint(
+                        parent_man=p_orig,
+                        child_man=c_orig,
+                        plane_normal=n_j,
+                        plane_offset=off_j,
+                        joint_type=joint_type,
+                        printer=printer,
+                        joint_id=len(joints),
+                        parent_part_id=pid_u,
+                        child_part_id=cid_v,
+                        seam_gap_mm=seam_gap_j,
+                    )
+                    post_ov = float((p_cand ^ c_cand).volume())
+                    ok_single = len(p_cand.decompose()) == 1 and len(c_cand.decompose()) == 1
+                    ok_vol = p_cand.volume() >= 0.85 * p_orig.volume() and c_cand.volume() >= 0.85 * c_orig.volume()
+                    if post_ov < 0.05 and jrec.sweep_pass and ok_single and ok_vol:
+                        p_mans[pid_u] = p_cand
+                        p_mans[cid_v] = c_cand
+                        p_meshes[pid_u] = from_manifold(p_cand)
+                        p_meshes[cid_v] = from_manifold(c_cand)
+                        joints.append(jrec)
+                        ins_map[cid_v] = jrec.insertion_axis
+                    elif (
+                        float((p_orig ^ c_orig).volume()) < 0.05
+                        and len(p_orig.decompose()) == 1
+                        and len(c_orig.decompose()) == 1
+                    ):
+                        # Clean flush seam fallback if curved geometry prevents protruding pin
+                        joints.append(
+                            JointRecord(
+                                joint_id=len(joints),
+                                parent_part_id=pid_u,
+                                child_part_id=cid_v,
+                                joint_type="flush_seam",
+                                plane_normal=n_j,
+                                plane_offset=float(off_j),
+                                insertion_axis=n_j,
+                                insertion_depth_mm=0.0,
+                                xy_clearance_mm=printer.xy_clearance_mm,
+                                z_clearance_mm=printer.z_clearance_mm,
+                                anchor_centers_world=jrec.section_center_world and [jrec.section_center_world] or [[0.0, 0.0, float(off_j)]],
+                                section_center_world=jrec.section_center_world,
+                                hardware_notes="Native seam flush mate (curved boundary guard)",
+                                sweep_max_overlap_mm3=0.0,
+                                sweep_pass=True,
+                            )
+                        )
+                        ins_map[cid_v] = n_j
+
+            nodes = [
+                _WorkNode(
+                    man=p_mans[i],
+                    role=p_names[i],
+                    pref_down=(-ins_map[i] if ins_map[i] is not None else np.array([0.0, 0.0, -1.0])),
+                    parent_idx=parent_map.get(i),
+                    ins_axis=ins_map.get(i),
+                )
+                for i in range(k_n)
+            ]
+            assembly_mode = "tripo_native_parts"
+
+    # Pass 1B: Geometric split fallback (single-mesh input or <2 valid native parts)
+    if not nodes:
+        base_man = to_manifold(mesh)
+        if base_man is None:
+            raise ValueError("Input mesh must be a valid watertight manifold for assembly decomposition")
+
+        splits = plan_part_splits(
+            mesh,
+            prim_model=prim_model,
+            printer=printer,
+            strategy=("functional" if strategy == "native_parts" else strategy),
+            joint_type=joint_type,
+            max_parts=max_parts,
+            enforce_build_volume=False,
+            manual_splits=manual_splits,
+        )
+        nodes = [_WorkNode(man=base_man, role="main_body", pref_down=np.array([0.0, 0.0, -1.0]), parent_idx=None, ins_axis=None)]
+
+    def _apply_split_to_node(idx_n: int, normal_in: np.ndarray, offset_in: float, jtype_in: str, tag: str) -> bool:
+        node = nodes[idx_n]
+        n = normal_in / max(float(np.linalg.norm(normal_in)), 1e-15)
+        m_node = from_manifold(node.man)
+        proj = np.asarray(m_node.vertices, dtype=np.float64) @ n
+        if float(np.min(proj)) >= offset_in - 8.0 or float(np.max(proj)) <= offset_in + 8.0:
+            return False
+        pos_list, neg_list = split_solid_cleanly(node.man, n, offset_in)
+        if not pos_list or not neg_list:
+            return False
+
+        if len(neg_list) >= 2 and len(pos_list) == 1:
+            parent_man = pos_list[0]
+            children = neg_list
+            p_norm = -n
+            child_pref_down = n
+            parent_pref_down = None
+        else:
+            parent_man = neg_list[0]
+            children = pos_list
+            p_norm = n
+            child_pref_down = -n
+            parent_pref_down = None
+
+        p_offset = offset_in if np.allclose(p_norm, n) else -offset_in
+        updated_children: List[m3d.Manifold] = []
+        child_recs: List[JointRecord] = []
+        for c_sub in children:
+            parent_man, c_updated, jrec = synthesize_joint(
+                parent_man=parent_man,
+                child_man=c_sub,
+                plane_normal=p_norm,
+                plane_offset=p_offset,
+                joint_type=jtype_in,
+                printer=printer,
+                joint_id=len(joints) + len(child_recs),
+                parent_part_id=idx_n,
+                child_part_id=-1,
+            )
+            updated_children.append(c_updated)
+            child_recs.append(jrec)
+
+        nodes[idx_n] = _WorkNode(
+            man=parent_man,
+            role="base_housing" if (tag == "func_0" and idx_n == 0) else node.role,
+            pref_down=parent_pref_down if parent_pref_down is not None else node.pref_down,
+            parent_idx=node.parent_idx,
+            ins_axis=node.ins_axis,
+        )
+        new_child_ids: List[int] = []
+        for c_idx, (c_man, jr) in enumerate(zip(updated_children, child_recs)):
+            new_id = len(nodes)
+            jr.child_part_id = new_id
+            joints.append(jr)
+            new_child_ids.append(new_id)
+            nodes.append(
+                _WorkNode(
+                    man=c_man,
+                    role=f"subpart_{tag}_{c_idx}",
+                    pref_down=child_pref_down,
+                    parent_idx=idx_n,
+                    ins_axis=jr.insertion_axis,
+                )
+            )
+
+        # Keep existing upstream joints pointing at whichever half retained their physical anchor
+        for old_j in joints[: len(joints) - len(child_recs)]:
+            if old_j.child_part_id == idx_n or old_j.parent_part_id == idx_n:
+                anc = np.asarray(old_j.anchor_centers_world[0], dtype=np.float64)
+                kept_on_parent = (np.dot(anc, p_norm) < p_offset)
+                if not kept_on_parent and new_child_ids:
+                    # Pick nearest child bounding box
+                    best_cid = new_child_ids[0]
+                    best_d = 1e12
+                    for cid in new_child_ids:
+                        b0, b1 = nodes[cid].man.bounding_box()[:3], nodes[cid].man.bounding_box()[3:]
+                        cen = 0.5 * (np.asarray(b0) + np.asarray(b1))
+                        d = float(np.linalg.norm(anc - cen))
+                        if d < best_d:
+                            best_d = d
+                            best_cid = cid
+                    if old_j.child_part_id == idx_n:
+                        old_j.child_part_id = best_cid
+                    if old_j.parent_part_id == idx_n:
+                        old_j.parent_part_id = best_cid
+        return True
+
+    for sp_idx, sp in enumerate(splits if assembly_mode == "geometric_split" else []):
+        for idx_n in range(len(nodes)):
+            if _apply_split_to_node(idx_n, sp.normal, sp.offset, sp.joint_type, f"func_{sp_idx}"):
+                break
+
+    # Pass 2: targeted recursive build-volume split directly on overflowing nodes
+    if enforce_build_volume:
+        bed_lim_z = printer.usable_z_mm - 4.0
+        for bv_step in range(max_parts):
+            if len(nodes) >= max_parts:
+                break
+            bad_cands: List[Tuple[int, float, int]] = []
+            for idx_n, nd in enumerate(nodes):
+                m_nd = from_manifold(nd.man)
+                _, _, o_aud = optimize_print_orientation(m_nd, printer, preferred_down_normal=nd.pref_down)
+                if not o_aud.get("fits_bed", True):
+                    ext_w = np.asarray(m_nd.extents, dtype=np.float64)
+                    ax_i = 2 if (ext_w[2] > bed_lim_z and ext_w[2] >= max(ext_w[0], ext_w[1]) * 0.85) else int(np.argmax(ext_w))
+                    bad_cands.append((idx_n, float(nd.man.volume()), ax_i))
+            if not bad_cands:
+                break
+            idx_b, _, ax_i = max(bad_cands, key=lambda t: t[1])
+            t_mesh = from_manifold(nodes[idx_b].man)
+            tb0, tb1 = t_mesh.bounds
+            span = float(tb1[ax_i] - tb0[ax_i])
+            if span < 35.0:
+                break
+            norm = np.zeros(3, dtype=np.float64)
+            norm[ax_i] = 1.0
+            u_t, v_t, n_t = _orthonormal_frame(norm)
+            used_coords = [
+                float(anc[ax_i])
+                for j in joints
+                if j.parent_part_id == idx_b or j.child_part_id == idx_b
+                for anc in j.anchor_centers_world
+            ]
+            best_off = 0.5 * float(tb0[ax_i] + tb1[ax_i])
+            best_area = -1.0
+            for frac in (0.38, 0.44, 0.50, 0.56, 0.62):
+                off_c = float(tb0[ax_i] + frac * span)
+                if any(abs(off_c - uc) < 10.0 for uc in used_coords):
+                    continue
+                pls = _slice_polys_2d(t_mesh, off_c * n_t, u_t, v_t, n_t)
+                ar = sum(g.area for g in pls)
+                if ar > best_area:
+                    best_area = ar
+                    best_off = off_c
+            if not _apply_split_to_node(idx_b, norm, best_off, joint_type, f"bv{bv_step}"):
+                break
+
+    # Build AssemblyPart objects with optimal print-bed orientation
+    parts_dir = out_dir / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    parts: List[AssemblyPart] = []
+    print_stls: List[Path] = []
+
+    for pid, node in enumerate(nodes):
+        m_assm = from_manifold(node.man)
+        m_print, T_pr, o_audit = optimize_print_orientation(
+            m_assm,
+            printer=printer,
+            preferred_down_normal=node.pref_down,
+            seat_flat_tol_mm=0.20,
+        )
+        pname = f"Part_{pid:02d}_{node.role}"
+        p_stl = parts_dir / f"{pname}_print.stl"
+        a_stl = parts_dir / f"{pname}_assembled.stl"
+        m_print.export(str(p_stl))
+        m_assm.export(str(a_stl))
+        print_stls.append(p_stl)
+
+        parts.append(
+            AssemblyPart(
+                part_id=pid,
+                name=pname,
+                role=node.role,
+                mesh_assembled=m_assm,
+                mesh_print=m_print,
+                manifold_assembled=node.man,
+                print_transform=T_pr,
+                parent_id=node.parent_idx,
+                insertion_axis=node.ins_axis,
+                extents_print_mm=[round(float(x), 2) for x in m_print.extents],
+                volume_mm3=float(node.man.volume()),
+                orientation_audit=o_audit,
+            )
+        )
+
+    verif = verify_assembly(parts, joints, printer)
+
+    # Export color-coded assembled & exploded GLBs (in meters, Z->Y not forced so viewers match CAD up)
+    files: Dict[str, str] = {}
+    scene_assm = trimesh.Scene()
+    scene_exp = trimesh.Scene()
+    diag = max(float(np.linalg.norm(mesh.extents)), 1.0)
+    exp_dist = max(0.24 * diag, 25.0)
+    off_map = {j.child_part_id: j.insertion_axis * exp_dist for j in joints}
+
+    for idx, p in enumerate(parts):
+        col_u8 = [int(round(c * 255)) for c in PART_PALETTE_RGBA[idx % len(PART_PALETTE_RGBA)]]
+        ma = p.mesh_assembled.copy()
+        ma.apply_scale(0.001)
+        ma.visual.face_colors = np.tile(col_u8, (len(ma.faces), 1))
+        scene_assm.add_geometry(ma, node_name=p.name, geom_name=p.name)
+
+        me = p.mesh_assembled.copy()
+        me.apply_translation(off_map.get(p.part_id, np.zeros(3)))
+        me.apply_scale(0.001)
+        me.visual.face_colors = np.tile(col_u8, (len(me.faces), 1))
+        scene_exp.add_geometry(me, node_name=p.name, geom_name=p.name)
+
+    glb_assm = out_dir / "assembly_assembled.glb"
+    glb_exp = out_dir / "assembly_exploded.glb"
+    scene_assm.export(str(glb_assm))
+    scene_exp.export(str(glb_exp))
+    files["assembled_glb"] = str(glb_assm)
+    files["exploded_glb"] = str(glb_exp)
+
+    # Export Multi-Solid Named STEP Assembly via CadQuery
+    if export_step:
+        step_path = out_dir / "assembly_cad.step"
+        asm = cq.Assembly(name=stem)
+        for idx, p in enumerate(parts):
+            sol = _mesh_to_ocp_solid(p.mesh_assembled, max_tris=2000)
+            if sol is not None:
+                c = PART_PALETTE_RGBA[idx % len(PART_PALETTE_RGBA)]
+                asm.add(cq.Shape(sol), name=p.name, color=cq.Color(c[0], c[1], c[2], 1.0))
+        asm.export(str(step_path), exportType="STEP")
+        files["step"] = str(step_path)
+
+        # Round-trip STEP audit
+        reader = STEPControl_Reader()
+        if reader.ReadFile(str(step_path)) == 1:
+            reader.TransferRoots()
+            sh = reader.OneShape()
+            verif.step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
+            s_cnt = 0
+            e = TopExp_Explorer(sh, TopAbs_SOLID)
+            while e.More():
+                s_cnt += 1
+                e.Next()
+            verif.step_solids = s_cnt
+
+    # Tolerance Coupon matching primary joint
+    if generate_coupon and joints:
+        j0 = joints[0]
+        coup_meta = generate_tolerance_coupon(
+            out_dir / "tolerance_coupon.stl",
+            joint_type=j0.joint_type,
+            base_clearance_mm=j0.xy_clearance_mm,
+        )
+        files["tolerance_coupon_stl"] = coup_meta["coupon_stl"]
+
+    # Slice print-oriented STLs via Bambu Studio CLI if all parts fit bed
+    slicer_audit: Dict[str, Any] = {"slice_ok": False, "reason": "skipped"}
+    if run_slicer and verif.all_fit_bed:
+        max_oh = max((float(p.orientation_audit.get("after_overhang_pct", 0.0)) for p in parts), default=0.0)
+        slicer_audit = slice_with_bambu_studio(
+            print_stls,
+            out_dir / "assembly_print_plate.gcode.3mf",
+            printer=printer,
+            material=material,
+            overhang_pct=max_oh,
+            bed_contact_ratio=0.10,
+        )
+        if slicer_audit.get("slice_ok"):
+            files["gcode_3mf"] = str(slicer_audit["gcode_3mf"])
+    elif run_slicer and not verif.all_fit_bed:
+        slicer_audit = {"slice_ok": False, "reason": "part_exceeds_single_printer_bed"}
+
+    # Visual QA Sheet
+    qa_png = _render_assembly_qa(parts, joints, printer, out_dir / "assembly_qa.png")
+    files["assembly_qa_png"] = str(qa_png)
+
+    # BOM & Assembly Guide
+    bom = {
+        "product": stem,
+        "assembly_mode": assembly_mode,
+        "printer": printer.display_name,
+        "material": material.name,
+        "parts_count": len(parts),
+        "joints_count": len(joints),
+        "parts": [
+            {
+                "part_id": p.part_id,
+                "name": p.name,
+                "role": p.role,
+                "parent_id": p.parent_id,
+                "volume_cm3": round(p.volume_mm3 / 1000.0, 2),
+                "est_mass_g": round((p.volume_mm3 / 1000.0) * material.density_g_cm3, 2),
+                "extents_print_mm": p.extents_print_mm,
+                "fits_bed": bool(p.orientation_audit.get("fits_bed", False)),
+                "overhang_pct": round(float(p.orientation_audit.get("after_overhang_pct", 0.0)), 1),
+            }
+            for p in parts
+        ],
+        "joints": [
+            {
+                "joint_id": j.joint_id,
+                "parent_part_id": j.parent_part_id,
+                "child_part_id": j.child_part_id,
+                "joint_type": j.joint_type,
+                "insertion_depth_mm": round(j.insertion_depth_mm, 2),
+                "xy_clearance_mm": j.xy_clearance_mm,
+                "z_clearance_mm": j.z_clearance_mm,
+                "sweep_max_overlap_mm3": round(j.sweep_max_overlap_mm3, 5),
+                "sweep_pass": j.sweep_pass,
+                "hardware_notes": j.hardware_notes,
+            }
+            for j in joints
+        ],
+        "verification": {
+            "all_watertight": verif.all_watertight,
+            "all_single_component": verif.all_single_component,
+            "max_collision_mm3": verif.max_collision_mm3,
+            "collision_free": verif.collision_free,
+            "all_sweeps_pass": verif.all_sweeps_pass,
+            "all_fit_bed": verif.all_fit_bed,
+            "step_valid": verif.step_valid,
+            "step_solids": verif.step_solids,
+        },
+        "slicer_audit": slicer_audit,
+    }
+    bom_p = out_dir / "assembly_bom.json"
+    bom_p.write_text(json.dumps(bom, indent=2, ensure_ascii=False), encoding="utf-8")
+    files["bom_json"] = str(bom_p)
+
+    guide_lines = [
+        f"# Assembly & Manufacturing Guide (`{stem}`)",
+        "",
+        f"- **Assembly Mode**: `{assembly_mode}`",
+        f"- **Target Hardware / Material**: `{printer.display_name}` / `{material.name}`",
+        f"- **Parts**: `{len(parts)}` | **Mechanical Joints**: `{len(joints)}`",
+        f"- **Formal Verification**: Watertight=`{verif.all_watertight}`, Single-Island=`{verif.all_single_component}`, Collision=`{verif.max_collision_mm3:.5f} mm³` (`pass={verif.collision_free}`), Insertion Sweep=`{verif.all_sweeps_pass}`, Bed Fit=`{verif.all_fit_bed}`, STEP Solids=`{verif.step_solids}` (valid=`{verif.step_valid}`)",
+        "",
+        "## Bill of Materials (BOM)",
+        "",
+        "| ID | Part Name | Est Mass (g PLA/eq) | Print Envelope (mm) | Bed Fit | Overhang % |",
+        "| --- | --- | ---: | --- | :---: | ---: |",
+    ]
+    for b in bom["parts"]:
+        guide_lines.append(
+            f"| {b['part_id']} | `{b['name']}` | {b['est_mass_g']} | `{b['extents_print_mm']}` | `{b['fits_bed']}` | {b['overhang_pct']}% |"
+        )
+    guide_lines.extend(["", "## Assembly Sequence & Hardware", ""])
+    for j in bom["joints"]:
+        guide_lines.append(
+            f"- **Step {j['joint_id'] + 1}**: Mate `Part_{j['child_part_id']:02d}` onto `Part_{j['parent_part_id']:02d}` via **`{j['joint_type']}`** ({j['hardware_notes']}, sweep overlap `{j['sweep_max_overlap_mm3']} mm³`)."
+        )
+    if slicer_audit.get("slice_ok"):
+        guide_lines.append(
+            f"\n- **Verified Bambu X1C G-code**: `{slicer_audit['n_plates']}` plate(s), `{slicer_audit['layer_count']}` layers, `{slicer_audit['estimated_print_time_s']/60.0:.1f} min`, `{slicer_audit['estimated_filament_g']:.2f} g`, outside_bed=`{slicer_audit['outside_bed']}`."
+        )
+    guide_p = out_dir / "assembly_guide.md"
+    guide_p.write_text("\n".join(guide_lines) + "\n", encoding="utf-8")
+    files["guide_md"] = str(guide_p)
+
+    return AssemblyResult(
+        parts=parts,
+        joints=joints,
+        verification=verif,
+        slicer_audit=slicer_audit,
+        files=files,
+        bom=bom,
+    )
