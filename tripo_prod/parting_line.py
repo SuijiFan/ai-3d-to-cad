@@ -726,30 +726,44 @@ def build_parting_halfspace_manifold(
 def _keep_dominant_housing(
     comps: List[m3d.Manifold],
     other_comps: List[m3d.Manifold],
-    min_frag_ratio: float = 0.015,
+    min_frag_ratio: float = 0.025,
 ) -> Tuple[m3d.Manifold, int]:
-    """Ensure split housing stays single-component by bridging tiny slivers onto main body or mate."""
+    """Preserve all significant structural housing bodies while bridging/absorbing genuine parting micro-slivers."""
     comps = sorted([c for c in comps if c.volume() > 1e-2], key=lambda c: -c.volume())
     if not comps:
         raise ValueError("Parting split produced empty housing half")
-    main = comps[0]
     if len(comps) == 1:
-        return main, 0
+        return comps[0], 0
 
-    tot = sum(c.volume() for c in comps)
+    max_vol = float(comps[0].volume())
+    sig_thresh = max(15.0, float(min_frag_ratio) * max_vol)
+    sig_bodies: List[m3d.Manifold] = [c for c in comps if float(c.volume()) >= sig_thresh]
+    slivers: List[m3d.Manifold] = [c for c in comps if float(c.volume()) < sig_thresh]
+    if not sig_bodies:
+        sig_bodies = [comps[0]]
+        slivers = comps[1:]
+
     merged_slivers = 0
-    for c in comps[1:]:
-        if c.volume() < min_frag_ratio * tot or len(comps) > 1:
-            bridge = c + c.translate([0.0, 0.0, -0.04]) + c.translate([0.0, 0.0, 0.04])
-            cand = main + bridge
+    for c in slivers:
+        bridge = c + c.translate([0.0, 0.0, -0.04]) + c.translate([0.0, 0.0, 0.04])
+        attached = False
+        for idx_s, sb in enumerate(sig_bodies):
+            cand = sb + bridge
             if len(cand.decompose()) == 1:
-                main = cand
+                sig_bodies[idx_s] = cand
                 merged_slivers += 1
-            elif other_comps:
-                other_comps[0] = other_comps[0] + bridge
-                merged_slivers += 1
-    decomposed = sorted(main.decompose(), key=lambda c: -c.volume())
-    return decomposed[0], merged_slivers
+                attached = True
+                break
+        if (not attached) and other_comps:
+            for idx_o, ob in enumerate(other_comps):
+                cand_o = ob + bridge
+                if len(cand_o.decompose()) == 1:
+                    other_comps[idx_o] = cand_o
+                    merged_slivers += 1
+                    break
+
+    unioned = sig_bodies[0] if len(sig_bodies) == 1 else _divide_conquer_union(sig_bodies)
+    return (unioned if unioned is not None else sig_bodies[0]), merged_slivers
 
 
 def split_along_parting_surface(

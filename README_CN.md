@@ -4,10 +4,10 @@
 
 [English](README.md) | **简体中文**
 
-[![Version](https://img.shields.io/badge/version-v0.8.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v0.9.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-57%2F57%20passing-brightgreen.svg)](#单元测试与回归验证)
+[![Tests](https://img.shields.io/badge/tests-63%2F63%20passing-brightgreen.svg)](#单元测试与回归验证)
 [![Tripo 3.5](https://img.shields.io/badge/Tripo%203.5-H3.5%20%7C%20Texture%20v3.5%20%7C%20P2-purple.svg)](#支持的-ai-3d-生成器与输入格式)
 
 **将 AI 生成网格（Tripo 3.5、混元 Hunyuan3D、Meshy、Hyper3D Rodin、TRELLIS 等 `.glb`/`.stl`/`.obj`/`.3mf`）转换为水密可打印分件、零干涉机械装配体、可编辑 NURBS / B-Rep `STEP` 实体、拓竹 `.gcode.3mf` 切片与工厂注塑 DFM 及 JIS/ISO A3 工程图纸。**
@@ -34,6 +34,11 @@
 | :---: | :---: |
 | <img src="docs/assets/high_complexity_qa.png" width="460" alt="v0.7.0 高复杂度五场景质检对比" /> | <img src="docs/assets/organic_v08_qa.png" width="460" alt="v0.8.0 有机曲面与 Class-A 五场景质检对比" /> |
 | **多分支、闭环 DBG 与 Genus≥1 通孔拔模**<br/>Collar-Disconnect 局部枝干拆分、闭环多向接触 DBG 防死锁、内孔双环止口+跨桥拔模、`prune_trapped_internal_cavities` 与 `denoise_parts_seam_locked`。 | **SubD $G^2$ NURBS、曲面马鞍拆缝、Gyroid 晶格与双色包胶**<br/>Catmull-Clark $G^2/G^1$ Bezier STEP（平滑跨边法向跳变 `0.00°`）、消逝特征脊线+双频纹理、3D 凹谷马鞍分件、自适应壁厚+连通 Gyroid、与 `TPE_65A` 双色包胶锚柱。 |
+
+<div align="center">
+<img src="docs/assets/real_world_stress_v09_qa.png" width="940" alt="v0.9.0 8 款真实 Nano Banana → Tripo 模型 32 项工程压力审计汇总" /><br/>
+<b>真实 AI 网格全链路压力审计（<code>v0.9.0</code>）</b>—— 8 大类典型工业造型（389k–502k 面真实 Tripo 产物）&times; 4 条下游工程轨 = <b>32/32 全通过</b>：C++ VTK 模板体素引擎、P95 尾部非对称守护、多柱体注塑保真与多分辨率 OCCT STEP 代理、降跨度拆床及拓竹 X1C 真实 Gyroid 切片。
+</div>
 
 ---
 
@@ -166,6 +171,7 @@ ai-3d-to-cad benchmark --suite assembly
 ai-3d-to-cad benchmark --suite factory
 ai-3d-to-cad benchmark --suite high-complexity
 ai-3d-to-cad benchmark --suite organic
+ai-3d-to-cad benchmark --suite real-stress --input-dir path/to/tripo_inputs
 ```
 
 ### Python API 调用示例
@@ -229,14 +235,31 @@ print(result.files, result.report["stage5_engineering"]["watertight"])
 | `adaptive_gyroid_vessel` | 中轴半径自适应变壁厚 + 单连通自支撑 Gyroid TPMS + 顶底泄流廊 | 变壁范围 **`1.872–3.77 mm`**、单连通水密体（`connected_components=1`）、省料减重 **`64.2%`**、`watertight=True` |
 | `overmold_2k_ergo_grip` | 2K 双色 `TPE_65A` 软胶包胶让位 + 防穿刺盲孔锚柱（`synthesize_2k_overmold_grip`） | 生成 **`2`** 块 TPE 软胶垫片（预估质量 `4.94 g`）与 **`6`** 根盲孔咬合锚柱，`max_tpe_collision_mm3=0.0`，**`4`** 个 STEP 实体全部水密无干涉 |
 
+### 5. 真实 Nano Banana → Tripo 8 款形态 32 项工程压力审计（`benchmarks/real_world_stress_suite.py`，v0.9.0）
+
+通过 Nano Banana 生成 8 类差异化工业造型图并输入真实 Tripo 模型（`389k–502k` 三角面，涵盖硬表面工具、细长悬臂灯具、不对称渐变曲面、薄壳安全帽、双立柱机箱、深凹动物雕塑、分离双岛悬空构型与回转体玩具），对四大下游流水线展开全量高压验收（`ai-3d-to-cad benchmark --suite real-stress`），逐项根治实战缺陷后达成 **32/32 全通过**（Track A 8/8 闭合 STEP、Track C 8/8 有效 STEP、Track D 8/8 有效 STEP）：
+
+| 实测原型（原始面数） | Track A（`optimize` + STEP） | Track B（`print-opt` / Gyroid / 拓竹切片） | Track C（`assemble` + DFA + STEP） | Track D（`factory-dfm` + STEP + 图纸） | `v0.8.0 → v0.9.0` 关键修复 |
+| --- | --- | --- | --- | --- | --- |
+| `01_cordless_ergo_drill`（`496k`） | `52.5s`，`hybrid`，`sym=True`，`pn_quad_nurbs`，`closed=True` | `19.3s`，`wt=True`，减重 **`-78.29%`** | `79.2s`（原 `286.1s`），`5` 件，**`fit=True`**，`col=3.4e-14`，`step=OK` | `231.7s`，滑块 **`68→3`**，`28` 筋，`2K TPE=True`，`5` 实体 STEP | `96` 栅格宏观亏格（`15→1`）+ 降跨度拆床 + 滑块降噪 |
+| `02_cantilever_gooseneck_lamp`（`483k`） | `57.4s`，`hybrid`，`sym=True`，`pn_quad_nurbs`，`closed=True` | **`10.5s`**（原 `217.0s`），**`gyroid=True`**，`-41.97%` | `44.0s`，`5` 件，`fit=True`，`dl=True`，`col=0.0`，`step=OK` | **`69.5s`**（**崩溃→通过**），`2` 滑块，`28` 筋，`4` 柱，`2` 实体 STEP | 多分辨率 VTK 代理级联闭合 + 空 CAF 守卫 + 悬臂灯罩保护 |
+| `03_class_a_aroma_diffuser`（`390k`） | `51.0s`，`organic`，**`sym=False`**，`NNI -11.0%`，`closed=True` | **`64.8s`**（原 `431.7s`），**`gyroid=True`**，`-37.26%`，**拓竹 X1C 实切 OK** | `13.5s`，`2` 件，`fit=True`，`dl=True`，`col=0.0`，`step=OK` | `264.3s`，滑块 **`61→4`**，`28` 筋，`2K TPE=True`，`6` 实体 STEP | P95 尾部非对称护栏保留 S 形腰线；C++ VTK Gyroid（`6.7×` 提速） |
+| `04_real_shared_helmet`（`501k`） | `72.1s`，`organic`，`sym=True`，`pn_quad_nurbs`，`closed=True` | `19.3s`，`wt=True`，减重 **`-88.32%`** | `47.6s`（原 `110.8s`），`5` 件，**`fit=True`**，`dl=True`，**`step=OK`** | **`147.1s`**（**崩溃→通过**），`7` 滑块，`28` 筋，`4` 柱，`1` 实体 STEP | 修正薄壳碎片剔除空 CAF 崩溃与多体 OCCT 闭合导出 |
+| `05_real_docking_station`（`502k`） | `138.1s`，`hybrid`，`79.7%` 解析，**`closed=True`**\* | `18.2s`，`wt=True`，减重 **`-79.59%`** | **`14.8s`**（**原 `710.9s`，`48×` 提速**），`5` 件，`fit=True`，**`dl=True`**，`step=OK` | `176.3s`，**双立柱完整保留**，滑块 **`26→9`**，`2` 实体 STEP | 根治 `comps[0]` 误删第二立柱 bug；延迟构树碰撞检查提速 `48×` |
+| `06_real_jade_frog`（`495k`） | `83.7s`，`organic`，`sym=True`，`pn_quad_nurbs`，`closed=True` | **`25.4s`**（**原 `>644s` 卡死**），**`gyroid=True`**，`-62.86%` | `5.1s`，`1` 件，`fit=True`，`dl=True`，`col=0.0`，`step=OK` | `161.3s`，`8` 滑块，`multi_bridge=True`，`col=0.0`，**`2` 实体 STEP** | C++ VTK 模板 Gyroid（`>25×` 提速）+ 多分辨率 VTK 代理 STEP |
+| `07_real_floating_baby`（`491k`） | `94.2s`，`hybrid`，**`sym=False`**，`closed=True`\* | `10.9s`，**保留 2 孤岛**，`wt=True`，`-39.94%` | `31.6s`，`3` 件，`fit=True`，`dl=True`，`col=0.0`，`step=OK` | `56.7s`，`2` 滑块，`14` 筋，`1` 柱，`col=0.0`，`2` 实体 STEP | 双向守护分离双岛构型 & 多壳闭合 B-Rep STEP 导出 |
+| `08_real_cat_tumbler`（`501k`） | `76.3s`，`organic`，`sym=True`，**`surface_of_revolution`**，`closed=True` | `163.4s`，**`gyroid=True`**，`-68.10%`，**拓竹 X1C 实切 OK** | `9.2s`，`2` 件，`fit=True`，`dl=True`，`col=0.0`，`step=OK` | `167.6s`，`1` 滑块，`28` 筋，`2K TPE=True`，`6` 实体 STEP | Tier A 精确回转体 STEP + Gyroid 拓竹切片 + `2K` 软胶包胶 |
+
+*\*注：当模型解析基元面积占比 `< 85%` 时，`05_real_docking_station`（`79.73%`）与 `07_real_floating_baby`（`26.73%`）会触发 `analytical_hybrid` 多壳封闭 B-Rep 回退以保证导出闭合实体；解析占比 `>= 85%` 的硬表面 CAD 装配体仍保留精确解析 `plane`/`cylinder` 曲面。*
+
 ---
 
-## 诚实工程边界（v0.8.0）
+## 诚实工程边界（v0.9.0）
 
 - **不包含 Moldflow 热流道仿真与结构 FEA**：浇口位置优化、熔接线热强度、冷却水路、翘曲预测及疲劳寿命仍需在开钢模前使用专业模流与有限元软件评审；开钢模前同样必须执行实物 T1 试模。
-- **`factory-dfm` 面向单一合并外壳**：`assemble` 已完整支持 H3.5 原生多部件 GLB、接缝锁死协同去噪、局部衣领枝干拆分、3D 凹谷谐波马鞍切缝、闭环防死锁接口合成与 DBG 波次调度，但 `factory-dfm` 仍对单个闭合壳体（含 Genus≥1 内孔封口止口、多层宏观跨桥与可选 2K TPE/TPU/TPV 双色包胶垫片）执行上下双片模拆分；多件独立注塑件需逐件运行 `factory-dfm`。
-- **局部浅倒扣与宏观跨桥分流处理**：双锥面重建会对局部小范围侧口袋（覆盖率 `<= 5%`）平滑修整拔模；对覆盖率 `> 5%` 且净高 `> max(15 mm, 25% Z)` 的大型拱桥/门把手结构自动保留开放空气通道并匹配 `side_slider` / `angled_lifter` 滑块斜顶方案供开模评审。
-- **离线实机与云端边界**：`57/57` 回归测试全部在本地离线真机运行通过（包含 Blender 5.3 Cycles / Workbench 与 Bambu Studio X1C / `@BBL A1M` 实切）；云端 `generate` / `cloud-post` / `task` 使用 `--dry-run` 与本地 mock 验真，不消耗付费 Tripo API 积分。
+- **`factory-dfm` 面向单一合并外壳**：`assemble` 已完整支持 H3.5 原生多部件 GLB、接缝锁死协同去噪、局部衣领枝干拆分、3D 凹谷谐波马鞍切缝、闭环防死锁接口合成与 DBG 波次调度，但 `factory-dfm` 仍对单个闭合壳体（含多立柱底座、Genus≥1 内孔封口止口、多层宏观跨桥与可选 2K TPE/TPU/TPV 双色包胶垫片）执行上下双片模拆分；多件独立注塑件需逐件运行 `factory-dfm`。
+- **局部浅倒扣、宏观跨桥与 8 模型实测边界记录**：双锥面重建会对局部小范围侧口袋（覆盖率 `<= 5%`）平滑修整拔模；对覆盖率 `> 5%` 且净高 `> max(15 mm, 25% Z)` 的大型拱桥/门把手结构自动保留开放空气通道并匹配 `side_slider` / `angled_lifter` 滑块斜顶方案供开模评审。此外，在 8 款真实模型全量审计中：`01_cordless_ergo_drill` Track C 在紧密闭环 D 形手柄多销耦合处仍报告 `deadlock_free=False`，`04_real_shared_helmet` Track D 因浅凹面分模整体融合为 `1` 个有效 STEP 实体，而超大尺寸模型（`01`/`02`/`04`/`05`）单件超出拓竹 A1 mini 180 mm 成型腔，需经 Track C 自动拆件后方可单盘打印。
+- **离线实机与云端边界**：`63/63` 回归测试全部在本地离线真机运行通过（包含 Blender 5.3 Cycles / Workbench 与 Bambu Studio X1C / `@BBL A1M` 实切）；云端 `generate` / `cloud-post` / `task` 使用 `--dry-run` 与本地 mock 验真，不消耗付费 Tripo API 积分。
 
 ---
 
@@ -250,9 +273,10 @@ python -u tests/test_print_and_assembly.py
 python -u tests/test_factory_dfm.py
 python -u tests/test_high_complexity_v07.py
 python -u tests/test_organic_v08.py
+python -u tests/test_real_stress_v09.py
 ```
 
-覆盖 **57/57 全部通过的单元测试**（`7 + 14 + 9 + 6 + 9 + 6 + 6`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与空气隙桥接销、局部衣领与 3D 凹谷谐波马鞍拆分、闭环 4 件 DBG 防死锁装配排序、`Genus >= 1` 内孔止口与多层拱桥保留拔模、`prune_trapped_internal_cavities` 封闭死腔封印、中轴半径变壁与单连通 Gyroid TPMS 晶格、2K TPE/TPU/TPV 双色软胶包胶与盲孔锚柱、`2a-cyl` 圆柱孔子面恢复、Catmull-Clark $G^2/G^1$ SubD Bezier STEP 连续性审计与消逝脊线/双频纹理滤波、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色重烘焙、`.3mf` 四视图 `preview`、超密网格 `25k`/`40k` 代理加速、`T_full` 摆盘与细颈防断裂倾斜、`@BBL A1M` 切片与硬件相容性拦截、薄壁盲孔护栏、PCB 正交轴保真及非 Z 轴开模 `PackagingSpec` 同步旋转。
+覆盖 **63/63 全部通过的单元测试**（`7 + 14 + 9 + 6 + 9 + 6 + 6 + 6`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与空气隙桥接销、局部衣领与 3D 凹谷谐波马鞍拆分、闭环 4 件 DBG 防死锁装配排序、`Genus >= 1` 内孔止口与多层拱桥保留拔模、`prune_trapped_internal_cavities` 封闭死腔封印、**C++ VTK 模板实体体素化（`vtk_voxelize_solid`）、多立柱/多孤岛 DFM 完整保留与多分辨率 OCCT STEP 代理级联、P95 尾部非对称守护、局部 Z 刀防砍伤悬臂灯罩、降跨度拆床与延迟构树碰撞检测、宏观亏格过滤与高大工具侧躺摆盘**、中轴半径变壁与单连通 Gyroid TPMS 晶格、2K TPE/TPU/TPV 双色软胶包胶与盲孔锚柱、`2a-cyl` 圆柱孔子面恢复、Catmull-Clark $G^2/G^1$ SubD Bezier STEP 连续性审计与消逝脊线/双频纹理滤波、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色重烘焙、`.3mf` 四视图 `preview`、超密网格 `25k`/`40k` 代理加速、`T_full` 摆盘与细颈防断裂倾斜、`@BBL A1M` 切片与硬件相容性拦截、薄壁盲孔护栏、PCB 正交轴保真及非 Z 轴开模 `PackagingSpec` 同步旋转。
 
 ---
 

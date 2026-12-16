@@ -63,6 +63,7 @@ import trimesh
 from .blender_backend import run_blender_quad_remesh_for_nurbs
 from .config import OptimizationConfig
 from .diagnostics import bounded_closest_distances
+from .preprocess import vtk_isosurface, vtk_voxelize_solid
 from .primitives import PrimitiveModel, PrimitivePatch
 
 
@@ -477,7 +478,7 @@ def _build_facet_faces(
 
 
 def _sew_and_solidify(face_list: List[Any], tol: float, unify: bool = False) -> Tuple[Any, bool]:
-    """Sew faces tightly and convert single closed valid shell to TopoDS_Solid without dropping faces."""
+    """Sew faces tightly and convert single or multi-body closed valid shells to TopoDS_Solid(s)."""
     sewer = BRepBuilderAPI_Sewing(tol)
     for fc in face_list:
         sewer.Add(fc)
@@ -496,41 +497,54 @@ def _sew_and_solidify(face_list: List[Any], tol: float, unify: bool = False) -> 
         except Exception:
             pass
 
-    closed_solid = False
-    n_shells = 0
+    c_faces = 0
+    fe_all = TopExp_Explorer(cand, TopAbs_FACE)
+    while fe_all.More():
+        c_faces += 1
+        fe_all.Next()
+
+    shells: List[Any] = []
     sh_exp = TopExp_Explorer(cand, TopAbs_SHELL)
-    first_shell = None
     while sh_exp.More():
-        if first_shell is None:
-            first_shell = TopoDS.Shell_s(sh_exp.Current())
-        n_shells += 1
+        shells.append(TopoDS.Shell_s(sh_exp.Current()))
         sh_exp.Next()
 
-    if n_shells == 1 and first_shell is not None:
-        sf_shell = ShapeFix_Shell(first_shell)
-        sf_shell.Perform()
-        fixed_shell = sf_shell.Shell()
-        if BRepCheck_Analyzer(fixed_shell).IsValid() and BRep_Tool.IsClosed_s(fixed_shell):
-            solid_maker = BRepBuilderAPI_MakeSolid(fixed_shell)
-            if solid_maker.IsDone():
-                cand_solid = solid_maker.Solid()
-                sf_solid = ShapeFix_Solid(cand_solid)
-                sf_solid.Perform()
-                cand_solid = sf_solid.Solid()
-                s_faces = 0
-                fe = TopExp_Explorer(cand_solid, TopAbs_FACE)
-                while fe.More():
-                    s_faces += 1
-                    fe.Next()
-                c_faces = 0
-                fe2 = TopExp_Explorer(cand, TopAbs_FACE)
-                while fe2.More():
-                    c_faces += 1
-                    fe2.Next()
-                if BRepCheck_Analyzer(cand_solid).IsValid() and s_faces >= int(0.95 * c_faces):
-                    cand = cand_solid
-                    closed_solid = True
-    return cand, closed_solid
+    if shells and c_faces > 0:
+        valid_solids: List[Any] = []
+        solid_faces_total = 0
+        for sh_i in shells:
+            sf_shell = ShapeFix_Shell(sh_i)
+            sf_shell.Perform()
+            fixed_shell = sf_shell.Shell()
+            if BRepCheck_Analyzer(fixed_shell).IsValid() and BRep_Tool.IsClosed_s(fixed_shell):
+                solid_maker = BRepBuilderAPI_MakeSolid(fixed_shell)
+                if solid_maker.IsDone():
+                    cand_solid = solid_maker.Solid()
+                    sf_solid = ShapeFix_Solid(cand_solid)
+                    sf_solid.Perform()
+                    cand_solid = sf_solid.Solid()
+                    if BRepCheck_Analyzer(cand_solid).IsValid():
+                        s_faces = 0
+                        fe = TopExp_Explorer(cand_solid, TopAbs_FACE)
+                        while fe.More():
+                            s_faces += 1
+                            fe.Next()
+                        if s_faces >= 4:
+                            valid_solids.append(cand_solid)
+                            solid_faces_total += s_faces
+
+        if valid_solids and solid_faces_total >= int(0.95 * c_faces):
+            if len(valid_solids) == 1:
+                return valid_solids[0], True
+            builder = BRep_Builder()
+            comp = TopoDS_Compound()
+            builder.MakeCompound(comp)
+            for vs in valid_solids:
+                builder.Add(comp, vs)
+            if BRepCheck_Analyzer(comp).IsValid():
+                return comp, True
+
+    return cand, False
 
 
 def _verify_step_roundtrip(step_path: Path, ref_mesh: trimesh.Trimesh) -> Dict[str, Any]:
@@ -772,17 +786,54 @@ def _estimate_mesh_genus_and_sharp_ratio(
     mesh: trimesh.Trimesh,
     sharp_deg: float = 32.0,
 ) -> Tuple[int, float]:
-    """Estimate topological genus g and fraction of sharp dihedral edges (> sharp_deg) on a mesh."""
+    """Estimate macro topological genus g (filtering sub-mm voxel micro-pinches) and sharp dihedral edge ratio."""
     try:
-        wm = mesh.copy()
+        wm = mesh
+        if len(mesh.faces) > 28000:
+            try:
+                vs, fs = fast_simplification.simplify(
+                    np.asarray(mesh.vertices, dtype=np.float64),
+                    np.asarray(mesh.faces, dtype=np.int64),
+                    target_count=24000,
+                    agg=5,
+                )
+                if len(fs) >= 24:
+                    wm = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            except Exception:
+                wm = mesh
+        else:
+            wm = mesh.copy()
         wm.merge_vertices()
         sharp_ratio = 0.0
         if len(wm.face_adjacency_angles) > 0:
             sharp_ratio = float(np.mean(wm.face_adjacency_angles > np.radians(sharp_deg)))
+
         genus = 0
-        if wm.is_watertight and len(wm.faces) > 0:
-            chi = int(len(wm.vertices)) - int(len(wm.edges_unique)) + int(len(wm.faces))
-            genus = max(0, int(round((2 - chi) / 2.0)))
+        if len(mesh.faces) >= 12:
+            # Evaluate macro genus on a clean 96-grid VTK solid proxy when mesh is dense so sub-mm vent pinches don't inflate genus
+            eval_m = wm
+            if len(mesh.faces) > 16000 or not wm.is_watertight:
+                bmin, bmax = mesh.bounds
+                ext = np.maximum(bmax - bmin, 1e-6)
+                pitch = float(np.max(ext) / 88.0)
+                if pitch > 1e-5:
+                    org = np.asarray(bmin, dtype=np.float64) - 2.0 * pitch
+                    gmax = np.asarray(bmax, dtype=np.float64) + 2.0 * pitch
+                    shp = tuple(int(x) for x in (np.ceil((gmax - org) / pitch).astype(int) + 1))
+                    occ = vtk_voxelize_solid(wm, origin=org, spacing=pitch, shape=shp)
+                    if np.any(occ):
+                        rec_g = vtk_isosurface(occ.astype(np.float32), origin=org, spacing=pitch, level=0.5)
+                        if rec_g.is_watertight and len(rec_g.faces) >= 12:
+                            eval_m = rec_g
+            if eval_m.is_watertight and len(eval_m.faces) > 0:
+                parts = [p for p in eval_m.split(only_watertight=False) if len(p.faces) >= 12 and p.is_watertight]
+                if not parts:
+                    parts = [eval_m]
+                total_g = 0
+                for p_i in parts:
+                    chi_i = int(len(p_i.vertices)) - int(len(p_i.edges_unique)) + int(len(p_i.faces))
+                    total_g += max(0, int(round((2 - chi_i) / 2.0)))
+                genus = min(total_g, 8)
         return genus, sharp_ratio
     except Exception:
         return 0, 0.0
@@ -1314,8 +1365,43 @@ def export_hybrid_step(
     unify_needed = facet_area > 0.05 * total_area
     tight_tol = float(np.clip(0.0003 * diag, 0.01, 0.05))
     final_shape, is_closed_solid = _sew_and_solidify(valid_faces, tight_tol, unify=unify_needed)
+    if not is_closed_solid:
+        for extra_tol in (
+            max(0.14, 0.0012 * diag),
+            max(0.35, 0.0028 * diag),
+            max(0.75, 0.0050 * diag),
+        ):
+            cand_s, cand_closed = _sew_and_solidify(valid_faces, float(extra_tol), unify=unify_needed)
+            if cand_s is not None and (cand_closed or final_shape is None):
+                final_shape, is_closed_solid = cand_s, cand_closed
+                if is_closed_solid:
+                    break
     if final_shape is None:
         final_shape, is_closed_solid = _sew_and_solidify(valid_faces, 0.005, unify=unify_needed)
+
+    # If mixed analytical+freeform patches still leave an open shell, fallback to watertight Tier C NURBS or manifold B-Rep solid
+    used_closed_fb = False
+    if (not is_closed_solid) and est_analytical_pct < 85.0:
+        nurbs_fallback = _try_build_pn_quad_nurbs_solid(mesh, out_step, diag, config)
+        if nurbs_fallback is not None and nurbs_fallback.get("is_closed_solid"):
+            return nurbs_fallback
+    if (not is_closed_solid) and est_analytical_pct < 85.0:
+        try:
+            from .assembly import _mesh_to_ocp_solid
+
+            closed_fb = _mesh_to_ocp_solid(mesh, max_tris=3600)
+            if closed_fb is not None and BRepCheck_Analyzer(closed_fb).IsValid():
+                sol_cnt_fb = 0
+                es_fb = TopExp_Explorer(closed_fb, TopAbs_SOLID)
+                while es_fb.More():
+                    sol_cnt_fb += 1
+                    es_fb.Next()
+                if sol_cnt_fb >= 1:
+                    final_shape = closed_fb
+                    is_closed_solid = True
+                    used_closed_fb = True
+        except Exception:
+            pass
 
     def write_and_check(shape_obj: Any) -> Tuple[int, Dict[str, Any]]:
         w = STEPControl_Writer()
@@ -1337,12 +1423,14 @@ def export_hybrid_step(
         for fc in valid_faces:
             builder.Add(comp, fc)
         is_closed_solid = False
+        used_closed_fb = False
         write_status, rt = write_and_check(comp)
 
     return {
         "write_ok": bool(write_status == 1),
         "cad_tier": "analytical_hybrid",
         "is_closed_solid": is_closed_solid,
+        "closed_solid_fallback": bool(used_closed_fb),
         "analytical_patches_built": analytical_built,
         "analytical_patches_fallback": fallback_patches,
         "analytical_area_pct": float(100.0 * analytical_area / total_area),

@@ -13,7 +13,7 @@ import trimesh
 from .assembly import _local_to_world_4x4
 from .mold_profiles import InjectionMaterial, SCREW_BOSS_TABLE
 from .parting_line import PartingSurface, build_parting_halfspace_manifold
-from .preprocess import from_manifold, to_manifold, vtk_isosurface
+from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
 
 
 @dataclass
@@ -52,7 +52,11 @@ class SDFVolumeCache:
         if man is None or man.volume() <= 5.0:
             return None
         comps = sorted(man.decompose(), key=lambda c: -c.volume())
-        return comps[0] if comps else None
+        if not comps:
+            return None
+        min_keep = max(5.0, 0.025 * float(comps[0].volume()))
+        kept = [c for c in comps if float(c.volume()) >= min_keep]
+        return kept[0] if len(kept) == 1 else m3d.Manifold.compose(kept)
 
 
 def build_sdf_volume_cache(
@@ -75,17 +79,7 @@ def build_sdf_volume_cache(
         pitch *= scale_up
         shape = np.ceil((grid_max - grid_min) / pitch).astype(int) + 1
 
-    vox = outer_mesh.voxelized(pitch=pitch).fill()
-    occ = np.zeros(shape, dtype=bool)
-    origin_idx = np.round((vox.translation - grid_min) / pitch).astype(int)
-    vx = vox.matrix
-    x0, y0, z0 = origin_idx
-    x1 = min(shape[0], x0 + vx.shape[0])
-    y1 = min(shape[1], y0 + vx.shape[1])
-    z1 = min(shape[2], z0 + vx.shape[2])
-    occ[max(0, x0) : x1, max(0, y0) : y1, max(0, z0) : z1] = vx[
-        max(0, -x0) : (x1 - x0), max(0, -y0) : (y1 - y0), max(0, -z0) : (z1 - z0)
-    ]
+    occ = vtk_voxelize_solid(outer_mesh, origin=grid_min, spacing=pitch, shape=tuple(int(s) for s in shape))
 
     raw_dist = (distance_transform_edt(occ) * pitch).astype(np.float32)
     # Light Gaussian filter suppresses binary lattice staircase ripples on gentle/drafted interior walls

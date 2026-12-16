@@ -37,6 +37,7 @@ from .packaging import InternalComponent, PackagingSpec, PortCutout, audit_packa
 from .parametric_export import export_parametric_cad_script
 from .parting_line import PartingSurface, apply_reveal_groove, extract_parting_surface, split_along_parting_surface
 from .pipeline import OptimizationResult, optimize_tripo_model
+from .preprocess import vtk_voxelize_solid
 from .print_optimizer import (
     add_drain_and_vent_holes,
     audit_structural_printability,
@@ -120,5 +121,6 @@ __all__ = [
     "get_overmold_elastomer",
     "synthesize_2k_overmold_grip",
     "denoise_parts_seam_locked",
+    "vtk_voxelize_solid",
 ]
-__version__ = "0.8.0"
+__version__ = "0.9.0"

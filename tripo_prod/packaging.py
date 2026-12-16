@@ -14,6 +14,7 @@ from shapely.ops import unary_union
 import trimesh
 
 from .assembly import _extrude_polygon_manifold, _local_to_world_4x4, _orthonormal_frame, _slice_polys_2d
+from .diagnostics import bounded_closest_distances
 from .mold_profiles import InjectionMaterial, SCREW_BOSS_TABLE
 from .preprocess import from_manifold
 
@@ -567,7 +568,7 @@ def audit_packaging(
                     pts = nom_mesh.vertices
                     if len(pts) > 250:
                         pts = pts[np.linspace(0, len(pts) - 1, 250, dtype=int)]
-                    _, d_arr, _ = trimesh.proximity.closest_point(sm, pts)
+                    d_arr = bounded_closest_distances(sm, pts, max_exact_faces=10000)
                     if hov > 0.05:
                         d_min = -0.1
                     else:

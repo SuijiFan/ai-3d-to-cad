@@ -420,12 +420,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("--blender-exe", type=str, default=None)
 
     # benchmark
-    p_bench = sub.add_parser("benchmark", help="Run synthetic, real, assembly, factory DFM, high-complexity, or organic benchmarks")
+    p_bench = sub.add_parser("benchmark", help="Run synthetic, real, assembly, factory DFM, high-complexity, organic, or real-stress benchmarks")
     p_bench.add_argument(
         "--suite",
-        choices=["synthetic", "real", "assembly", "factory", "high-complexity", "organic", "all"],
+        choices=["synthetic", "real", "assembly", "factory", "high-complexity", "organic", "real-stress", "all"],
         default="synthetic",
     )
+    p_bench.add_argument("--in-dir", type=Path, default=None, help="Optional input GLB directory for --suite real-stress")
     p_bench.add_argument("--out", type=Path, default=Path("benchmark_out"))
     return parser
 
@@ -752,6 +753,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             from benchmarks.organic_surface_suite import run_organic_surface_suite
 
             run_organic_surface_suite(args.out / "organic")
+        if args.suite == "real-stress":
+            from benchmarks.real_world_stress_suite import run_stress_audit
+
+            in_d = args.in_dir or (args.out / "real_stress_v09" / "tripo_inputs")
+            out_d = args.out / "real_stress_v09" / "stress_runs_v09"
+            run_stress_audit(in_d, out_d, args.out / "real_stress_v09" / "stress_audit_v09_after.json")
         return 0
 
     return 1

@@ -6,6 +6,40 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v0.9.0 (2026-12-16) — Real-World Tripo Stress Hardening & C++ VTK Engine
+
+### English
+- **C++ VTK Stencil Solid Voxelization Engine (`preprocess.py`, `engineering.py`, `injection_dfm.py`, `draft_mold.py`, `packaging.py`)**:
+  - Added `vtk_voxelize_solid()` powered by `vtkPolyDataToImageStencil` + `vtkImageStencil`, replacing multi-minute pure-Python ray/EDT `voxelized().fill()` stalls (`217–644s+` → `10.5–64.8s` on 480k–500k real Gyroid meshes; `< 1s` vs `3.5%` tolerance on synthetic manifold rings).
+  - Replaced `trimesh` R-tree `signed_distance` calls in `engineering.py` (18k DFM audit proxy, paired drain/vent punching, `coo_matrix` trapped cavity pre-check, 110k boolean caps), `draft_mold.py`, and `packaging.py` with `build_distance_proxy` / `bounded_closest_distances`.
+- **P95/P99 Tail Asymmetry Guard (`alignment.py`, `pipeline.py`)**:
+  - Updated `_mirror_error_stats` and `align_and_symmetrize` to reject false bilateral symmetrization when tail Hausdorff deviations exceed asymmetry guards, preserving intentional curved S-ridges (`03_class_a_aroma_diffuser`, `sym=False`) and disconnected multi-island sculptures (`07_real_floating_baby`, `sym=False`).
+- **Multi-Body Structural Preservation & Empty CAF Crash Fix (`parting_line.py`, `factory_pipeline.py`, `injection_dfm.py`, `draft_mold.py`)**:
+  - Fixed `_keep_dominant_housing`, `_keep_significant_manifold`, `min_keep`, and `sig_min` so twin columns and multi-bridge sub-bodies survive splitting instead of being deleted by naive `comps[0]` pruning (`05_real_docking_station` twin columns intact).
+  - Guarded empty `cq.Assembly` CAF transfers, bumped STEP simplification budget (`1600`/`900`), and added area-scaled slider denoising + `35°`/diagonal merging (`01_cordless_ergo_drill` sliders `68→3`, `03_class_a_aroma_diffuser` sliders `61→4`, `05_real_docking_station` sliders `26→9`), turning `02_lamp` and `04_helmet` Track D baseline crashes into valid STEP deliverables (`step_valid=True`).
+- **Localized DFA Cuts, Span-Reducing Bed Splits & Multi-Resolution VTK Proxy OCCT Solid (`assembly.py`)**:
+  - Added 70k working decimation, localized functional Z-cuts protecting cantilevered overhanging bell shades (`02_lamp`), span-reducing Pass-2 build-volume quadrant splitting (`01`, `04` `all_fit_bed=True`), and deferred-tree Pass-2.5 collision checks (`05_docking_station` Track C `710.9s → 14.8s`, `48×` faster, `deadlock_free=True`).
+  - Hardened `_mesh_to_ocp_solid` and `_single_component_to_ocp_solid` with multi-body decomposition, `UnifySameDomain <= 3200` caps, and a multi-resolution VTK proxy cascade `((96, 1, 5), (76, 0, 7), (64, 1, 7))`—never running `BRepBuilderAPI_Sewing` on `>3000` triangles (`4/4` `02_lamp` & `06_frog` housings pass `BRepCheck_Analyzer` in `4.78–12.02s`).
+- **Macro Genus Filtering, Multi-Shell B-Rep Closure & Tall-Tool Orientation (`cad_exporter.py`, `print_optimizer.py`)**:
+  - Added `96`-grid VTK macro genus estimation (`01_drill` genus `15→1`), multi-shell `_sew_and_solidify` compounding, and guarded `analytical_hybrid` closed B-Rep fallback (`< 85%` analytical area only, preserving exact native `plane`/`cylinder` surfaces on `>= 85%` CAD shapes while closing `05`/`07` real meshes).
+  - Added tall-tool lateral bed-fit penalty in `optimize_print_orientation`.
+- **Benchmark, Visual QA & Tests**: Added `benchmarks/real_world_stress_suite.py` (`ai-3d-to-cad benchmark --suite real-stress`, 8 real Nano Banana → Tripo archetypes × 4 tracks = **`32/32 PASS`**, `8/8` closed Track A STEP, `8/8` Track C STEP, `8/8` Track D STEP, real Bambu X1C Gyroid slicing on `03` & `08`), `docs/assets/real_world_stress_v09_qa.png`, and `tests/test_real_stress_v09.py` (`6/6 PASS`, total **`63/63 PASS`**).
+
+### 中文
+- **C++ VTK 模板实体体素引擎（`preprocess.py`, `engineering.py`, `injection_dfm.py`, `draft_mold.py`, `packaging.py`）**：
+  - 基于 `vtkPolyDataToImageStencil` + `vtkImageStencil` 实现 `vtk_voxelize_solid()`，消除纯 Python 体素化与 R-tree `signed_distance` 卡顿，将 48 万–50 万面 Gyroid 抽壳由 `217–644s+` 加速至 `10.5–64.8s`（`06_real_jade_frog` 从超时卡死提速至 `25.4s` 减重 `62.86%`）。
+- **P95/P99 尾部非对称守护（`alignment.py`, `pipeline.py`）**：
+  - 当镜像偏差尾部 Hausdorff 指标显著时抑制误对称化，完整保留 `03_class_a_aroma_diffuser`（S 形腰线）与 `07_real_floating_baby`（分离双岛）的设计非对称特征。
+- **多体注塑结构完整保留、空 CAF 崩溃修复与滑块降噪（`parting_line.py`, `factory_pipeline.py`, `injection_dfm.py`, `draft_mold.py`）**：
+  - 修复 `comps[0]` 误删多立柱/多岛问题（`05_real_docking_station` 双立柱完整保留），修正 `cq.Assembly` 空装配 CAF 崩溃（`02_lamp`、`04_helmet` Track D 从崩溃恢复为合法 STEP），合并面积加权降噪滑块（`01` 滑块 `68→3`、`03` `61→4`、`05` `26→9`）。
+- **悬臂保护 DFA 切分、48× 延迟碰撞与多分辨率 VTK 代理 OCCT 闭合（`assembly.py`）**：
+  - 新增局部功能 Z 刀避让悬臂灯罩（`02`）、降跨度 4 象限拆床（`01`/`04` 全部纳入拓竹 A1 mini 热床）与延迟树 Pass-2.5 碰撞校核（`05` Track C **`710.9s → 14.8s`**）；为高面数薄壁外壳配备 `((96, 1, 5), (76, 0, 7), (64, 1, 7))` 多分辨率 VTK 代理级联（彻底杜绝 `>3000` 面缝合卡死，`02`/`06` 四壳体 `4.78–12.02s` 闭合通过）。
+- **宏观亏格过滤、`analytical_hybrid` 闭合回退边界与长工具平躺摆盘（`cad_exporter.py`, `print_optimizer.py`）**：
+  - `96` 栅格宏观亏格过滤（`01_drill` 噪点亏格 `15→1`），并在 `< 85%` 解析占比时激活多壳闭合 B-Rep 回退（既保证 `05`/`07` 实测网格闭合导出，又保住 `>= 85%` 硬表面 CAD 的原生圆柱/平面解析曲面）。
+- **基准与回归测试**：新增 `benchmarks/real_world_stress_suite.py`（`ai-3d-to-cad benchmark --suite real-stress`，8 款真实模型 × 4 轨 = **32/32 全通过**）、`docs/assets/real_world_stress_v09_qa.png` 与 `tests/test_real_stress_v09.py`（全库 **63/63 离线单测全部通过**）。
+
+---
+
 ## v0.8.0 (2026-12-16) — Organic & Class-A Surface Engine
 
 ### English

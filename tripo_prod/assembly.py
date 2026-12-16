@@ -34,15 +34,16 @@ from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.STEPControl import STEPControl_Reader
 from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS, TopoDS_Shell
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Shell
 from OCP.gp import gp_Pnt
 from PIL import Image, ImageDraw
+from scipy.ndimage import binary_dilation
 from scipy.spatial import cKDTree
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.ops import polylabel, unary_union
 import trimesh
 
-from .preprocess import from_manifold, to_manifold
+from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
 from .primitives import PrimitiveModel
 from .print_optimizer import (
     _make_d_keyed_pin_manifold,
@@ -1207,6 +1208,7 @@ def plan_part_splits(
     enforce_build_volume: bool = True,
     manual_splits: Optional[List[SplitPlane]] = None,
     seam_mode: str = "planar",
+    will_enforce_build_volume: bool = False,
 ) -> List[SplitPlane]:
     """Plan functional + branch-aware + printer build-volume splits cleanly."""
     if manual_splits:
@@ -1240,52 +1242,107 @@ def plan_part_splits(
 
         best_z: Optional[float] = None
         best_reason = ""
-        # Check leg-to-seat / multiple-limbs convergence (loops drops >=2 -> 1 with big area growth)
-        for k in range(1, len(zs)):
-            if loops[k - 1] >= 2 and loops[k] == 1 and areas[k] > 1.8 * max(areas[k - 1], 1.0):
-                # Step ~3 mm below junction so limbs cut squarely near shoulder & seat stays thin/flat
-                best_z = float(zs[k - 1]) - min(3.0, 0.008 * h)
-                best_reason = f"topological_limb_junction ({loops[k-1]}->{loops[k]} loops)"
-                break
+        # Check leg-to-seat / multiple-limbs convergence (requires >=2 ground-contacting legs at loops[0])
+        if loops and loops[0] >= 2:
+            for k in range(1, len(zs)):
+                if loops[k - 1] >= 2 and loops[k] == 1 and areas[k] > 1.8 * max(areas[k - 1], 1.0):
+                    # Step ~3 mm below junction so limbs cut squarely near shoulder & seat stays thin/flat
+                    best_z = float(zs[k - 1]) - min(3.0, 0.008 * h)
+                    best_reason = f"topological_limb_junction ({loops[k-1]}->{loops[k]} loops)"
+                    break
 
-        # If no loop merge found, look for neck / top-cap area step
+        # If no loop merge found, look for neck / pedestal-base / top-cap area step (ignoring <5% tiny lugs/knobs)
         if best_z is None:
-            for k in range(int(0.22 * len(zs)), int(0.88 * len(zs))):
+            for k in range(max(1, int(0.06 * len(zs))), int(0.92 * len(zs))):
                 a_prev, a_cur = max(areas[k - 1], 1.0), max(areas[k], 1.0)
                 ratio = a_cur / a_prev
-                if ratio < 0.52:
-                    # Step slightly below shoulder so wide lower body houses fastener/rabbet solidly
-                    z_cand = max(float(bmin[2]) + 18.0, float(zs[k]) - min(9.0, 0.06 * h))
-                    if z_cand < float(bmax[2]) - 15.0:
+                if 0.05 <= ratio < 0.52:
+                    if float(zs[k]) - float(bmin[2]) <= max(26.0, 0.20 * h):
+                        # Low pedestal base transitions into rising stem: cut slightly above base deck so stem seats cleanly
+                        z_cand = float(zs[k]) + min(2.0, 0.015 * h)
+                    else:
+                        # High shoulder transitions into top cap: step slightly below shoulder so lower body houses joint
+                        z_cand = max(float(bmin[2]) + 14.0, float(zs[k]) - min(9.0, 0.06 * h))
+                    if float(bmin[2]) + 9.0 < z_cand < float(bmax[2]) - 12.0:
                         best_z = z_cand
                         best_reason = f"cover_shoulder_transition (area ratio {ratio:.2f})"
                         break
-                elif ratio > 1.9:
-                    z_cand = min(float(bmax[2]) - 18.0, float(zs[k]) + min(9.0, 0.06 * h))
-                    if z_cand > float(bmin[2]) + 15.0:
+                elif 1.9 < ratio <= 20.0:
+                    z_cand = min(float(bmax[2]) - 14.0, float(zs[k]) + min(9.0, 0.06 * h))
+                    if z_cand > float(bmin[2]) + 12.0:
                         best_z = z_cand
                         best_reason = f"base_flare_transition (area ratio {ratio:.2f})"
                         break
 
+        # Avoid horizontal Z-pancaking on low-profile domes/decks whose Z already fits bed while XY overflows bed
+        bv_active = bool(enforce_build_volume or will_enforce_build_volume)
+        bed_xy_max = max(printer.bed_x_mm, printer.bed_y_mm) - 8.0
+        bed_z_max = printer.usable_z_mm - 4.0
+        xy_overflows_z_fits = bool(bv_active and h <= bed_z_max and max(float(ext[0]), float(ext[1])) > bed_xy_max)
+        if best_z is not None and xy_overflows_z_fits:
+            v_arr_z = np.asarray(mesh.vertices, dtype=np.float64)
+            v_lo = v_arr_z[v_arr_z[:, 2] <= float(best_z)]
+            v_hi = v_arr_z[v_arr_z[:, 2] >= float(best_z)]
+            if len(v_lo) > 8 and len(v_hi) > 8:
+                lo_max_xy = max(float(np.ptp(v_lo[:, 0])), float(np.ptp(v_lo[:, 1])))
+                hi_max_xy = max(float(np.ptp(v_hi[:, 0])), float(np.ptp(v_hi[:, 1])))
+                if lo_max_xy > bed_xy_max and hi_max_xy > bed_xy_max:
+                    best_z = None
+
         if best_z is not None:
+            loc_c_z: Optional[np.ndarray] = None
+            loc_r_z: Optional[float] = None
+            if "topological_limb_junction" not in best_reason:
+                ux = np.array([1.0, 0.0, 0.0])
+                uy = np.array([0.0, 1.0, 0.0])
+                uz = np.array([0.0, 0.0, 1.0])
+                polys_z = _slice_polys_2d(mesh, np.array([0.0, 0.0, float(best_z)]), ux, uy, uz)
+                if len(polys_z) >= 2:
+                    man_z_chk = to_manifold(mesh)
+                    if man_z_chk is not None:
+                        low_h = man_z_chk.trim_by_plane([0.0, 0.0, -1.0], -float(best_z))
+                        low_comps = [c for c in low_h.decompose() if c.volume() > 1e-1]
+                        grounded_c = [c for c in low_comps if float(c.bounding_box()[2]) <= float(bmin[2]) + 2.5]
+                        floating_c = [c for c in low_comps if float(c.bounding_box()[2]) > float(bmin[2]) + 2.5]
+                        if grounded_c and floating_c:
+                            g_mesh = from_manifold(grounded_c[0] if len(grounded_c) == 1 else m3d.Manifold.compose(grounded_c))
+                            f_mesh = from_manifold(floating_c[0] if len(floating_c) == 1 else m3d.Manifold.compose(floating_c))
+                            g_polys = _slice_polys_2d(g_mesh, np.array([0.0, 0.0, float(best_z) - 0.5]), ux, uy, uz)
+                            f_polys = _slice_polys_2d(f_mesh, np.array([0.0, 0.0, float(best_z) - 0.5]), ux, uy, uz)
+                            if g_polys and f_polys:
+                                u_tr = unary_union(g_polys)
+                                u_ex = unary_union(f_polys)
+                                gap_te = float(u_tr.distance(u_ex))
+                                if gap_te > 3.5:
+                                    minx, miny, maxx, maxy = u_tr.bounds
+                                    cx_t = 0.5 * (minx + maxx)
+                                    cy_t = 0.5 * (miny + maxy)
+                                    r_t = 0.5 * float(np.hypot(maxx - minx, maxy - miny))
+                                    cand_r = r_t + min(4.5, 0.40 * gap_te)
+                                    center_poly = Polygon([(cx_t, cy_t), (cx_t + 1e-4, cy_t), (cx_t, cy_t + 1e-4)])
+                                    if float(u_ex.distance(center_poly)) > cand_r + 1.0:
+                                        loc_c_z = np.array([cx_t, cy_t, float(best_z)], dtype=np.float64)
+                                        loc_r_z = float(cand_r)
             splits.append(
                 SplitPlane(
                     normal=np.array([0.0, 0.0, 1.0]),
                     offset=float(best_z),
                     reason=best_reason,
                     joint_type=joint_type,
+                    local_center_world=loc_c_z,
+                    local_radius_mm=loc_r_z,
                 )
             )
         else:
-            branch_sp = detect_localized_branch_splits(
+            branch_sp = [] if xy_overflows_z_fits else detect_localized_branch_splits(
                 mesh,
-                max_branches=max(1, max_parts - 1),
+                max_branches=1,
                 joint_type=joint_type,
                 curved_valley=use_curved_v,
             )
             if branch_sp:
                 splits.extend(branch_sp)
-            elif strategy == "functional":
+            elif strategy == "functional" and not xy_overflows_z_fits:
                 # Force clean mid-plane split maximizing cross section along longest axis
                 ax_i = int(np.argmax(ext))
                 norm = np.zeros(3); norm[ax_i] = 1.0
@@ -1325,21 +1382,32 @@ def plan_part_splits(
                 # Split largest overflowing sub-part
                 idx_b, target_pm, ax_i = max(bad, key=lambda t: t[1].volume())
                 t_mesh = from_manifold(target_pm)
+                tb0, tb1 = t_mesh.bounds
+                span = float(tb1[ax_i] - tb0[ax_i])
+                t_vol = max(float(target_pm.volume()), 1e-6)
                 loc_sp = detect_localized_branch_splits(
                     t_mesh,
-                    max_branches=1,
+                    max_branches=2,
                     joint_type=joint_type,
                     curved_valley=use_curved_v,
                 )
-                if loc_sp:
-                    p_l, n_l = split_solid_localized(target_pm, loc_sp[0])
+                used_loc = False
+                for cand_sp in loc_sp:
+                    p_l, n_l = split_solid_localized(target_pm, cand_sp)
                     if p_l and n_l:
-                        splits.append(loc_sp[0])
-                        cur_parts.pop(idx_b)
-                        cur_parts.extend(p_l + n_l)
-                        continue
-                tb0, tb1 = t_mesh.bounds
-                span = float(tb1[ax_i] - tb0[ax_i])
+                        vp = sum(float(x.volume()) for x in p_l)
+                        vn = sum(float(x.volume()) for x in n_l)
+                        new_span = max(
+                            float(x.bounding_box()[3 + ax_i] - x.bounding_box()[ax_i]) for x in (p_l + n_l)
+                        )
+                        if min(vp, vn) >= 0.04 * t_vol and new_span <= 0.88 * span:
+                            splits.append(cand_sp)
+                            cur_parts.pop(idx_b)
+                            cur_parts.extend(p_l + n_l)
+                            used_loc = True
+                            break
+                if used_loc:
+                    continue
                 if span < 30.0:
                     break
                 # Choose offset in [38%, 62%] maximizing cut section area so joint sits in thick zone
@@ -1372,106 +1440,247 @@ def plan_part_splits(
     return splits
 
 
-def _mesh_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[Any]:
-    """Convert a watertight Manifold triangle mesh cleanly into a closed valid OCCT TopoDS_Solid."""
+def _build_shared_topology_solid(w_mesh: trimesh.Trimesh) -> Optional[Any]:
+    """Fast Path A: Build closed shared-vertex/edge OCCT TopoDS_Solid and validate with BRepCheck_Analyzer."""
+    verts = np.asarray(w_mesh.vertices, dtype=np.float64)
+    faces = np.asarray(w_mesh.faces, dtype=np.int64)
+    if len(faces) < 4 or len(verts) < 4:
+        return None
+    try:
+        v_shapes = [BRepBuilderAPI_MakeVertex(gp_Pnt(float(p[0]), float(p[1]), float(p[2]))).Vertex() for p in verts]
+        edge_map: Dict[Tuple[int, int], Any] = {}
+
+        def _get_oriented_edge(ua: int, vb: int) -> Optional[Any]:
+            key = (ua, vb) if ua < vb else (vb, ua)
+            base_e = edge_map.get(key)
+            if base_e is None:
+                if float(np.linalg.norm(verts[ua] - verts[vb])) < 1e-7:
+                    return None
+                eb = BRepBuilderAPI_MakeEdge(v_shapes[key[0]], v_shapes[key[1]])
+                if not eb.IsDone():
+                    return None
+                base_e = eb.Edge()
+                edge_map[key] = base_e
+            return base_e if ua < vb else TopoDS.Edge_s(base_e.Reversed())
+
+        builder = BRep_Builder()
+        shell = TopoDS_Shell()
+        builder.MakeShell(shell)
+        n_added = 0
+        n_valid_tris = 0
+        for tri in faces:
+            i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+            if i0 == i1 or i1 == i2 or i2 == i0:
+                continue
+            p0, p1, p2 = verts[i0], verts[i1], verts[i2]
+            if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
+                continue
+            n_valid_tris += 1
+            e0 = _get_oriented_edge(i0, i1)
+            e1 = _get_oriented_edge(i1, i2)
+            e2 = _get_oriented_edge(i2, i0)
+            if e0 is None or e1 is None or e2 is None:
+                continue
+            wb = BRepBuilderAPI_MakeWire(e0, e1, e2)
+            if not wb.IsDone():
+                continue
+            fb = BRepBuilderAPI_MakeFace(wb.Wire(), True)
+            if fb.IsDone():
+                builder.Add(shell, fb.Face())
+                n_added += 1
+
+        if n_added >= int(0.95 * max(n_valid_tris, 1)) and BRep_Tool.IsClosed_s(shell):
+            shell.Closed(True)
+            sm = BRepBuilderAPI_MakeSolid(shell)
+            if not sm.IsDone():
+                return None
+            sol = sm.Solid()
+            BRepLib.BuildCurves3d_s(sol)
+            BRepLib.SameParameter_s(sol, 1e-5, True)
+            if len(faces) <= 3200:
+                try:
+                    uni = ShapeUpgrade_UnifySameDomain(sol, True, True, False)
+                    uni.Build()
+                    u_sh = uni.Shape()
+                    ue = TopExp_Explorer(u_sh, TopAbs_SOLID)
+                    if ue.More():
+                        u_sol = TopoDS.Solid_s(ue.Current())
+                        if BRepCheck_Analyzer(u_sol).IsValid():
+                            return u_sol
+                except Exception:
+                    pass
+            if BRepCheck_Analyzer(sol).IsValid():
+                return sol
+            try:
+                BRepLib.OrientClosedSolid_s(sol)
+                if BRepCheck_Analyzer(sol).IsValid():
+                    return sol
+            except Exception:
+                pass
+            sf_sol = ShapeFix_Solid(sol)
+            sf_sol.Perform()
+            fixed_sol = sf_sol.Solid()
+            if BRepCheck_Analyzer(fixed_sol).IsValid():
+                return fixed_sol
+    except Exception:
+        pass
+    return None
+
+
+def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[Any]:
+    """Convert a single connected triangle mesh component into a closed valid OCCT TopoDS_Solid."""
     work = mesh.copy()
+    work.update_faces(work.nondegenerate_faces())
+    work.remove_unreferenced_vertices()
     work.merge_vertices()
+    if len(work.faces) < 4:
+        return None
+    hard_cap = max(12000, int(4.5 * max_tris))
     if len(work.faces) > max_tris:
-        try:
-            vs, fs = None, None
-            for agg_val in (5, 7, 8):
+        simplified_ok = False
+        best_cand: Optional[trimesh.Trimesh] = None
+        for tgt_n, agg_val in ((max_tris, 5), (max_tris, 7), (int(max_tris * 1.4), 8), (int(max_tris * 2.0), 9)):
+            try:
                 vs_c, fs_c = fast_simplification.simplify(
                     np.asarray(work.vertices, dtype=np.float64),
                     np.asarray(work.faces, dtype=np.int64),
-                    target_count=max_tris,
+                    target_count=int(tgt_n),
                     agg=agg_val,
                 )
-                vs, fs = vs_c, fs_c
-                if len(fs) <= int(2.2 * max_tris):
-                    break
-            cand = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
-            cand.merge_vertices()
-            trimesh.repair.fix_winding(cand)
-            man = to_manifold(cand)
-            if man is not None and man.volume() > 0:
-                comps = sorted(man.decompose(), key=lambda c: -c.volume())
-                work = from_manifold(comps[0])
-                work.merge_vertices()
-        except Exception:
-            pass
+                cand = trimesh.Trimesh(vertices=vs_c, faces=fs_c, process=False)
+                cand.update_faces(cand.nondegenerate_faces())
+                cand.remove_unreferenced_vertices()
+                cand.merge_vertices()
+                trimesh.repair.fix_winding(cand)
+                if 12 <= len(cand.faces) <= hard_cap and (best_cand is None or len(cand.faces) < len(best_cand.faces)):
+                    best_cand = cand
+                man = to_manifold(cand)
+                if man is not None and man.volume() > 0:
+                    comps = sorted(man.decompose(), key=lambda c: -c.volume())
+                    cand_m = from_manifold(comps[0])
+                    cand_m.merge_vertices()
+                    if len(cand_m.faces) <= hard_cap:
+                        work = cand_m
+                        simplified_ok = True
+                        break
+            except Exception:
+                continue
+        if (not simplified_ok) and best_cand is not None:
+            trimesh.repair.fill_holes(best_cand)
+            work = best_cand
 
+    # Iterative multi-pass decimation cascade so thin multi-ribbed shells always drop below hard_cap
+    over_hard_cap = len(work.faces) > hard_cap
+    if over_hard_cap:
+        cur = work.copy()
+        for pass_i in range(6):
+            if len(cur.faces) <= hard_cap:
+                break
+            cur_tgt = max(int(max_tris * 0.8), min(int(hard_cap * 0.75), int(len(cur.faces) * 0.45)))
+            agg_p = min(10, 8 + (pass_i // 2))
+            try:
+                vs_h, fs_h = fast_simplification.simplify(
+                    np.asarray(cur.vertices, dtype=np.float64),
+                    np.asarray(cur.faces, dtype=np.int64),
+                    target_count=int(cur_tgt),
+                    agg=int(agg_p),
+                )
+                cand_h = trimesh.Trimesh(vertices=vs_h, faces=fs_h, process=False)
+                cand_h.update_faces(cand_h.nondegenerate_faces())
+                cand_h.remove_unreferenced_vertices()
+                cand_h.merge_vertices()
+                if len(cand_h.faces) < 12 or len(cand_h.faces) >= len(cur.faces):
+                    break
+                cur = cand_h
+            except Exception:
+                break
+        if 12 <= len(cur.faces) <= hard_cap:
+            man_c = to_manifold(cur)
+            if man_c is not None and man_c.volume() > 1e-2:
+                comps_c = sorted([c for c in man_c.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+                if comps_c:
+                    work = from_manifold(comps_c[0])
+                    work.merge_vertices()
+                    over_hard_cap = len(work.faces) > hard_cap
+            else:
+                trimesh.repair.fix_winding(cur)
+                trimesh.repair.fill_holes(cur)
+                work = cur
+                over_hard_cap = len(work.faces) > hard_cap
+        else:
+            work = cur
+            over_hard_cap = True
+    else:
+        # Ensure clean closed manifold before Fast Path A
+        man_w = to_manifold(work)
+        if man_w is not None and man_w.volume() > 1e-2:
+            comps_w = sorted([c for c in man_w.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+            if comps_w:
+                work = from_manifold(comps_w[0])
+                work.merge_vertices()
+                over_hard_cap = len(work.faces) > hard_cap
+
+    # Fast Path A: Shared-topology closed shell -> validated TopoDS_Solid
+    if not over_hard_cap:
+        sol_a = _build_shared_topology_solid(work)
+        if sol_a is not None:
+            return sol_a
+
+    # High-face / failed Fast Path A VTK voxel proxy fallback (never run BRepBuilderAPI_Sewing on >3000 faces)
+    if over_hard_cap or len(work.faces) > 3000:
+        bmin, bmax = work.bounds
+        ext = np.maximum(bmax - bmin, 1e-6)
+        tgt_vox = min(max(int(max_tris), 1600), 2000)
+        for grid_n, dil_iters, agg_v in ((96, 1, 5), (76, 0, 7), (64, 1, 7)):
+            try:
+                pitch = float(np.max(ext) / float(grid_n))
+                if pitch <= 1e-5:
+                    continue
+                pad_mult = 3.0 if dil_iters > 0 else 2.0
+                origin = np.asarray(bmin, dtype=np.float64) - pad_mult * pitch
+                grid_max = np.asarray(bmax, dtype=np.float64) + pad_mult * pitch
+                shape = tuple(int(x) for x in (np.ceil((grid_max - origin) / pitch).astype(int) + 1))
+                occ = vtk_voxelize_solid(work, origin=origin, spacing=pitch, shape=shape)
+                if not np.any(occ):
+                    continue
+                if dil_iters > 0:
+                    occ = binary_dilation(occ, iterations=dil_iters)
+                vox_mesh = vtk_isosurface(occ.astype(np.float32), origin=origin, spacing=pitch, level=0.5)
+                mv_raw = to_manifold(vox_mesh)
+                if mv_raw is not None and mv_raw.volume() > 1e-2:
+                    mv_comps = sorted([c for c in mv_raw.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+                    vm_main = from_manifold(mv_comps[0]) if mv_comps else vox_mesh
+                else:
+                    vm_main = vox_mesh
+                if len(vm_main.faces) > tgt_vox:
+                    vs_v, fs_v = fast_simplification.simplify(
+                        np.asarray(vm_main.vertices, dtype=np.float64),
+                        np.asarray(vm_main.faces, dtype=np.int64),
+                        target_count=int(tgt_vox),
+                        agg=int(agg_v),
+                    )
+                    vm_main = trimesh.Trimesh(vertices=vs_v, faces=fs_v, process=False)
+                    vm_main.update_faces(vm_main.nondegenerate_faces())
+                    vm_main.remove_unreferenced_vertices()
+                    vm_main.merge_vertices()
+                    trimesh.repair.fix_winding(vm_main)
+                    trimesh.repair.fix_normals(vm_main)
+                man_v = to_manifold(vm_main)
+                if man_v is not None and man_v.volume() > 1e-2:
+                    comps_v = sorted([c for c in man_v.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+                    if comps_v:
+                        vox_proxy = from_manifold(comps_v[0])
+                        vox_proxy.merge_vertices()
+                        sol_v = _build_shared_topology_solid(vox_proxy)
+                        if sol_v is not None:
+                            return sol_v
+            except Exception:
+                continue
+        return None
+
+    # Path B: Tolerance sewing fallback strictly capped at <=3000 triangles
     verts = np.asarray(work.vertices, dtype=np.float64)
     faces = np.asarray(work.faces, dtype=np.int64)
-
-    # Fast Path A: Shared-topology closed shell (creates 1 TopoDS_Vertex per vertex and 1 shared TopoDS_Edge per edge)
-    if len(faces) >= 4:
-        try:
-            v_shapes = [BRepBuilderAPI_MakeVertex(gp_Pnt(float(p[0]), float(p[1]), float(p[2]))).Vertex() for p in verts]
-            edge_map: Dict[Tuple[int, int], Any] = {}
-
-            def _get_oriented_edge(ua: int, vb: int) -> Optional[Any]:
-                key = (ua, vb) if ua < vb else (vb, ua)
-                base_e = edge_map.get(key)
-                if base_e is None:
-                    if float(np.linalg.norm(verts[ua] - verts[vb])) < 1e-7:
-                        return None
-                    eb = BRepBuilderAPI_MakeEdge(v_shapes[key[0]], v_shapes[key[1]])
-                    if not eb.IsDone():
-                        return None
-                    base_e = eb.Edge()
-                    edge_map[key] = base_e
-                return base_e if ua < vb else TopoDS.Edge_s(base_e.Reversed())
-
-            builder = BRep_Builder()
-            shell = TopoDS_Shell()
-            builder.MakeShell(shell)
-            n_added = 0
-            n_valid_tris = 0
-            for tri in faces:
-                i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
-                if i0 == i1 or i1 == i2 or i2 == i0:
-                    continue
-                p0, p1, p2 = verts[i0], verts[i1], verts[i2]
-                if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
-                    continue
-                n_valid_tris += 1
-                e0 = _get_oriented_edge(i0, i1)
-                e1 = _get_oriented_edge(i1, i2)
-                e2 = _get_oriented_edge(i2, i0)
-                if e0 is None or e1 is None or e2 is None:
-                    continue
-                wb = BRepBuilderAPI_MakeWire(e0, e1, e2)
-                if not wb.IsDone():
-                    continue
-                fb = BRepBuilderAPI_MakeFace(wb.Wire(), True)
-                if fb.IsDone():
-                    builder.Add(shell, fb.Face())
-                    n_added += 1
-
-            if n_added >= int(0.95 * max(n_valid_tris, 1)) and BRep_Tool.IsClosed_s(shell):
-                shell.Closed(True)
-                sm = BRepBuilderAPI_MakeSolid(shell)
-                if sm.IsDone():
-                    sol = sm.Solid()
-                    BRepLib.BuildCurves3d_s(sol)
-                    BRepLib.SameParameter_s(sol, 1e-5, True)
-                    try:
-                        uni = ShapeUpgrade_UnifySameDomain(sol, True, True, False)
-                        uni.Build()
-                        u_sh = uni.Shape()
-                        ue = TopExp_Explorer(u_sh, TopAbs_SOLID)
-                        if ue.More():
-                            u_sol = TopoDS.Solid_s(ue.Current())
-                            if BRepCheck_Analyzer(u_sol).IsValid():
-                                return u_sol
-                    except Exception:
-                        pass
-                    return sol
-        except Exception:
-            pass
-
-    # Path B: Tolerance sewing fallback (handles slight edge gaps or decimation slivers)
-    sewed = None
     for sew_tol in (0.08, 0.20):
         sewer = BRepBuilderAPI_Sewing(sew_tol)
         for tri in faces:
@@ -1516,7 +1725,50 @@ def _mesh_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[
             sh_exp.Next()
         if best_sol is not None:
             return best_sol
-    return sewed
+    return None
+
+
+def _mesh_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[Any]:
+    """Convert a watertight Manifold triangle mesh (single or multi-body) into valid OCCT Solid/Compound."""
+    if len(mesh.faces) < 4:
+        return None
+    sig_parts: List[trimesh.Trimesh] = []
+    man_all = to_manifold(mesh)
+    if man_all is not None and man_all.volume() > 1e-1:
+        comps_m = sorted([c for c in man_all.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+        if comps_m:
+            sig_thresh = max(15.0, 0.025 * float(comps_m[0].volume()))
+            sig_m = [c for c in comps_m if float(c.volume()) >= sig_thresh] or [comps_m[0]]
+            sig_parts = [from_manifold(cm) for cm in sig_m]
+
+    if not sig_parts:
+        parts = [p for p in mesh.split(only_watertight=False) if len(p.faces) >= 12]
+        if len(parts) <= 1:
+            return _single_component_to_ocp_solid(mesh, max_tris=max_tris)
+        parts.sort(key=lambda p: -len(p.faces))
+        max_f = len(parts[0].faces)
+        sig_parts = [p for p in parts if len(p.faces) >= max(24, int(0.025 * max_f))] or [parts[0]]
+
+    if len(sig_parts) == 1:
+        return _single_component_to_ocp_solid(sig_parts[0], max_tris=max_tris)
+
+    tot_f = max(1, sum(len(p.faces) for p in sig_parts))
+    solids: List[Any] = []
+    for sp in sig_parts:
+        budget_i = max(350, int(round(max_tris * len(sp.faces) / tot_f)))
+        sol_i = _single_component_to_ocp_solid(sp, max_tris=budget_i)
+        if sol_i is not None:
+            solids.append(sol_i)
+    if not solids:
+        return None
+    if len(solids) == 1:
+        return solids[0]
+    builder = BRep_Builder()
+    comp = TopoDS_Compound()
+    builder.MakeCompound(comp)
+    for s in solids:
+        builder.Add(comp, s)
+    return comp
 
 
 def _aabbs_overlap(b0_min: np.ndarray, b0_max: np.ndarray, b1_min: np.ndarray, b1_max: np.ndarray, pad: float = 0.0) -> bool:
@@ -2236,23 +2488,74 @@ def design_and_verify_assembly(
     use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
 
     # Pass 1B: Geometric split fallback (single-mesh input or <2 valid native parts)
+    pending_edges: List[Dict[str, Any]] = []
     if not nodes:
-        base_man = to_manifold(mesh)
+        work_in = mesh
+        base_man = to_manifold(work_in)
         if base_man is None:
             raise ValueError("Input mesh must be a valid watertight manifold for assembly decomposition")
+        if len(work_in.faces) > 95_000:
+            try:
+                vs_a, fs_a = fast_simplification.simplify(
+                    np.asarray(work_in.vertices, dtype=np.float64),
+                    np.asarray(work_in.faces, dtype=np.int64),
+                    target_count=70_000,
+                    agg=6,
+                )
+                cand_a = trimesh.Trimesh(vertices=vs_a, faces=fs_a, process=False)
+                cand_a.update_faces(cand_a.nondegenerate_faces())
+                cand_a.remove_unreferenced_vertices()
+                cand_a.merge_vertices()
+                man_a = to_manifold(cand_a)
+                if man_a is not None and man_a.volume() > 0.90 * base_man.volume():
+                    base_man = man_a
+                    work_in = from_manifold(base_man)
+            except Exception:
+                pass
 
+        # Separate disconnected structural islands upfront so every part is single-component
+        init_comps = sorted([c for c in base_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+        if len(init_comps) > 1:
+            sig_thresh = max(15.0, 0.015 * float(init_comps[0].volume()))
+            sig_islands = [c for c in init_comps if float(c.volume()) >= sig_thresh][: max(1, int(max_parts))]
+        else:
+            sig_islands = init_comps if init_comps else [base_man]
+
+        primary_mesh = from_manifold(sig_islands[0])
         splits = plan_part_splits(
-            mesh,
+            primary_mesh,
             prim_model=prim_model,
             printer=printer,
             strategy=("functional" if strategy == "native_parts" else strategy),
             joint_type=joint_type,
-            max_parts=max_parts,
+            max_parts=max(1, int(max_parts) - len(sig_islands) + 1),
             enforce_build_volume=False,
             manual_splits=manual_splits,
             seam_mode=seam_mode,
+            will_enforce_build_volume=bool(enforce_build_volume),
         )
-        nodes = [_WorkNode(man=base_man, role="main_body", pref_down=np.array([0.0, 0.0, -1.0]), parent_idx=None, ins_axis=None)]
+        nodes = [
+            _WorkNode(
+                man=isl,
+                role=("main_body" if idx_i == 0 else f"island_{idx_i}"),
+                pref_down=np.array([0.0, 0.0, -1.0]),
+                parent_idx=None,
+                ins_axis=None,
+            )
+            for idx_i, isl in enumerate(sig_islands)
+        ]
+
+    def _manifold_min_dist(man_a: m3d.Manifold, man_b: m3d.Manifold) -> float:
+        va = np.asarray(man_a.to_mesh().vert_properties[:, :3], dtype=np.float64)
+        vb = np.asarray(man_b.to_mesh().vert_properties[:, :3], dtype=np.float64)
+        if len(va) == 0 or len(vb) == 0:
+            return 1e9
+        if len(va) > 2500:
+            va = va[np.linspace(0, len(va) - 1, 2500, dtype=int)]
+        if len(vb) > 2500:
+            vb = vb[np.linspace(0, len(vb) - 1, 2500, dtype=int)]
+        d_ab, _ = cKDTree(va).query(vb, k=1)
+        return float(np.percentile(d_ab, 5))
 
     def _apply_split_to_node(
         idx_n: int,
@@ -2276,12 +2579,46 @@ def design_and_verify_assembly(
         if not pos_list or not neg_list:
             return False
 
+        # Respect max_parts cap when multi-component cuts produce several children
+        if len(nodes) - 1 + len(pos_list) + len(neg_list) > max_parts:
+            return False
+
         if (not is_localized) and len(neg_list) >= 2 and len(pos_list) == 1:
             parent_man = pos_list[0]
             children = neg_list
             p_norm = -n
             child_pref_down = n
             parent_pref_down = None
+        elif (not is_localized) and len(neg_list) >= 2 and len(pos_list) >= 2:
+            # Multi-loop cut: keep largest half as primary parent and merge or attach remaining halves cleanly
+            all_p = [(pm, False) for pm in neg_list] + [(pm, True) for pm in pos_list]
+            neg_vol = sum(float(pm.volume()) for pm in neg_list)
+            pos_vol = sum(float(pm.volume()) for pm in pos_list)
+            if neg_vol >= pos_vol:
+                neg_sorted = sorted(neg_list, key=lambda c: -c.volume())
+                parent_man = neg_sorted[0]
+                children = pos_list
+                extra_roots = neg_sorted[1:]
+                p_norm = n
+                child_pref_down = -n
+            else:
+                pos_sorted = sorted(pos_list, key=lambda c: -c.volume())
+                parent_man = pos_sorted[0]
+                children = neg_list
+                extra_roots = pos_sorted[1:]
+                p_norm = -n
+                child_pref_down = n
+            parent_pref_down = None
+            for ex_m in extra_roots:
+                nodes.append(
+                    _WorkNode(
+                        man=ex_m,
+                        role=f"subpart_{tag}_peer",
+                        pref_down=node.pref_down,
+                        parent_idx=None,
+                        ins_axis=None,
+                    )
+                )
         else:
             parent_man = neg_list[0]
             children = pos_list
@@ -2290,8 +2627,6 @@ def design_and_verify_assembly(
             parent_pref_down = None
 
         p_offset = offset_in if np.allclose(p_norm, n) else -offset_in
-        updated_children: List[m3d.Manifold] = []
-        child_recs: List[JointRecord] = []
         loc_c = split_spec.local_center_world if (is_localized and split_spec is not None) else None
         loc_r = split_spec.local_radius_mm if (is_localized and split_spec is not None) else None
         is_curved_sp = bool(is_localized and split_spec is not None and split_spec.curved_valley and split_spec.valley_amplitude_mm > 0.1)
@@ -2300,23 +2635,6 @@ def design_and_verify_assembly(
         if is_curved_sp and split_spec is not None and split_spec.valley_harmonics:
             a0_shift = float(split_spec.valley_harmonics[0])
             p_offset = p_offset + (a0_shift if np.allclose(p_norm, n) else -a0_shift)
-        for c_sub in children:
-            parent_man, c_updated, jrec = synthesize_joint(
-                parent_man=parent_man,
-                child_man=c_sub,
-                plane_normal=p_norm,
-                plane_offset=p_offset,
-                joint_type=eff_jtype,
-                printer=printer,
-                joint_id=len(joints) + len(child_recs),
-                parent_part_id=idx_n,
-                child_part_id=-1,
-                seam_gap_mm=eff_gap,
-                local_center_world=loc_c,
-                local_radius_mm=loc_r,
-            )
-            updated_children.append(c_updated)
-            child_recs.append(jrec)
 
         nodes[idx_n] = _WorkNode(
             man=parent_man,
@@ -2326,10 +2644,8 @@ def design_and_verify_assembly(
             ins_axis=node.ins_axis,
         )
         new_child_ids: List[int] = []
-        for c_idx, (c_man, jr) in enumerate(zip(updated_children, child_recs)):
+        for c_idx, c_man in enumerate(children):
             new_id = len(nodes)
-            jr.child_part_id = new_id
-            joints.append(jr)
             new_child_ids.append(new_id)
             nodes.append(
                 _WorkNode(
@@ -2337,93 +2653,107 @@ def design_and_verify_assembly(
                     role=f"subpart_{tag}_{c_idx}",
                     pref_down=child_pref_down,
                     parent_idx=idx_n,
-                    ins_axis=jr.insertion_axis,
+                    ins_axis=p_norm.copy(),
                 )
             )
+            pending_edges.append(
+                {
+                    "parent_id": idx_n,
+                    "child_id": new_id,
+                    "p_norm": p_norm.copy(),
+                    "p_offset": float(p_offset),
+                    "eff_jtype": eff_jtype,
+                    "eff_gap": float(eff_gap),
+                    "loc_c": loc_c,
+                    "loc_r": loc_r,
+                }
+            )
 
-        # Keep existing upstream joints pointing at whichever half retained their physical anchor
-        parent_tree = cKDTree(np.asarray(parent_man.to_mesh().vert_properties[:, :3], dtype=np.float64)) if new_child_ids else None
-        child_trees = {cid: cKDTree(np.asarray(nodes[cid].man.to_mesh().vert_properties[:, :3], dtype=np.float64)) for cid in new_child_ids}
-        for old_j in joints[: len(joints) - len(child_recs)]:
-            if old_j.child_part_id == idx_n or old_j.parent_part_id == idx_n:
-                anc = np.asarray(old_j.anchor_centers_world[0], dtype=np.float64)
-                if is_localized and parent_tree is not None and child_trees:
-                    dp, _ = parent_tree.query(anc, k=1)
-                    best_cid = min(child_trees, key=lambda cid: float(child_trees[cid].query(anc, k=1)[0]))
-                    dc = float(child_trees[best_cid].query(anc, k=1)[0])
-                    if dc + 0.5 < float(dp):
-                        if old_j.child_part_id == idx_n:
-                            old_j.child_part_id = best_cid
-                        if old_j.parent_part_id == idx_n:
-                            old_j.parent_part_id = best_cid
-                else:
-                    kept_on_parent = (np.dot(anc, p_norm) < p_offset)
-                    if not kept_on_parent and new_child_ids:
-                        best_cid = new_child_ids[0]
-                        best_d = 1e12
-                        for cid in new_child_ids:
-                            b0, b1 = nodes[cid].man.bounding_box()[:3], nodes[cid].man.bounding_box()[3:]
-                            cen = 0.5 * (np.asarray(b0) + np.asarray(b1))
-                            d = float(np.linalg.norm(anc - cen))
-                            if d < best_d:
-                                best_d = d
-                                best_cid = cid
-                        if old_j.child_part_id == idx_n:
-                            old_j.child_part_id = best_cid
-                        if old_j.parent_part_id == idx_n:
-                            old_j.parent_part_id = best_cid
+        # Re-route any pre-existing deferred tree edges incident on idx_n to whichever split piece still touches the mate
+        cand_holders = [idx_n] + new_child_ids
+        for pe in pending_edges[: len(pending_edges) - len(new_child_ids)]:
+            if pe["parent_id"] == idx_n:
+                other_m = nodes[pe["child_id"]].man
+                best_h = min(cand_holders, key=lambda hid: _manifold_min_dist(nodes[hid].man, other_m))
+                pe["parent_id"] = best_h
+                nodes[pe["child_id"]].parent_idx = best_h
+            elif pe["child_id"] == idx_n:
+                other_m = nodes[pe["parent_id"]].man
+                best_h = min(cand_holders, key=lambda hid: _manifold_min_dist(nodes[hid].man, other_m))
+                if best_h != idx_n:
+                    # The child piece best_h inherited the upstream parent contact; flip the new internal edge so idx_n attaches to best_h!
+                    pe["child_id"] = best_h
+                    nodes[best_h].parent_idx = pe["parent_id"]
+                    nodes[best_h].ins_axis = pe["p_norm"].copy()
+                    for new_pe in pending_edges[len(pending_edges) - len(new_child_ids) :]:
+                        if new_pe["parent_id"] == idx_n and new_pe["child_id"] == best_h:
+                            new_pe["parent_id"] = best_h
+                            new_pe["child_id"] = idx_n
+                            new_pe["p_norm"] = -new_pe["p_norm"]
+                            new_pe["p_offset"] = -new_pe["p_offset"]
+                            nodes[idx_n].parent_idx = best_h
+                            nodes[idx_n].ins_axis = new_pe["p_norm"].copy()
+                            break
         return True
 
     for sp_idx, sp in enumerate(splits if assembly_mode == "geometric_split" else []):
-        for idx_n in range(len(nodes)):
+        if _apply_split_to_node(0, sp.normal, sp.offset, sp.joint_type, f"func_{sp_idx}", split_spec=sp):
+            continue
+        for idx_n in range(1, len(nodes)):
             if _apply_split_to_node(idx_n, sp.normal, sp.offset, sp.joint_type, f"func_{sp_idx}", split_spec=sp):
                 break
 
-    # Pass 2: targeted recursive build-volume split directly on overflowing nodes (localized branches first)
-    if enforce_build_volume:
+    # Pass 2: targeted recursive build-volume split directly on overflowing nodes (span-reducing branches first)
+    if enforce_build_volume and assembly_mode == "geometric_split":
         bed_lim_z = printer.usable_z_mm - 4.0
-        for bv_step in range(max_parts):
+        for bv_step in range(max_parts * 2):
             if len(nodes) >= max_parts:
                 break
             bad_cands: List[Tuple[int, float, int]] = []
             for idx_n, nd in enumerate(nodes):
                 m_nd = from_manifold(nd.man)
                 _, _, o_aud = optimize_print_orientation(m_nd, printer, preferred_down_normal=nd.pref_down)
-                if not o_aud.get("fits_bed", True):
+                pin_Allowance = 14.0 if nd.parent_idx is not None else 0.0
+                ext_pr = o_aud.get("extents_mm", list(m_nd.extents))
+                bed_xy_lim_p = min(printer.bed_x_mm, printer.bed_y_mm) - 4.0
+                will_overflow_with_pin = (
+                    (not o_aud.get("fits_bed", True))
+                    or (float(max(ext_pr)) + pin_Allowance > max(bed_xy_lim_p, float(bed_lim_z)))
+                )
+                if will_overflow_with_pin:
                     ext_w = np.asarray(m_nd.extents, dtype=np.float64)
-                    ax_i = 2 if (ext_w[2] > bed_lim_z and ext_w[2] >= max(ext_w[0], ext_w[1]) * 0.85) else int(np.argmax(ext_w))
+                    ax_i = 2 if (ext_w[2] + pin_Allowance > bed_lim_z and ext_w[2] >= max(ext_w[0], ext_w[1]) * 0.85) else int(np.argmax(ext_w))
                     bad_cands.append((idx_n, float(nd.man.volume()), ax_i))
             if not bad_cands:
                 break
-            idx_b, _, ax_i = max(bad_cands, key=lambda t: t[1])
-            t_mesh = from_manifold(nodes[idx_b].man)
-            loc_cands = detect_localized_branch_splits(t_mesh, max_branches=4, joint_type=joint_type, curved_valley=use_curved_v)
-            applied_loc = False
-            for loc_sp in loc_cands:
-                if _apply_split_to_node(idx_b, loc_sp.normal, loc_sp.offset, loc_sp.joint_type, f"br{bv_step}", split_spec=loc_sp):
-                    applied_loc = True
-                    break
-            if applied_loc:
-                continue
+            idx_b, t_vol_b, ax_i = max(bad_cands, key=lambda t: t[1])
+            t_man_b = nodes[idx_b].man
+            t_mesh = from_manifold(t_man_b)
             tb0, tb1 = t_mesh.bounds
             span = float(tb1[ax_i] - tb0[ax_i])
+            loc_cands = detect_localized_branch_splits(t_mesh, max_branches=3, joint_type=joint_type, curved_valley=use_curved_v)
+            applied_loc = False
+            for loc_sp in loc_cands:
+                p_chk, n_chk = split_solid_localized(t_man_b, loc_sp)
+                if p_chk and n_chk:
+                    vp = sum(float(x.volume()) for x in p_chk)
+                    vn = sum(float(x.volume()) for x in n_chk)
+                    new_span = max(float(x.bounding_box()[3 + ax_i] - x.bounding_box()[ax_i]) for x in (p_chk + n_chk))
+                    if min(vp, vn) >= 0.04 * max(t_vol_b, 1e-6) and new_span <= 0.88 * span:
+                        if _apply_split_to_node(idx_b, loc_sp.normal, loc_sp.offset, loc_sp.joint_type, f"br{bv_step}", split_spec=loc_sp):
+                            applied_loc = True
+                            break
+            if applied_loc:
+                continue
             if span < 35.0:
                 break
             norm = np.zeros(3, dtype=np.float64)
             norm[ax_i] = 1.0
             u_t, v_t, n_t = _orthonormal_frame(norm)
-            used_coords = [
-                float(anc[ax_i])
-                for j in joints
-                if j.parent_part_id == idx_b or j.child_part_id == idx_b
-                for anc in j.anchor_centers_world
-            ]
             best_off = 0.5 * float(tb0[ax_i] + tb1[ax_i])
             best_area = -1.0
             for frac in (0.38, 0.44, 0.50, 0.56, 0.62):
                 off_c = float(tb0[ax_i] + frac * span)
-                if any(abs(off_c - uc) < 10.0 for uc in used_coords):
-                    continue
                 pls = _slice_polys_2d(t_mesh, off_c * n_t, u_t, v_t, n_t)
                 ar = sum(g.area for g in pls)
                 if ar > best_area:
@@ -2431,6 +2761,94 @@ def design_and_verify_assembly(
                     best_off = off_c
             if not _apply_split_to_node(idx_b, norm, best_off, joint_type, f"bv{bv_step}"):
                 break
+
+    # Pass 2.5: Synthesize mechanical joints once across the finalized arborescence of clean un-pinned leaf parts
+    if assembly_mode == "geometric_split" and pending_edges:
+        def _third_party_collision(p_m: m3d.Manifold, c_m: m3d.Manifold, p_idx: int, c_idx: int) -> float:
+            pb = p_m.bounding_box()
+            cb = c_m.bounding_box()
+            pb0, pb1 = np.asarray(pb[:3], dtype=np.float64), np.asarray(pb[3:], dtype=np.float64)
+            cb0, cb1 = np.asarray(cb[:3], dtype=np.float64), np.asarray(cb[3:], dtype=np.float64)
+            max_3rd = 0.0
+            for k_idx, nd_k in enumerate(nodes):
+                if k_idx == p_idx or k_idx == c_idx:
+                    continue
+                kb = nd_k.man.bounding_box()
+                kb0, kb1 = np.asarray(kb[:3], dtype=np.float64), np.asarray(kb[3:], dtype=np.float64)
+                if _aabbs_overlap(pb0, pb1, kb0, kb1, pad=0.2):
+                    max_3rd = max(max_3rd, float((p_m ^ nd_k.man).volume()))
+                if _aabbs_overlap(cb0, cb1, kb0, kb1, pad=0.2):
+                    max_3rd = max(max_3rd, float((c_m ^ nd_k.man).volume()))
+                if max_3rd >= 0.05:
+                    break
+            return max_3rd
+
+        for pe in pending_edges:
+            p_id = int(pe["parent_id"])
+            c_id = int(pe["child_id"])
+            p_orig = nodes[p_id].man
+            c_orig = nodes[c_id].man
+            j_try_order = [pe["eff_jtype"]]
+            if pe["eff_jtype"] in ("auto", "dowel_keyed") and "rabbet_lip" not in j_try_order:
+                j_try_order.append("rabbet_lip")
+
+            committed = False
+            last_jrec: Optional[JointRecord] = None
+            for jt_cand in j_try_order:
+                p_cand, c_cand, jrec = synthesize_joint(
+                    parent_man=p_orig,
+                    child_man=c_orig,
+                    plane_normal=pe["p_norm"],
+                    plane_offset=pe["p_offset"],
+                    joint_type=jt_cand,
+                    printer=printer,
+                    joint_id=len(joints),
+                    parent_part_id=p_id,
+                    child_part_id=c_id,
+                    seam_gap_mm=pe["eff_gap"],
+                    local_center_world=pe["loc_c"],
+                    local_radius_mm=pe["loc_r"],
+                )
+                last_jrec = jrec
+                post_ov = float((p_cand ^ c_cand).volume())
+                ok_single = len(p_cand.decompose()) == 1 and len(c_cand.decompose()) == 1
+                ok_vol = p_cand.volume() >= 0.85 * p_orig.volume() and c_cand.volume() >= 0.85 * c_orig.volume()
+                if post_ov < 0.05 and jrec.sweep_pass and ok_single and ok_vol:
+                    third_ov = _third_party_collision(p_cand, c_cand, p_id, c_id)
+                    if third_ov < 0.05:
+                        nodes[p_id].man = p_cand
+                        nodes[c_id].man = c_cand
+                        nodes[c_id].parent_idx = p_id
+                        nodes[c_id].ins_axis = jrec.insertion_axis
+                        joints.append(jrec)
+                        committed = True
+                        break
+
+            if not committed:
+                c_b0, c_b1 = c_orig.bounding_box()[:3], c_orig.bounding_box()[3:]
+                c_cen = (0.5 * (np.asarray(c_b0) + np.asarray(c_b1))).tolist()
+                sec_c = (last_jrec.section_center_world if last_jrec is not None else None) or c_cen
+                nodes[c_id].parent_idx = p_id
+                nodes[c_id].ins_axis = pe["p_norm"]
+                joints.append(
+                    JointRecord(
+                        joint_id=len(joints),
+                        parent_part_id=p_id,
+                        child_part_id=c_id,
+                        joint_type="flush_seam",
+                        plane_normal=pe["p_norm"],
+                        plane_offset=float(pe["p_offset"]),
+                        insertion_axis=pe["p_norm"],
+                        insertion_depth_mm=0.0,
+                        xy_clearance_mm=printer.xy_clearance_mm,
+                        z_clearance_mm=printer.z_clearance_mm,
+                        anchor_centers_world=[sec_c],
+                        section_center_world=sec_c,
+                        hardware_notes="Clean flush mate fallback (zero-collision & zero-deadlock guard)",
+                        sweep_max_overlap_mm3=0.0,
+                        sweep_pass=True,
+                    )
+                )
 
     # Build AssemblyPart objects with optimal print-bed orientation
     parts_dir = out_dir / "parts"
@@ -2513,21 +2931,25 @@ def design_and_verify_assembly(
             if sol is not None:
                 c = PART_PALETTE_RGBA[idx % len(PART_PALETTE_RGBA)]
                 asm.add(cq.Shape(sol), name=p.name, color=cq.Color(c[0], c[1], c[2], 1.0))
-        asm.export(str(step_path), exportType="STEP")
-        files["step"] = str(step_path)
+        if len(asm.children) > 0:
+            asm.export(str(step_path), exportType="STEP")
+            files["step"] = str(step_path)
 
-        # Round-trip STEP audit
-        reader = STEPControl_Reader()
-        if reader.ReadFile(str(step_path)) == 1:
-            reader.TransferRoots()
-            sh = reader.OneShape()
-            verif.step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
-            s_cnt = 0
-            e = TopExp_Explorer(sh, TopAbs_SOLID)
-            while e.More():
-                s_cnt += 1
-                e.Next()
-            verif.step_solids = s_cnt
+            # Round-trip STEP audit
+            reader = STEPControl_Reader()
+            if reader.ReadFile(str(step_path)) == 1:
+                reader.TransferRoots()
+                sh = reader.OneShape()
+                verif.step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
+                s_cnt = 0
+                e = TopExp_Explorer(sh, TopAbs_SOLID)
+                while e.More():
+                    s_cnt += 1
+                    e.Next()
+                verif.step_solids = s_cnt
+        else:
+            verif.step_valid = False
+            verif.step_solids = 0
 
     # Tolerance Coupon matching primary joint
     if generate_coupon and joints:

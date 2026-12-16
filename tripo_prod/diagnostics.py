@@ -222,7 +222,11 @@ def build_distance_proxy(mesh: trimesh.Trimesh, max_exact_faces: int = 35000) ->
             agg=5,
         )
         if len(fs) >= 12:
-            return trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            m_px = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            m_px.update_faces(m_px.nondegenerate_faces())
+            m_px.remove_unreferenced_vertices()
+            if len(m_px.faces) >= 12:
+                return m_px
     except Exception:
         pass
     return mesh

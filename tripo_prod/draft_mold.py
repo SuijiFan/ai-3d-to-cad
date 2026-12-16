@@ -13,6 +13,7 @@ from scipy.ndimage import distance_transform_edt
 from scipy.spatial import cKDTree
 import trimesh
 
+from .diagnostics import bounded_closest_distances, build_distance_proxy
 from .preprocess import from_manifold, to_manifold, vtk_isosurface
 
 if TYPE_CHECKING:
@@ -118,6 +119,7 @@ def _plan_side_sliders(
     undercut_mask: np.ndarray,
     pull_axis: np.ndarray,
     min_cluster_area_mm2: float = 4.0,
+    ray_mesh: Optional[trimesh.Trimesh] = None,
 ) -> List[SliderPlan]:
     """Cluster contiguous undercut faces, filter micro-noise, and merge co-directional physical slider/lifter actions."""
     uc_indices = np.flatnonzero(undercut_mask)
@@ -153,10 +155,16 @@ def _plan_side_sliders(
     fc = np.asarray(mesh.triangles_center, dtype=np.float64)
     fn = np.asarray(mesh.face_normals, dtype=np.float64)
     fa = np.asarray(mesh.area_faces, dtype=np.float64)
+    tot_area = max(float(np.sum(fa)), 1e-12)
     bmin, bmax = mesh.bounds
     center_w = 0.5 * (bmin + bmax)
     diag = max(float(np.linalg.norm(mesh.extents)), 1.0)
     eps = max(0.05, 0.0005 * diag)
+    rmesh = ray_mesh if ray_mesh is not None else build_distance_proxy(mesh, max_exact_faces=12000)
+    eff_min_area = max(
+        float(min_cluster_area_mm2),
+        0.0015 * tot_area if tot_area > 10000.0 else float(min_cluster_area_mm2),
+    )
 
     # Candidate horizontal axes orthogonal to pull axis
     ref = np.array([1.0, 0.0, 0.0]) if abs(pull_axis[0]) < 0.85 else np.array([0.0, 1.0, 0.0])
@@ -183,7 +191,7 @@ def _plan_side_sliders(
         best_escape = 0.0
         for d in cands:
             try:
-                hits = mesh.ray.intersects_any(
+                hits = rmesh.ray.intersects_any(
                     ray_origins=pts,
                     ray_directions=np.tile(d, (len(pts), 1)),
                 )
@@ -214,14 +222,16 @@ def _plan_side_sliders(
 
     # Step 1: Filter micro-staircase / sub-threshold noise clusters
     prelim: List[Dict[str, Any]] = []
+    step_area_cap = max(25.0, 0.003 * tot_area if tot_area > 10000.0 else 20.0)
+    step_span_cap = 0.85 if tot_area > 10000.0 else 0.35
     for comp in clusters:
         c_idx = np.asarray(comp, dtype=np.int64)
         c_area = float(np.sum(fa[c_idx]))
-        if c_area < min_cluster_area_mm2 or len(c_idx) < 4:
+        if c_area < eff_min_area or len(c_idx) < 4:
             continue
         best_dir, mech, span_along, stroke, proj_area, centroid, c_bmin, c_bmax = _eval_cluster_metrics(c_idx)
-        # Filter voxel/facet micro-steps narrower than 0.35 mm along pull direction
-        if span_along < 0.35 and c_area < 20.0:
+        # Filter voxel/facet micro-steps along pull direction
+        if span_along < step_span_cap and c_area < step_area_cap:
             continue
         prelim.append(
             {
@@ -239,8 +249,8 @@ def _plan_side_sliders(
 
     # Step 2: Spatial + pull-direction secondary aggregation so fragmented islands merge into physical actions
     n_p = len(prelim)
-    cos_thresh = float(np.cos(np.radians(25.0)))
-    gap_thresh = float(np.clip(0.12 * diag, 12.0, 22.0))
+    cos_thresh = float(np.cos(np.radians(35.0 if tot_area > 10000.0 else 25.0)))
+    gap_thresh = float(np.clip(0.18 * diag, 14.0, 36.0) if tot_area > 10000.0 else np.clip(0.12 * diag, 12.0, 22.0))
     merge_adj: Dict[int, List[int]] = {i: [] for i in range(n_p)}
     for i in range(n_p):
         bi0, bi1 = prelim[i]["bmin"], prelim[i]["bmax"]
@@ -319,12 +329,13 @@ def analyze_draft_and_undercuts(
 
     diag = max(float(np.linalg.norm(mesh.extents)), 1.0)
     eps = max(0.03, 0.0003 * diag)
+    rmesh = build_distance_proxy(mesh, max_exact_faces=12000)
 
     if len(pos_idx) > 0:
         try:
             origins_p = fc[pos_idx] + eps * fn[pos_idx]
             dirs_p = np.tile(p, (len(pos_idx), 1))
-            hits_p = mesh.ray.intersects_any(ray_origins=origins_p, ray_directions=dirs_p)
+            hits_p = rmesh.ray.intersects_any(ray_origins=origins_p, ray_directions=dirs_p)
             classes[pos_idx] = np.where(hits_p, 3, 0)
         except Exception:
             classes[pos_idx] = 0
@@ -333,7 +344,7 @@ def analyze_draft_and_undercuts(
         try:
             origins_n = fc[neg_idx] + eps * fn[neg_idx]
             dirs_n = np.tile(-p, (len(neg_idx), 1))
-            hits_n = mesh.ray.intersects_any(ray_origins=origins_n, ray_directions=dirs_n)
+            hits_n = rmesh.ray.intersects_any(ray_origins=origins_n, ray_directions=dirs_n)
             classes[neg_idx] = np.where(hits_n, 3, 1)
         except Exception:
             classes[neg_idx] = 1
@@ -343,7 +354,7 @@ def analyze_draft_and_undercuts(
     zd_pct = float(100.0 * np.sum(fa[classes == 2]) / tot_area)
     uc_pct = float(100.0 * np.sum(fa[classes == 3]) / tot_area)
 
-    sliders = _plan_side_sliders(mesh, classes == 3, p, min_cluster_area_mm2=6.0)
+    sliders = _plan_side_sliders(mesh, classes == 3, p, min_cluster_area_mm2=6.0, ray_mesh=rmesh)
     moldable = bool(zd_pct < 3.5 and uc_pct < 0.8 and len(sliders) == 0)
 
     return DraftAudit(
@@ -706,6 +717,7 @@ def reconstruct_drafted_solid(
     is_eye = bool(np.allclose(T_to, np.eye(4)))
 
     work_mesh = mesh if is_eye else mesh.copy().apply_transform(T_to)
+    ray_work = build_distance_proxy(work_mesh, max_exact_faces=14000)
 
     bmin, bmax = work_mesh.bounds
     ext = np.maximum(work_mesh.extents, 1e-6)
@@ -721,7 +733,7 @@ def reconstruct_drafted_solid(
     hit_cols = 0
     multi_bridge_cols = 0
     try:
-        locs_p, idx_p, _ = work_mesh.ray.intersects_location(
+        locs_p, idx_p, _ = ray_work.ray.intersects_location(
             ray_origins=probe_origins,
             ray_directions=probe_dirs,
             multiple_hits=True,
@@ -773,7 +785,7 @@ def reconstruct_drafted_solid(
     bridge_gaps: List[Tuple[int, int, float, float]] = []
     min_arch_gap_fine = max(15.0, 0.25 * float(ext[2]))
     try:
-        locs, idx_ray, _ = work_mesh.ray.intersects_location(
+        locs, idx_ray, _ = ray_work.ray.intersects_location(
             ray_origins=origins,
             ray_directions=dirs,
             multiple_hits=True,
@@ -887,7 +899,12 @@ def reconstruct_drafted_solid(
     man = to_manifold(rec)
     if man is not None and man.volume() > 0:
         comps = sorted(man.decompose(), key=lambda c: -c.volume())
-        rec = from_manifold(comps[0])
+        if comps:
+            sig_min = max(20.0, 0.025 * float(comps[0].volume()))
+            kept_c = [c for c in comps if float(c.volume()) >= sig_min]
+            if not kept_c:
+                kept_c = [comps[0]]
+            rec = from_manifold(kept_c[0] if len(kept_c) == 1 else m3d.Manifold.compose(kept_c))
 
     # Snap min Z to exact ground plane z_min of local mesh, then rotate back if custom pull_axis
     z_shift = float(bmin[2]) - float(rec.bounds[0, 2])
@@ -915,11 +932,7 @@ def reconstruct_drafted_solid(
 
     # Measure surface deviation & post-reconstruction draft improvement
     pts_s, _ = trimesh.sample.sample_surface(mesh, min(2000, max(500, len(mesh.faces))), seed=7)
-    try:
-        _, dists, _ = trimesh.proximity.closest_point(rec, pts_s)
-    except Exception:
-        tree = cKDTree(rec.vertices)
-        dists, _ = tree.query(pts_s)
+    dists = bounded_closest_distances(rec, pts_s, max_exact_faces=12000)
 
     post_audit = analyze_draft_and_undercuts(rec, pull_axis=pull_axis, min_draft_deg=audit_draft_deg)
 

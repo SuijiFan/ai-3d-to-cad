@@ -201,13 +201,21 @@ def optimize_print_orientation(
 
         # Composite DFM + printer cost + Z-layer tensile/bending fracture guard
         pref_bonus = 0.0
-        if pref_norm is not None and float(np.dot(down_vec, pref_norm)) > 0.985 and bed_area >= 35.0:
+        if fits_bed and pref_norm is not None and float(np.dot(down_vec, pref_norm)) > 0.985 and bed_area >= 35.0:
             pref_bonus = -50000.0
         norm_sup = (sup_proxy / max(total_area * diag, 1e-6)) * 3200.0
         contact_bonus = min(bed_area / total_area, 0.28) * 3800.0
         height_pen = (float(ext[2]) / diag) * 1600.0
         stab_pen = 0.0 if is_stable else 450.0
-        fit_pen = 0.0 if fits_bed else 1e7
+        if fits_bed:
+            fit_pen = 0.0
+        else:
+            ov_xy_a = max(0.0, float(ext[0]) - bed_x_lim) + max(0.0, float(ext[1]) - bed_y_lim)
+            ov_xy_b = max(0.0, float(ext[1]) - bed_x_lim) + max(0.0, float(ext[0]) - bed_y_lim)
+            ov_xy = min(ov_xy_a, ov_xy_b)
+            ov_z = max(0.0, float(ext[2]) - bed_z_lim)
+            # Strongly penalize Z-height overflow over XY overflow when oversized parts must lay flat
+            fit_pen = 1e7 + ov_z * 420.0 + ov_xy * 110.0
 
         # Measure Z slenderness and thinnest interior Z-band neck (to penalize vertical brittle Z-layer fracture)
         slenderness_z = float(ext[2]) / max(min(float(ext[0]), float(ext[1])), 1e-3)
@@ -226,8 +234,8 @@ def optimize_print_orientation(
 
         z_fracture_pen = 0.0
         if pref_bonus == 0.0:
-            if slenderness_z > 2.5:
-                z_fracture_pen += (slenderness_z - 2.3) * 1600.0
+            if slenderness_z > 2.2:
+                z_fracture_pen += (slenderness_z - 2.0) * 2400.0
             neck_thresh = max(6.5, 4.5 * printer.min_wall_mm)
             if float(ext[2]) >= 45.0 and min_band_neck < neck_thresh:
                 z_fracture_pen += 2400.0 * (1.0 - min_band_neck / neck_thresh) + 900.0
@@ -698,7 +706,7 @@ def optimize_for_3d_printing(
     # 2. Optional constant-wall shelling (including single deduplicated paired drain+vent punch) & DFM audit
     work_mesh, eng_meta = condition_for_manufacturing(oriented, cfg, work_dir=out_dir)
     drain_meta: Dict[str, Any] = eng_meta.get("shell", {}).get("drain_holes", {"holes_added": 0})
-    dfm_final = audit_dfm(work_mesh, cfg)
+    dfm_final = eng_meta.get("dfm") or audit_dfm(work_mesh, cfg)
 
     pre_struct = audit_structural_printability(
         work_mesh,

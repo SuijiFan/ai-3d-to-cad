@@ -6,15 +6,19 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import fast_simplification
 import manifold3d as m3d
 import numpy as np
-from scipy.ndimage import distance_transform_edt, gaussian_filter, label, maximum_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, label, maximum_filter, zoom
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from shapely.geometry import MultiPoint, Point
 import trimesh
 
 from .blender_backend import run_blender_sdf_shell
 from .config import OptimizationConfig
-from .preprocess import from_manifold, to_manifold, vtk_isosurface
+from .diagnostics import build_distance_proxy
+from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
 
 
 def punch_paired_drain_and_vent_holes(
@@ -37,13 +41,21 @@ def punch_paired_drain_and_vent_holes(
     vent_xy = (cx, cy + 0.22 * float(ext[1]))
     vent_z = float(bmax[2]) - float(wall_mm) * 0.5
     try:
-        locs, _, _ = mesh.ray.intersects_location(
-            ray_origins=np.array([[vent_xy[0], vent_xy[1], float(bmax[2]) + 10.0]]),
-            ray_directions=np.array([[0.0, 0.0, -1.0]]),
-            multiple_hits=False,
+        v_arr = np.asarray(mesh.vertices, dtype=np.float64)
+        near_m = (np.abs(v_arr[:, 0] - vent_xy[0]) <= max(r * 2.5, 4.0)) & (
+            np.abs(v_arr[:, 1] - vent_xy[1]) <= max(r * 2.5, 4.0)
         )
-        if len(locs) > 0:
-            vent_z = float(locs[0][2]) - float(wall_mm) * 0.5
+        if np.any(near_m):
+            vent_z = float(np.max(v_arr[near_m, 2])) - float(wall_mm) * 0.5
+        else:
+            ray_p = build_distance_proxy(mesh, max_exact_faces=12000)
+            locs, _, _ = ray_p.ray.intersects_location(
+                ray_origins=np.array([[vent_xy[0], vent_xy[1], float(bmax[2]) + 10.0]]),
+                ray_directions=np.array([[0.0, 0.0, -1.0]]),
+                multiple_hits=False,
+            )
+            if len(locs) > 0:
+                vent_z = float(locs[0][2]) - float(wall_mm) * 0.5
     except Exception:
         pass
     vent_cyl = m3d.Manifold.cylinder(depth, r * 0.85, r * 0.85, 32, True).translate([vent_xy[0], vent_xy[1], vent_z])
@@ -87,6 +99,16 @@ def prune_trapped_internal_cavities(
         if cvol <= 1e-4:
             continue
         cm = from_manifold(comp)
+        # Fast O(F) vertex-connectivity pre-check avoids 45s trimesh.split() face-adjacency graph on 500k+ Gyroid shells
+        if len(cm.faces) > 80_000 and len(cm.vertices) > 0:
+            f_c = np.asarray(cm.faces, dtype=np.int32)
+            rows = np.concatenate([f_c[:, 0], f_c[:, 1], f_c[:, 2]])
+            cols = np.concatenate([f_c[:, 1], f_c[:, 2], f_c[:, 0]])
+            adj_v = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(len(cm.vertices), len(cm.vertices)))
+            n_vcomp, _ = connected_components(adj_v, directed=False)
+            if n_vcomp <= 1:
+                solids_out.append(comp)
+                continue
         shells = cm.split(only_watertight=False)
         if len(shells) <= 1:
             solids_out.append(comp)
@@ -115,9 +137,7 @@ def prune_trapped_internal_cavities(
             "watertight": bool(mesh.is_watertight),
         }
 
-    merged = solids_out[0]
-    for s in solids_out[1:]:
-        merged = merged + s
+    merged = solids_out[0] if len(solids_out) == 1 else m3d.Manifold.compose(solids_out)
     out_mesh = from_manifold(merged)
     return out_mesh, {
         "trapped_cavities_pruned": int(pruned_count),
@@ -147,20 +167,31 @@ def _python_sdf_shell_fallback(
     if lat_mode == "gyroid":
         voxel_mm = min(float(voxel_mm), max(0.32, 0.42 * float(gyroid_wall_mm)))
     shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
-    if np.prod(shape) > 320**3:
-        scale_up = float((np.prod(shape) / (290**3)) ** (1.0 / 3.0))
+    max_voxels = 230**3 if lat_mode == "gyroid" else 320**3
+    target_voxels = 205**3 if lat_mode == "gyroid" else 290**3
+    if np.prod(shape) > max_voxels:
+        scale_up = float((np.prod(shape) / target_voxels) ** (1.0 / 3.0))
         voxel_mm *= scale_up
         shape = np.ceil((grid_max - grid_min) / voxel_mm).astype(int) + 1
 
-    vox = mesh.voxelized(pitch=voxel_mm).fill()
-    occ = np.zeros(shape, dtype=bool)
-    origin_idx = np.round((vox.translation - grid_min) / voxel_mm).astype(int)
-    vx = vox.matrix
-    x0, y0, z0 = origin_idx
-    x1, y1, z1 = min(shape[0], x0 + vx.shape[0]), min(shape[1], y0 + vx.shape[1]), min(shape[2], z0 + vx.shape[2])
-    occ[max(0, x0) : x1, max(0, y0) : y1, max(0, z0) : z1] = vx[
-        max(0, -x0) : (x1 - x0), max(0, -y0) : (y1 - y0), max(0, -z0) : (z1 - z0)
-    ]
+    mesh_vox = mesh
+    if len(mesh.faces) > 80_000:
+        try:
+            vs_v, fs_v = fast_simplification.simplify(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+                target_count=65_000,
+                agg=5,
+            )
+            cand_v = trimesh.Trimesh(vertices=vs_v, faces=fs_v, process=False)
+            cand_v.update_faces(cand_v.nondegenerate_faces())
+            cand_v.remove_unreferenced_vertices()
+            if len(cand_v.faces) >= 100:
+                mesh_vox = cand_v
+        except Exception:
+            mesh_vox = mesh
+
+    occ = vtk_voxelize_solid(mesh_vox, origin=grid_min, spacing=voxel_mm, shape=tuple(int(s) for s in shape))
 
     dist_in = (distance_transform_edt(occ) * voxel_mm).astype(np.float32)
     max_dist = float(np.max(dist_in))
@@ -177,7 +208,18 @@ def _python_sdf_shell_fallback(
         w_min = max(1.2, 0.72 * float(wall_mm))
         w_max = max(w_min + 0.2, 1.45 * float(wall_mm))
         r_win = max(3, min(15, int(round(2.0 * float(wall_mm) / max(float(voxel_mm), 1e-3)))))
-        loc_thick = gaussian_filter(maximum_filter(dist_in, size=r_win), sigma=1.4)
+        d_half = dist_in[::2, ::2, ::2]
+        r_half = max(2, min(8, (r_win + 1) // 2))
+        loc_half = gaussian_filter(maximum_filter(d_half, size=r_half), sigma=0.9)
+        loc_thick = zoom(
+            loc_half,
+            (
+                dist_in.shape[0] / max(loc_half.shape[0], 1),
+                dist_in.shape[1] / max(loc_half.shape[1], 1),
+                dist_in.shape[2] / max(loc_half.shape[2], 1),
+            ),
+            order=1,
+        ).astype(np.float32)
         alpha_w = np.clip((loc_thick - 1.5 * float(wall_mm)) / max(2.8 * float(wall_mm), 1e-3), 0.0, 1.0)
         w_field = (w_min + (w_max - w_min) * alpha_w).astype(np.float32)
         phi_cav = (dist_in - w_field).astype(np.float32)
@@ -244,7 +286,42 @@ def _python_sdf_shell_fallback(
     if len(inner_mesh.faces) == 0:
         return (mesh, s_meta) if return_meta else mesh
 
-    man_outer = to_manifold(mesh)
+    outer_for_bool = mesh
+    if lat_mode == "gyroid" and len(mesh.faces) > 130_000:
+        try:
+            vs_o, fs_o = fast_simplification.simplify(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+                target_count=110_000,
+                agg=5,
+            )
+            cand_o = trimesh.Trimesh(vertices=vs_o, faces=fs_o, process=False)
+            cand_o.update_faces(cand_o.nondegenerate_faces())
+            cand_o.remove_unreferenced_vertices()
+            cand_o.merge_vertices()
+            if to_manifold(cand_o) is not None:
+                outer_for_bool = cand_o
+        except Exception:
+            outer_for_bool = mesh
+
+    if lat_mode == "gyroid" and len(inner_mesh.faces) > 130_000:
+        try:
+            vs_i, fs_i = fast_simplification.simplify(
+                np.asarray(inner_mesh.vertices, dtype=np.float64),
+                np.asarray(inner_mesh.faces, dtype=np.int64),
+                target_count=110_000,
+                agg=5,
+            )
+            cand_i = trimesh.Trimesh(vertices=vs_i, faces=fs_i, process=False)
+            cand_i.update_faces(cand_i.nondegenerate_faces())
+            cand_i.remove_unreferenced_vertices()
+            cand_i.merge_vertices()
+            if to_manifold(cand_i) is not None:
+                inner_mesh = cand_i
+        except Exception:
+            pass
+
+    man_outer = to_manifold(outer_for_bool)
     man_inner = to_manifold(inner_mesh)
     if man_outer is None or man_inner is None:
         return (mesh, s_meta) if return_meta else mesh
@@ -317,8 +394,9 @@ def audit_dfm(mesh: trimesh.Trimesh, config: OptimizationConfig) -> Dict[str, An
 
     origins = pts - eps * normals
     directions = -normals
+    ray_mesh = build_distance_proxy(mesh, max_exact_faces=18000)
     try:
-        locs, idx_ray, _ = mesh.ray.intersects_location(
+        locs, idx_ray, _ = ray_mesh.ray.intersects_location(
             ray_origins=origins,
             ray_directions=directions,
             multiple_hits=False,

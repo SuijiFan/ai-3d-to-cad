@@ -79,7 +79,7 @@ def optimize_tripo_model(
 
     # Stage 2: Leveling, bilateral symmetry search, ground seating, exact manifold symmetry
     t0 = time.perf_counter()
-    mesh_aligned, stage2_meta = align_and_symmetrize(mesh_work, cfg)
+    mesh_aligned, stage2_meta = align_and_symmetrize(mesh_work, cfg, resolved_mode=resolved_mode)
     T_post_align_scale = np.eye(4, dtype=np.float64)
     # Re-apply exact requested target physical scale after leveling/seating so final mm matches spec
     post_scale, _ = _compute_scale_factor(mesh_aligned, cfg, source_info=source_info)

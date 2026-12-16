@@ -103,14 +103,113 @@ def _prune_small_components(mesh: trimesh.Trimesh, min_ratio: float = 0.005) -> 
     return out, removed
 
 
+def vtk_voxelize_solid(
+    mesh: trimesh.Trimesh,
+    origin: np.ndarray,
+    spacing: float | Tuple[float, float, float],
+    shape: Tuple[int, int, int],
+) -> np.ndarray:
+    """Fast C++ VTK scanline solid voxelization (vtkPolyDataToImageStencil), ~1000x faster than Python ray-voxelization."""
+    nx, ny, nz = int(shape[0]), int(shape[1]), int(shape[2])
+    if nx <= 0 or ny <= 0 or nz <= 0 or len(mesh.vertices) == 0 or len(mesh.faces) == 0:
+        return np.zeros((max(nx, 0), max(ny, 0), max(nz, 0)), dtype=bool)
+
+    sp = (
+        (float(spacing), float(spacing), float(spacing))
+        if isinstance(spacing, (int, float, np.floating))
+        else tuple(float(s) for s in spacing)
+    )
+    org = (float(origin[0]), float(origin[1]), float(origin[2]))
+
+    try:
+        verts = np.ascontiguousarray(mesh.vertices, dtype=np.float64)
+        faces = np.ascontiguousarray(mesh.faces, dtype=np.int64)
+        n_faces = len(faces)
+
+        poly = vtk.vtkPolyData()
+        v_pts = vtk.vtkPoints()
+        v_pts.SetData(numpy_to_vtk(verts, deep=True, array_type=vtk.VTK_DOUBLE))
+        poly.SetPoints(v_pts)
+
+        offsets = np.arange(0, 3 * n_faces + 1, 3, dtype=np.int64)
+        conn = np.ascontiguousarray(faces.ravel(), dtype=np.int64)
+        cells = vtk.vtkCellArray()
+        cells.SetData(
+            numpy_to_vtk(offsets, deep=True, array_type=vtk.VTK_ID_TYPE),
+            numpy_to_vtk(conn, deep=True, array_type=vtk.VTK_ID_TYPE),
+        )
+        poly.SetPolys(cells)
+
+        white = vtk.vtkImageData()
+        white.SetSpacing(*sp)
+        white.SetDimensions(nx, ny, nz)
+        white.SetExtent(0, nx - 1, 0, ny - 1, 0, nz - 1)
+        white.SetOrigin(*org)
+        white.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
+        vtk_to_numpy(white.GetPointData().GetScalars()).fill(1)
+
+        pol2stenc = vtk.vtkPolyDataToImageStencil()
+        pol2stenc.SetInputData(poly)
+        pol2stenc.SetOutputOrigin(*org)
+        pol2stenc.SetOutputSpacing(*sp)
+        pol2stenc.SetOutputWholeExtent(white.GetExtent())
+        pol2stenc.SetTolerance(0.0)
+        pol2stenc.Update()
+
+        imgstenc = vtk.vtkImageStencil()
+        imgstenc.SetInputData(white)
+        imgstenc.SetStencilConnection(pol2stenc.GetOutputPort())
+        imgstenc.ReverseStencilOff()
+        imgstenc.SetBackgroundValue(0)
+        imgstenc.Update()
+
+        scal = imgstenc.GetOutput().GetPointData().GetScalars()
+        if scal is not None:
+            raw = np.asarray(vtk_to_numpy(scal), dtype=np.uint8)
+            if raw.size == nx * ny * nz:
+                occ = (raw.reshape((nz, ny, nx)).transpose(2, 1, 0) > 0).copy()
+                if np.any(occ):
+                    return occ
+    except Exception:
+        pass
+
+    # Safe decimated fallback if open/degenerate sheet yielded empty VTK stencil
+    proxy = mesh
+    if len(mesh.faces) > 8000:
+        try:
+            vs, fs = fast_simplification.simplify(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+                target_count=8000,
+                agg=7,
+            )
+            if len(fs) >= 12:
+                proxy = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+        except Exception:
+            proxy = mesh
+    vox = proxy.voxelized(pitch=sp[0]).fill()
+    occ = np.zeros((nx, ny, nz), dtype=bool)
+    origin_idx = np.round((vox.translation - np.asarray(org, dtype=np.float64)) / sp[0]).astype(int)
+    vx = vox.matrix
+    x0, y0, z0 = int(origin_idx[0]), int(origin_idx[1]), int(origin_idx[2])
+    x1, y1, z1 = min(nx, x0 + vx.shape[0]), min(ny, y0 + vx.shape[1]), min(nz, z0 + vx.shape[2])
+    if x1 > max(0, x0) and y1 > max(0, y0) and z1 > max(0, z0):
+        occ[max(0, x0) : x1, max(0, y0) : y1, max(0, z0) : z1] = vx[
+            max(0, -x0) : (x1 - x0), max(0, -y0) : (y1 - y0), max(0, -z0) : (z1 - z0)
+        ]
+    return occ
+
+
 def _voxel_manifold_fallback(mesh: trimesh.Trimesh, resolution: int = 160) -> trimesh.Trimesh:
-    """Convert severely non-manifold geometry into a clean watertight solid via VTK FlyingEdges3D."""
-    extents = np.maximum(mesh.extents, 1e-6)
+    """Convert severely non-manifold geometry into a clean watertight solid via VTK stencil + FlyingEdges3D."""
+    bmin, bmax = mesh.bounds
+    extents = np.maximum(bmax - bmin, 1e-6)
     pitch = float(np.max(extents) / resolution)
-    vox = mesh.voxelized(pitch=pitch).fill()
-    field = np.pad(vox.matrix.astype(np.float32), pad_width=1, mode="constant", constant_values=0.0)
-    origin = np.asarray(vox.translation, dtype=np.float64) - pitch
-    rec = vtk_isosurface(field, origin=origin, spacing=pitch, level=0.5)
+    origin = np.asarray(bmin, dtype=np.float64) - 2.0 * pitch
+    grid_max = np.asarray(bmax, dtype=np.float64) + 2.0 * pitch
+    shape = tuple(int(x) for x in (np.ceil((grid_max - origin) / pitch).astype(int) + 1))
+    occ = vtk_voxelize_solid(mesh, origin=origin, spacing=pitch, shape=shape)
+    rec = vtk_isosurface(occ.astype(np.float32), origin=origin, spacing=pitch, level=0.5)
     return rec
 
 

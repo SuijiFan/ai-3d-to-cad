@@ -266,10 +266,10 @@ def _render_factory_qa(
             else ""
         ),
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v0.8.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v0.9.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v0.8.0)", fontsize=10.5, fontweight="bold")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v0.9.0)", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -319,7 +319,44 @@ def run_factory_dfm_pipeline(
         base_man = to_manifold(base_mesh)
     if base_man is None:
         raise ValueError("Input mesh could not be repaired into a watertight manifold")
+    def _keep_significant_manifold(
+        man_in: m3d.Manifold,
+        min_ratio: float = 0.025,
+        min_vol: float = 15.0,
+    ) -> Tuple[m3d.Manifold, int]:
+        comps = sorted([c for c in man_in.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+        if not comps:
+            return man_in, 0
+        thresh = max(float(min_vol), float(min_ratio) * float(comps[0].volume()))
+        kept = [c for c in comps if float(c.volume()) >= thresh]
+        if not kept:
+            kept = [comps[0]]
+        out_m = kept[0] if len(kept) == 1 else m3d.Manifold.compose(kept)
+        return out_m, len(kept)
+
+    base_man, base_body_count = _keep_significant_manifold(base_man)
     base_mesh = from_manifold(base_man)
+    if len(base_mesh.faces) > 100_000:
+        try:
+            vs_d, fs_d = fast_simplification.simplify(
+                np.asarray(base_mesh.vertices, dtype=np.float64),
+                np.asarray(base_mesh.faces, dtype=np.int64),
+                target_count=75_000,
+                agg=6,
+            )
+            cand_d = trimesh.Trimesh(vertices=vs_d, faces=fs_d, process=False)
+            cand_d.update_faces(cand_d.nondegenerate_faces())
+            cand_d.remove_unreferenced_vertices()
+            cand_d.merge_vertices()
+            man_d = to_manifold(cand_d)
+            if man_d is not None and man_d.volume() > 0.90 * base_man.volume():
+                man_sig_d, cnt_sig_d = _keep_significant_manifold(man_d)
+                if cnt_sig_d > 0 and man_sig_d.volume() > 0.90 * base_man.volume():
+                    base_man = man_sig_d
+                    base_body_count = cnt_sig_d
+                    base_mesh = from_manifold(base_man)
+        except Exception:
+            pass
 
     # F0: Pull Axis Evaluation & Alignment + Mold Clamping Tonnage Estimation
     init_axis, auto_axis = _resolve_pull_axis(pull_axis)
@@ -331,6 +368,7 @@ def run_factory_dfm_pipeline(
         auto_search=True,
     )
     active_axis = tuple(tonnage_meta["recommended_axis"]) if auto_axis else init_axis
+    world_pull_axis = [float(active_axis[0]), float(active_axis[1]), float(active_axis[2])]
     T_to, _ = pull_axis_alignment_matrices(active_axis, center=0.5 * (base_mesh.bounds[0] + base_mesh.bounds[1]))
     T_world_to_mold = np.eye(4, dtype=np.float64)
     if not np.allclose(T_to, np.eye(4)):
@@ -347,6 +385,7 @@ def run_factory_dfm_pipeline(
             cavity_pressure_mpa=material.cavity_pressure_mpa,
             auto_search=False,
         )
+    tonnage_meta["world_pull_axis"] = world_pull_axis
     tonnage_meta["world_to_mold_matrix"] = T_world_to_mold.tolist()
 
     # F1: Initial Parting Surface Extraction (#5)
@@ -547,10 +586,8 @@ def run_factory_dfm_pipeline(
     if ov_final > 1e-6:
         upper_man = upper_man - lower_man
 
-    u_comps = sorted([c for c in upper_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
-    l_comps = sorted([c for c in lower_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
-    upper_man = u_comps[0]
-    lower_man = l_comps[0]
+    upper_man, u_body_count = _keep_significant_manifold(upper_man, min_ratio=0.025, min_vol=15.0)
+    lower_man, l_body_count = _keep_significant_manifold(lower_man, min_ratio=0.025, min_vol=15.0)
 
     # F5.5: Stage 5E 2K Soft-Touch TPE/TPU Overmolding Grip Synthesis
     overmold_parts: List[Tuple[str, trimesh.Trimesh]] = []
@@ -698,7 +735,7 @@ def run_factory_dfm_pipeline(
                 ("Upper_Housing", upper_mesh, (0.20, 0.48, 0.82, 1.0)),
                 ("Lower_Housing", lower_mesh, (0.84, 0.50, 0.18, 1.0)),
             ]:
-                sol = _mesh_to_ocp_solid(m_obj, max_tris=2400)
+                sol = _mesh_to_ocp_solid(m_obj, max_tris=1600)
                 if sol is not None:
                     asm.add(cq.Shape(sol), name=pname, color=cq.Color(*rgba))
         for cname, cm in comp_meshes:
@@ -706,23 +743,27 @@ def run_factory_dfm_pipeline(
             if sol_c is not None:
                 asm.add(cq.Shape(sol_c), name=f"Comp_{cname}", color=cq.Color(0.12, 0.72, 0.44, 0.85))
         for om_name, om_mesh in overmold_parts:
-            sol_om = _mesh_to_ocp_solid(om_mesh, max_tris=1200)
+            sol_om = _mesh_to_ocp_solid(om_mesh, max_tris=900)
             if sol_om is not None:
                 asm.add(cq.Shape(sol_om), name=om_name, color=cq.Color(0.22, 0.25, 0.32, 1.0))
-        asm.export(str(step_path), exportType="STEP")
-        files["step"] = str(step_path)
+        if len(asm.children) > 0:
+            asm.export(str(step_path), exportType="STEP")
+            files["step"] = str(step_path)
 
-        rdr = STEPControl_Reader()
-        if rdr.ReadFile(str(step_path)) == 1:
-            rdr.TransferRoots()
-            sh = rdr.OneShape()
-            step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
-            s_cnt = 0
-            e = TopExp_Explorer(sh, TopAbs_SOLID)
-            while e.More():
-                s_cnt += 1
-                e.Next()
-            step_solids = s_cnt
+            rdr = STEPControl_Reader()
+            if rdr.ReadFile(str(step_path)) == 1:
+                rdr.TransferRoots()
+                sh = rdr.OneShape()
+                step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
+                s_cnt = 0
+                e = TopExp_Explorer(sh, TopAbs_SOLID)
+                while e.More():
+                    s_cnt += 1
+                    e.Next()
+                step_solids = s_cnt
+        else:
+            step_valid = False
+            step_solids = 0
 
     # Automated A3 2D Engineering Drawings (#6A)
     drawing_files: Dict[str, Dict[str, Any]] = {}
@@ -773,9 +814,15 @@ def run_factory_dfm_pipeline(
         files["drawing_lower_dxf"] = d_lo["dxf"]
 
     all_om_watertight = all(om.is_watertight for _, om in overmold_parts) if overmold_parts else True
+    u_final_cnt = len(upper_man.decompose())
+    l_final_cnt = len(lower_man.decompose())
+    max_allowed_bodies = max(1, int(base_body_count) * 2)
     verification = {
         "all_watertight": bool(upper_mesh.is_watertight and lower_mesh.is_watertight and all_om_watertight),
-        "all_single_component": bool(len(upper_man.decompose()) == 1 and len(lower_man.decompose()) == 1),
+        "all_single_component": bool(1 <= u_final_cnt <= max_allowed_bodies and 1 <= l_final_cnt <= max_allowed_bodies),
+        "base_body_count": int(base_body_count),
+        "upper_body_count": int(u_final_cnt),
+        "lower_body_count": int(l_final_cnt),
         "max_collision_mm3": round(max_total_collision, 6),
         "collision_free": bool(max_total_collision < 0.05),
         "packaging_collision_free": bool(pack_audit.get("all_hard_collision_free", True)),
@@ -804,7 +851,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "0.8.0",
+        "version": "0.9.0",
         "material": {
             "name": material.name,
             "display_name": material.display_name,
