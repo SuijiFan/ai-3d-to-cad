@@ -11,10 +11,11 @@ import numpy as np
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
+from scipy.spatial import cKDTree
 import trimesh
 
 from tripo_prod.alignment import align_and_symmetrize
-from tripo_prod.assembly import _mesh_to_ocp_solid, design_and_verify_assembly
+from tripo_prod.assembly import _mesh_to_ocp_solid, _should_use_global_curved_seam, design_and_verify_assembly
 from tripo_prod.cad_exporter import _estimate_mesh_genus_and_sharp_ratio, export_hybrid_step
 from tripo_prod.config import get_preset_config
 from tripo_prod.factory_pipeline import run_factory_dfm_pipeline
@@ -229,6 +230,88 @@ def test_macro_genus_tall_tool_orientation_and_multi_shell_step_closure(tmp_path
     assert cad_res["is_closed_solid"] is True, f"Multi-shell Tier B STEP was not closed solid: {cad_res}"
 
 
+def test_global_organic_curved_seam_no_flat_box_cuts(tmp_path: Path) -> None:
+    """7. Smooth oversized organic domes split along 3D curved arches (not flat Cartesian box cuts) with D-pins & zero deadlock."""
+    dome = m3d.Manifold.sphere(110.0, 64).scale([0.98, 0.90, 1.02]).translate([0.0, 0.0, 2.0])
+    base_cut = m3d.Manifold.cube([320.0, 320.0, 160.0], True).translate([0.0, 0.0, -80.0])
+    dome_mesh = from_manifold((dome - base_cut).refine_to_length(6.0))
+    assert _should_use_global_curved_seam(dome_mesh, None, "auto") is True
+
+    res = design_and_verify_assembly(
+        dome_mesh,
+        out_dir=tmp_path / "curved_dome_asm",
+        stem="organic_dome",
+        printer_name="bambu_a1_mini",
+        material_name="PLA",
+        strategy="functional",
+        joint_type="auto",
+        seam_mode="auto",
+        run_slicer=False,
+        export_step=True,
+        generate_coupon=False,
+    )
+    assert len(res.parts) >= 2
+    assert res.verification.all_fit_bed is True, f"Parts exceed bed: {[p.extents_print_mm for p in res.parts]}"
+    assert res.verification.deadlock_free_sequence is True
+    assert res.verification.collision_free is True
+    assert res.verification.step_valid is True
+    assert any(j.joint_type == "dowel_keyed" for j in res.joints), f"Expected dowel_keyed joints, got {[j.joint_type for j in res.joints]}"
+
+    # Verify seam contact ring is genuinely 3D curved (>2.5 mm non-planarity along joint normal outside pin region)
+    j0 = max(res.joints, key=lambda j: j.insertion_depth_mm)
+    p_map = {p.part_id: p for p in res.parts}
+    pm = p_map[j0.parent_part_id].mesh_assembled
+    cm = p_map[j0.child_part_id].mesh_assembled
+    pv = np.asarray(pm.vertices, dtype=np.float64)
+    cv = np.asarray(cm.vertices, dtype=np.float64)
+    dists, _ = cKDTree(cv).query(pv, k=1)
+    n0 = np.asarray(j0.plane_normal, dtype=np.float64)
+    n0 /= max(float(np.linalg.norm(n0)), 1e-12)
+    anc = np.asarray(j0.anchor_centers_world[0], dtype=np.float64)
+    rel = pv - anc[None, :]
+    radial_perp = np.linalg.norm(rel - np.outer(rel @ n0, n0), axis=1)
+    ring_mask = (dists <= 1.8) & (radial_perp >= 8.5)
+    assert int(np.sum(ring_mask)) >= 12
+    seam_ptp = float(np.ptp(pv[ring_mask] @ n0))
+    assert seam_ptp > 2.5, f"Expected 3D curved non-planar seam (>2.5 mm ptp), got flat {seam_ptp:.3f} mm"
+
+
+def test_high_undercut_organic_dfm_preserves_a_surface_silhouette(tmp_path: Path) -> None:
+    """8. High-undercut sculpted organic geometry preserves original A-surface via slider-mold sdf_cached path."""
+    plinth = m3d.Manifold.sphere(46.0, 48).scale([1.0, 0.95, 0.35]).translate([0.0, 0.0, 12.0])
+    waist = m3d.Manifold.cylinder(34.0, 16.0, 20.0, 40, False).translate([0.0, 0.0, 14.0])
+    head = m3d.Manifold.sphere(44.0, 48).scale([1.12, 1.02, 0.62]).translate([0.0, 0.0, 62.0])
+    brow1 = m3d.Manifold.sphere(22.0, 32).translate([-28.0, 22.0, 74.0])
+    brow2 = m3d.Manifold.sphere(22.0, 32).translate([28.0, 22.0, 74.0])
+    base_cut = m3d.Manifold.cube([200.0, 200.0, 80.0], True).translate([0.0, 0.0, -40.0])
+    sculp_mesh = from_manifold((plinth + waist + head + brow1 + brow2 - base_cut).refine_to_length(3.8))
+
+    res = run_factory_dfm_pipeline(
+        sculp_mesh,
+        out_dir=tmp_path / "sculpted_dfm",
+        stem="sculpted_organic",
+        material_name="PC_ABS",
+        wall_mm=2.2,
+        enforce_draft=True,
+        parting_mode="silhouette",
+        add_lip_groove=True,
+        auto_packaging=False,
+        enable_ribs=False,
+        enable_bosses=False,
+        enable_snaps=False,
+        generate_drawings=False,
+        export_step=True,
+        export_parametric=False,
+    )
+    dr = res.report["draft_reconstruction"]
+    assert res.report["draft_pre"]["undercut_pct"] >= 14.0
+    assert dr["reconstructed"] is False, f"High-undercut sculpture should not be 2.5D-extruded: {dr}"
+    assert dr["reason"] == "organic_slider_mold_a_surface_preserved"
+    assert dr["core_method"] == "sdf_cached"
+    assert res.verification["all_watertight"] is True
+    assert res.verification["step_valid"] is True
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         tp = Path(td)
@@ -244,3 +327,7 @@ if __name__ == "__main__":
         print("PASS test_span_reducing_build_volume_split_and_deferred_tree_zero_deadlock")
         test_macro_genus_tall_tool_orientation_and_multi_shell_step_closure(tp)
         print("PASS test_macro_genus_tall_tool_orientation_and_multi_shell_step_closure")
+        test_global_organic_curved_seam_no_flat_box_cuts(tp)
+        print("PASS test_global_organic_curved_seam_no_flat_box_cuts")
+        test_high_undercut_organic_dfm_preserves_a_surface_silhouette(tp)
+        print("PASS test_high_undercut_organic_dfm_preserves_a_surface_silhouette")

@@ -73,7 +73,7 @@ PART_PALETTE_RGBA = [
 
 @dataclass
 class SplitPlane:
-    """Plane separating parent (-normal side) and child (+normal side), optionally localized to one branch."""
+    """Plane separating parent (-normal side) and child (+normal side), optionally localized or globally curved."""
 
     normal: np.ndarray  # unit (3,) pointing from parent -> child
     offset: float       # x . normal = offset
@@ -84,6 +84,10 @@ class SplitPlane:
     curved_valley: bool = False
     valley_harmonics: Optional[List[float]] = None
     valley_amplitude_mm: float = 0.0
+    global_curved: bool = False
+    valley_center_uv: Tuple[float, float] = (0.0, 0.0)
+    valley_r_scale: float = 0.0
+    valley_w_lim: float = 0.0
 
 
 @dataclass
@@ -323,13 +327,29 @@ def _eval_harmonic_saddle_uv(
     coeffs: List[float],
     w_lim: float,
 ) -> np.ndarray:
-    """Evaluate smooth C-inf degree-2 harmonic saddle heightfield bounded strictly inside (-w_lim, +w_lim)."""
-    c = list(coeffs) + [0.0] * max(0, 5 - len(coeffs))
-    a0, a1, b1, a2, b2 = float(c[0]), float(c[1]), float(c[2]), float(c[3]), float(c[4])
+    """Evaluate smooth C-inf degree-2 harmonic/ruled saddle heightfield bounded inside (-w_lim, +w_lim)."""
+    c = list(coeffs) + [0.0] * max(0, 7 - len(coeffs))
+    a0, a1, b1, a2, b2, c_uu, c_vv = (
+        float(c[0]),
+        float(c[1]),
+        float(c[2]),
+        float(c[3]),
+        float(c[4]),
+        float(c[5]),
+        float(c[6]),
+    )
     r0 = max(float(r_scale), 3.0)
     un = np.asarray(du, dtype=np.float64) / r0
     vn = np.asarray(dv, dtype=np.float64) / r0
-    raw = a0 + a1 * un + b1 * vn + a2 * (un * un - vn * vn) + 2.0 * b2 * un * vn
+    raw = (
+        a0
+        + a1 * un
+        + b1 * vn
+        + a2 * (un * un - vn * vn)
+        + 2.0 * b2 * un * vn
+        + c_uu * (un * un - 0.35)
+        + c_vv * (vn * vn - 0.35)
+    )
     wl = max(float(w_lim), 1e-6)
     return wl * np.tanh(raw / wl)
 
@@ -490,6 +510,319 @@ def _build_curved_collar_slab_manifold(
     if man is not None and man.status() == m3d.Error.NoError and man.volume() > 1e-3:
         return man
     return None
+
+
+def _should_use_global_curved_seam(
+    mesh: trimesh.Trimesh,
+    prim_model: Optional[PrimitiveModel],
+    seam_mode: str,
+) -> bool:
+    """Decide whether full-cross-section cuts should follow 3D curved organic contours vs flat planes."""
+    mode = (seam_mode or "auto").strip().lower()
+    if mode == "planar":
+        return False
+    if mode == "curved_valley":
+        return True
+    if len(mesh.faces) < 24:
+        return False
+
+    m_chk = mesh
+    if len(mesh.faces) > 25000:
+        try:
+            vs, fs = fast_simplification.simplify(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+                target_count=12000,
+                agg=4,
+            )
+            m_chk = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            m_chk.fix_normals()
+        except Exception:
+            m_chk = mesh
+
+    axis_aligned_pct = 0.0
+    sharp_ratio = 0.0
+    try:
+        fn = np.asarray(m_chk.face_normals, dtype=np.float64)
+        fa = np.asarray(m_chk.area_faces, dtype=np.float64)
+        if len(fn) > 0 and len(fa) == len(fn):
+            max_axis = np.max(np.abs(fn), axis=1)
+            axis_aligned_pct = 100.0 * float(np.sum(fa[max_axis > np.cos(np.radians(10.0))])) / max(float(np.sum(fa)), 1e-9)
+        ang = np.asarray(m_chk.face_adjacency_angles, dtype=np.float64)
+        if len(ang) > 0:
+            sharp_ratio = float(np.mean(ang > np.radians(32.0)))
+    except Exception:
+        pass
+
+    # Keep flat Cartesian cuts on hybrid/hard-surface tools with orthogonal faces and sharp mechanical creases
+    if axis_aligned_pct > 55.0 or (axis_aligned_pct > 25.0 and sharp_ratio > 0.10):
+        return False
+
+    if prim_model is not None and len(mesh.faces) > 0:
+        analyt_area = sum(
+            p.area for p in prim_model.patches.values() if p.ptype in ("plane", "cylinder", "cone", "sphere")
+        )
+        return bool((100.0 * analyt_area / max(float(mesh.area), 1e-9)) < 45.0)
+
+    return bool(sharp_ratio < 0.095 or axis_aligned_pct < 18.0)
+
+
+def _fit_global_curved_seam_harmonics(
+    mesh: trimesh.Trimesh,
+    origin: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+    n: np.ndarray,
+) -> Optional[Tuple[List[float], Tuple[float, float], float, float, float]]:
+    """Fit a smooth global 3D saddle/wave seam heightfield bounded safely inside mesh spans along `n`."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if len(verts) < 24:
+        return None
+    rel = verts - np.asarray(origin, dtype=np.float64)[None, :]
+    vu = rel @ u
+    vv = rel @ v
+    vw = rel @ n
+    vw_min, vw_max = float(np.min(vw)), float(np.max(vw))
+    span_n = vw_max - vw_min
+    avail_lo = -vw_min - 7.0
+    avail_hi = vw_max - 7.0
+    max_safe_w = max(0.0, min(avail_lo, avail_hi, 10.5))
+    if max_safe_w < 1.6:
+        return None
+
+    band_w = max(12.0, 0.14 * span_n)
+    m_fp = np.abs(vw) <= band_w
+    if int(np.sum(m_fp)) < 24:
+        m_fp = np.ones(len(verts), dtype=bool)
+    cu = 0.5 * float(np.min(vu[m_fp]) + np.max(vu[m_fp]))
+    cv = 0.5 * float(np.min(vv[m_fp]) + np.max(vv[m_fp]))
+    span_u = float(np.max(vu[m_fp]) - np.min(vu[m_fp]))
+    span_v = float(np.max(vv[m_fp]) - np.min(vv[m_fp]))
+    r_scale = max(0.5 * math.hypot(span_u, span_v), 14.0)
+    w_lim = float(min(max(3.2, 0.11 * r_scale), max_safe_w))
+
+    du = vu - cu
+    dv = vv - cv
+    rad = np.hypot(du, dv)
+    band = (np.abs(vw) <= w_lim) & (rad >= 0.15 * r_scale)
+    if int(np.sum(band)) < 18:
+        band = np.abs(vw) <= max(w_lim, band_w)
+    if int(np.sum(band)) < 12:
+        return None
+
+    is_concave_v = np.zeros(len(verts), dtype=bool)
+    try:
+        adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
+        if len(adj) > 0:
+            fc = np.asarray(mesh.triangles_center, dtype=np.float64)
+            fn_a = np.asarray(mesh.face_normals, dtype=np.float64)
+            ep = np.asarray(mesh.face_adjacency_edges, dtype=np.int64)
+            dc = fc[adj[:, 1]] - fc[adj[:, 0]]
+            dlen = np.maximum(np.linalg.norm(dc, axis=1), 1e-9)
+            sproj = np.einsum("ij,ij->i", dc, fn_a[adj[:, 0]]) / dlen
+            ce = ep[sproj > 0.03]
+            if len(ce) > 0:
+                is_concave_v[ce.ravel()] = True
+    except Exception:
+        pass
+
+    b_idx = np.where(band)[0]
+    b_ang = np.arctan2(dv[b_idx], du[b_idx])
+    b_du, b_dv, b_vw, b_rad = du[b_idx], dv[b_idx], vw[b_idx], rad[b_idx]
+    b_con = is_concave_v[b_idx]
+
+    n_sec = 24
+    thetas = np.linspace(-np.pi, np.pi, n_sec, endpoint=False)
+    dtheta = (2.0 * np.pi / n_sec) * 0.9
+    pts_du: List[float] = []
+    pts_dv: List[float] = []
+    pts_w: List[float] = []
+    for th in thetas:
+        diff = np.abs(np.angle(np.exp(1j * (b_ang - th))))
+        m_s = diff <= dtheta
+        if not np.any(m_s):
+            continue
+        sub_r, sub_w, sub_u, sub_v, sub_c = b_rad[m_s], b_vw[m_s], b_du[m_s], b_dv[m_s], b_con[m_s]
+        pick = int(np.argmin(np.where(sub_c, sub_r, 1e9))) if np.any(sub_c) else int(np.argmin(sub_r))
+        pts_du.append(float(sub_u[pick]))
+        pts_dv.append(float(sub_v[pick]))
+        pts_w.append(float(sub_w[pick]))
+
+    is_lateral = abs(float(n[2])) < 0.35
+    u_vec = np.asarray(u, dtype=np.float64)
+    v_vec = np.asarray(v, dtype=np.float64)
+    horiz_is_v = abs(float(u_vec[2])) >= abs(float(v_vec[2]))
+    coeffs = np.zeros(7, dtype=np.float64)
+    actual_amp = 0.0
+
+    if is_lateral:
+        # Symmetric vertical-ruled visor arch (dw/dZ_world == 0, dw/d|h| < 0):
+        # arches +n at center (h=0) and sweeps -n toward outer edges (|h|->R),
+        # guaranteeing +n sub-quadrants slide outward along +-h with zero T-junction collision.
+        amp_target = float(min(0.76 * w_lim, max(3.4, 0.085 * r_scale)))
+        if horiz_is_v:
+            coeffs[6] = -amp_target
+        else:
+            coeffs[5] = -amp_target
+        hs = np.linspace(-0.9, 0.9, 33) * r_scale
+        du_s = np.zeros_like(hs) if horiz_is_v else hs
+        dv_s = hs if horiz_is_v else np.zeros_like(hs)
+        w_ring = _eval_harmonic_saddle_uv(du_s, dv_s, r_scale, coeffs.tolist(), w_lim)
+        actual_amp = 0.5 * float(np.max(w_ring) - np.min(w_ring))
+    else:
+        if len(pts_du) >= 10:
+            un = np.asarray(pts_du, dtype=np.float64) / r_scale
+            vn = np.asarray(pts_dv, dtype=np.float64) / r_scale
+            ws = np.asarray(pts_w, dtype=np.float64)
+            A = np.column_stack([np.ones_like(un), un, vn, un * un - vn * vn, 2.0 * un * vn])
+            c5 = np.linalg.solve(A.T @ A + 2e-2 * np.eye(5, dtype=np.float64), A.T @ ws)
+            c5[0] = 0.0
+            coeffs[:5] = c5
+            w_eval = _eval_harmonic_saddle_uv(
+                np.asarray(pts_du, dtype=np.float64),
+                np.asarray(pts_dv, dtype=np.float64),
+                r_scale,
+                coeffs.tolist(),
+                w_lim,
+            )
+            actual_amp = 0.5 * float(np.max(w_eval) - np.min(w_eval))
+
+        if actual_amp < min(0.62 * w_lim, 3.5):
+            pts_band = np.column_stack([du[m_fp], dv[m_fp]])
+            theta_p = 0.0
+            if len(pts_band) >= 6:
+                cov = np.cov(pts_band.T)
+                evals, evecs = np.linalg.eigh(cov)
+                maj = evecs[:, int(np.argmax(evals))]
+                theta_p = float(np.arctan2(maj[1], maj[0]))
+            amp_target = float(min(0.82 * w_lim, max(3.8, 0.095 * r_scale)))
+            arch = np.array(
+                [
+                    0.0,
+                    0.25 * amp_target * math.cos(theta_p),
+                    0.25 * amp_target * math.sin(theta_p),
+                    amp_target * math.cos(2.0 * theta_p),
+                    amp_target * math.sin(2.0 * theta_p),
+                    0.0,
+                    0.0,
+                ],
+                dtype=np.float64,
+            )
+            coeffs = 0.35 * coeffs + 0.65 * arch
+            coeffs[0] = 0.0
+            ring_th = np.linspace(-np.pi, np.pi, 32, endpoint=False)
+            ru = 0.85 * r_scale * np.cos(ring_th)
+            rv = 0.85 * r_scale * np.sin(ring_th)
+            w_ring = _eval_harmonic_saddle_uv(ru, rv, r_scale, coeffs.tolist(), w_lim)
+            actual_amp = 0.5 * float(np.max(w_ring) - np.min(w_ring))
+
+    if actual_amp < 0.8:
+        return None
+    return coeffs.tolist(), (cu, cv), float(r_scale), float(w_lim), float(actual_amp)
+
+
+def split_solid_curved_global(
+    part_man: m3d.Manifold,
+    normal: np.ndarray,
+    offset: float,
+    coeffs: List[float],
+    center_uv: Tuple[float, float],
+    r_scale: float,
+    w_lim: float,
+    min_frag_ratio: float = 0.012,
+    min_frag_vol_mm3: float = 25.0,
+) -> Tuple[List[m3d.Manifold], List[m3d.Manifold]]:
+    """Split manifold cleanly across a full-span C-inf 3D curved saddle surface & re-merge tiny shards."""
+    u, v, n = _orthonormal_frame(normal)
+    origin = float(offset) * n
+    M_loc_to_w = _local_to_world_4x4(origin, u, v, n)
+    m_part = from_manifold(part_man)
+    if len(m_part.vertices) < 8:
+        return [], []
+    rel = np.asarray(m_part.vertices, dtype=np.float64) - origin[None, :]
+    vu, vv, vw = rel @ u, rel @ v, rel @ n
+    u0, u1 = float(np.min(vu)) - 10.0, float(np.max(vu)) + 10.0
+    v0, v1 = float(np.min(vv)) - 10.0, float(np.max(vv)) + 10.0
+    z_top_base = float(np.max(vw)) + 25.0
+
+    grid_n = 40
+    us = np.linspace(u0, u1, grid_n)
+    vs = np.linspace(v0, v1, grid_n)
+    UU, VV = np.meshgrid(us, vs, indexing="ij")
+    ZZ_bot = _eval_harmonic_saddle_uv(UU - float(center_uv[0]), VV - float(center_uv[1]), r_scale, coeffs, w_lim)
+    z_top = max(z_top_base, float(np.max(ZZ_bot)) + 14.0)
+
+    n_pts = grid_n * grid_n
+    bot_v = np.column_stack([UU.ravel(), VV.ravel(), ZZ_bot.ravel()])
+    top_v = np.column_stack([UU.ravel(), VV.ravel(), np.full(n_pts, z_top, dtype=np.float64)])
+    verts = np.vstack([bot_v, top_v])
+
+    tris: List[Tuple[int, int, int]] = []
+    for i in range(grid_n - 1):
+        for j in range(grid_n - 1):
+            a = i * grid_n + j
+            b = (i + 1) * grid_n + j
+            c = (i + 1) * grid_n + (j + 1)
+            d = i * grid_n + (j + 1)
+            ta, tb, tc, td = n_pts + a, n_pts + b, n_pts + c, n_pts + d
+            tris.append((ta, tb, tc))
+            tris.append((ta, tc, td))
+            tris.append((a, c, b))
+            tris.append((a, d, c))
+
+    def _add_wall(ring_bot: List[int]) -> None:
+        for k in range(len(ring_bot) - 1):
+            b0, b1 = ring_bot[k], ring_bot[k + 1]
+            t0, t1 = n_pts + b0, n_pts + b1
+            tris.append((b0, b1, t1))
+            tris.append((b0, t1, t0))
+
+    _add_wall([i * grid_n + 0 for i in range(grid_n)])
+    _add_wall([(grid_n - 1) * grid_n + j for j in range(grid_n)])
+    _add_wall([i * grid_n + (grid_n - 1) for i in range(grid_n - 1, -1, -1)])
+    _add_wall([0 * grid_n + j for j in range(grid_n - 1, -1, -1)])
+
+    sm = trimesh.Trimesh(vertices=verts, faces=np.asarray(tris, dtype=np.int64), process=False)
+    sm.fix_normals()
+    s_upper_loc = to_manifold(sm)
+    if s_upper_loc is None or s_upper_loc.status() != m3d.Error.NoError or s_upper_loc.volume() <= 1e-3:
+        return [], []
+    s_upper = s_upper_loc.transform(M_loc_to_w[:3, :])
+
+    pos_raw = part_man ^ s_upper
+    neg_raw = part_man - s_upper
+    pos_comps = [c for c in pos_raw.decompose() if c.volume() > 1e-2]
+    neg_comps = [c for c in neg_raw.decompose() if c.volume() > 1e-2]
+    if not pos_comps or not neg_comps:
+        return [], []
+
+    tot_vol = max(float(part_man.volume()), 1e-6)
+    min_vol = min(float(min_frag_ratio) * tot_vol, float(min_frag_vol_mm3))
+    pos_comps.sort(key=lambda c: -c.volume())
+    neg_comps.sort(key=lambda c: -c.volume())
+
+    kept_pos: List[m3d.Manifold] = []
+    kept_neg: List[m3d.Manifold] = []
+    for c in pos_comps:
+        if c.volume() < min_vol and neg_comps:
+            neg_comps[0] = neg_comps[0] + (c + c.translate((-0.03 * n).tolist()))
+        else:
+            kept_pos.append(c)
+    for c in neg_comps:
+        if c.volume() < min_vol and (kept_pos or pos_comps):
+            tgt = kept_pos if kept_pos else pos_comps
+            tgt[0] = tgt[0] + (c + c.translate((0.03 * n).tolist()))
+        else:
+            kept_neg.append(c)
+
+    if not kept_pos:
+        kept_pos = pos_comps[:1]
+    if not kept_neg:
+        kept_neg = neg_comps[:1]
+
+    final_pos = sorted([d for c in kept_pos for d in c.decompose() if d.volume() > 1e-2], key=lambda c: -c.volume())
+    final_neg = sorted([d for c in kept_neg for d in c.decompose() if d.volume() > 1e-2], key=lambda c: -c.volume())
+    return final_pos, final_neg
 
 
 def split_solid_localized(
@@ -707,6 +1040,7 @@ def synthesize_joint(
     seam_gap_mm: float = 0.0,
     local_center_world: Optional[np.ndarray] = None,
     local_radius_mm: Optional[float] = None,
+    curved_global_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[m3d.Manifold, m3d.Manifold, JointRecord]:
     """Synthesize zero-interference 3D mechanical connector between parent (-n) and child (+n)."""
     u, v, n = _orthonormal_frame(plane_normal)
@@ -716,37 +1050,83 @@ def synthesize_joint(
     parent_mesh = from_manifold(parent_man)
     child_mesh = from_manifold(child_man)
 
-    # Slice inside child (+d) and parent (-d), probing wider offsets if a Tripo native seam has a chamfer/air gap
-    effective_gap = max(float(seam_gap_mm), 0.0)
+    def _curved_seam_point_world(px_l: float, py_l: float) -> Tuple[np.ndarray, float]:
+        pw0 = (M_loc_to_w @ np.array([px_l, py_l, 0.0, 1.0]))[:3]
+        if curved_global_meta is None:
+            return pw0, 0.0
+        o_u, o_v, o_n = _orthonormal_frame(np.asarray(curved_global_meta["orig_n"], dtype=np.float64))
+        o_off = float(curved_global_meta["orig_offset"])
+        o_orig = o_off * o_n
+        rel_o = pw0 - o_orig
+        cu_o, cv_o = curved_global_meta["center_uv"]
+        w_o = float(
+            _eval_harmonic_saddle_uv(
+                np.dot(rel_o, o_u) - float(cu_o),
+                np.dot(rel_o, o_v) - float(cv_o),
+                float(curved_global_meta["r_scale"]),
+                curved_global_meta["coeffs"],
+                float(curved_global_meta["w_lim"]),
+            )
+        )
+        pw_s = pw0 + ((o_off + w_o) - float(np.dot(pw0, o_n))) * o_n
+        return pw_s, float(np.dot(pw_s - origin, n))
+
+    # Slice inside child (+d) and parent (-d), or intersect a thin shifted 3D band for globally curved seams
+    effective_gap = 0.0 if curved_global_meta is not None else max(float(seam_gap_mm), 0.0)
     d_init = max(0.25, 0.5 * effective_gap + 0.35)
     probe_ds = [d_init] + [d for d in (0.55, 1.1, 1.8, 2.6) if d > d_init + 0.05]
 
     p_polys: List[Polygon] = []
     c_polys: List[Polygon] = []
     inter_polys: List[Polygon] = []
-    for d_try in probe_ds:
-        pp = _slice_polys_2d(parent_mesh, origin - d_try * n, u, v, n)
-        cp = _slice_polys_2d(child_mesh, origin + d_try * n, u, v, n)
-        if not pp or not cp:
-            continue
-        ov = unary_union(pp).intersection(unary_union(cp))
-        cand_ov: List[Polygon] = []
-        if isinstance(ov, Polygon) and ov.area > 0.5:
-            cand_ov = [ov]
-        elif isinstance(ov, MultiPolygon):
-            cand_ov = sorted([g for g in ov.geoms if g.area > 0.5], key=lambda g: -g.area)
-        if local_center_world is not None and local_radius_mm is not None and cand_ov:
-            from shapely.geometry import Point as _Pt
+    if curved_global_meta is not None:
+        try:
+            slab = parent_man ^ child_man.translate((-1.1 * n).tolist())
+            if slab.volume() <= 1e-2:
+                slab = parent_man ^ child_man.translate((-1.8 * n).tolist())
+            if slab.volume() > 1e-2:
+                m_slab = from_manifold(slab)
+                vw_slab = np.asarray(m_slab.vertices, dtype=np.float64) @ n
+                z_lo_s, z_hi_s = float(np.min(vw_slab)), float(np.max(vw_slab))
+                zs_probe = np.linspace(z_lo_s + 0.08 * (z_hi_s - z_lo_s), z_hi_s - 0.08 * (z_hi_s - z_lo_s), 9)
+                all_slab_p: List[Polygon] = []
+                for z_p in zs_probe:
+                    all_slab_p.extend(_slice_polys_2d(m_slab, float(z_p) * n, u, v, n))
+                if all_slab_p:
+                    u_slab = unary_union(all_slab_p).buffer(0.08).buffer(-0.08)
+                    if isinstance(u_slab, Polygon) and u_slab.area > 1.0:
+                        inter_polys = [u_slab]
+                    elif isinstance(u_slab, MultiPolygon):
+                        cand_c = sorted([g for g in u_slab.geoms if g.area > 1.0], key=lambda g: -g.area)
+                        if cand_c:
+                            inter_polys = cand_c
+        except Exception:
+            inter_polys = []
 
-            lc_w = np.asarray(local_center_world, dtype=np.float64)
-            l_pt = _Pt(float(np.dot(lc_w - origin, u)), float(np.dot(lc_w - origin, v)))
-            loc_ov = [g for g in cand_ov if g.distance(l_pt) <= float(local_radius_mm) + 6.0]
-            if loc_ov:
-                cand_ov = loc_ov
-        if cand_ov:
-            p_polys, c_polys, inter_polys = pp, cp, cand_ov
-            effective_gap = max(effective_gap, 2.0 * max(d_try - 0.35, 0.0))
-            break
+    if not inter_polys:
+        for d_try in probe_ds:
+            pp = _slice_polys_2d(parent_mesh, origin - d_try * n, u, v, n)
+            cp = _slice_polys_2d(child_mesh, origin + d_try * n, u, v, n)
+            if not pp or not cp:
+                continue
+            ov = unary_union(pp).intersection(unary_union(cp))
+            cand_ov: List[Polygon] = []
+            if isinstance(ov, Polygon) and ov.area > 0.5:
+                cand_ov = [ov]
+            elif isinstance(ov, MultiPolygon):
+                cand_ov = sorted([g for g in ov.geoms if g.area > 0.5], key=lambda g: -g.area)
+            if local_center_world is not None and local_radius_mm is not None and cand_ov:
+                from shapely.geometry import Point as _Pt
+
+                lc_w = np.asarray(local_center_world, dtype=np.float64)
+                l_pt = _Pt(float(np.dot(lc_w - origin, u)), float(np.dot(lc_w - origin, v)))
+                loc_ov = [g for g in cand_ov if g.distance(l_pt) <= float(local_radius_mm) + 6.0]
+                if loc_ov:
+                    cand_ov = loc_ov
+            if cand_ov:
+                p_polys, c_polys, inter_polys = pp, cp, cand_ov
+                effective_gap = max(effective_gap, 2.0 * max(d_try - 0.35, 0.0))
+                break
 
     if not inter_polys:
         p_polys = _slice_polys_2d(parent_mesh, origin - 0.1 * n, u, v, n)
@@ -757,7 +1137,7 @@ def synthesize_joint(
     if not inter_polys:
         # Degenerate seam fallback with simple 0.04mm flush relief
         relief_loc = m3d.Manifold.cube([2000.0, 2000.0, 0.25], True).translate([0.0, 0.0, 0.085])
-        parent_out = parent_man - relief_loc.transform(M_loc_to_w[:3, :])
+        parent_out = parent_man if curved_global_meta is not None else (parent_man - relief_loc.transform(M_loc_to_w[:3, :]))
         rec = JointRecord(
             joint_id=joint_id,
             parent_part_id=parent_part_id,
@@ -782,7 +1162,9 @@ def synthesize_joint(
 
     resolved_type = joint_type.lower().strip()
     if resolved_type == "auto":
-        if is_annular and wall_est < 6.5:
+        if curved_global_meta is not None:
+            resolved_type = "dowel_keyed"
+        elif is_annular and wall_est < 6.5:
             resolved_type = "rabbet_lip"
         else:
             resolved_type = "dowel_keyed"
@@ -791,7 +1173,7 @@ def synthesize_joint(
     z_tol = float(printer.z_clearance_mm)
     MIN_BLIND_WALL_MM = 0.85
 
-    sec_center_w = (M_loc_to_w @ np.array([inscribed_pt.x, inscribed_pt.y, 0.0, 1.0]))[:3]
+    sec_center_w, _ = _curved_seam_point_world(float(inscribed_pt.x), float(inscribed_pt.y))
     half_gap = 0.5 * effective_gap
     p_depth = _ray_clearance_along(parent_mesh, sec_center_w - half_gap * n, -n)
     c_depth = _ray_clearance_along(child_mesh, sec_center_w + half_gap * n, +n)
@@ -805,8 +1187,8 @@ def synthesize_joint(
     insertion_depth = 0.0
     hw_notes = ""
 
-    # Local flush 0.04 mm relief cut ONLY on actual parent/child mating polygons (preserves any distant re-merged ear stubs)
-    if effective_gap <= 0.15 and min(p_depth, c_depth) > 0.6:
+    # Local flush 0.04 mm relief cut ONLY on planar seams (preserves 3D curved saddle contours cleanly)
+    if curved_global_meta is None and effective_gap <= 0.15 and min(p_depth, c_depth) > 0.6:
         for ip in inter_polys:
             try:
                 rel_poly = ip.buffer(0.25)
@@ -954,15 +1336,25 @@ def synthesize_joint(
             if max_pin_p < 1.8 or max_pin_c < 0.9:
                 continue
             eff_pin_l = float(min(pin_l, max_pin_p))
-            eff_anc = half_gap + float(min(max(loc_c * 0.65, 0.9), 1.6, max_pin_c))
+            max_anc_cap = 2.4 if curved_global_meta is not None else 1.6
+            min_anc_floor = 1.2 if curved_global_meta is not None else 0.9
+            eff_anc = half_gap + float(min(max(loc_c * 0.65, min_anc_floor), max_anc_cap, max_pin_c))
             pin_m = _make_d_keyed_pin_manifold(pin_r, eff_pin_l + half_gap, chamfer=0.6, anchor_extra=eff_anc)
             R_flip = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]], dtype=np.float64)
             T_p = np.eye(4); T_p[:3, :3] = R_flip; T_p[:3, 3] = [px, py, 0.0]
             male_solids.append(pin_m.transform(T_p[:3, :]))
             sr = pin_r + xy_tol
-            sock_m = _make_d_keyed_pin_manifold(sr, eff_pin_l + half_gap + z_tol, chamfer=0.1, anchor_extra=half_gap + 0.2)
-            mouth = m3d.Manifold.cylinder(0.6, sr, sr + 0.5, 32, False).translate([0.0, 0.0, -0.45 - half_gap])
-            female_cuts.append((sock_m.transform(T_p[:3, :])) + mouth.translate([px, py, 0.0]))
+            sock_anc = (
+                max(eff_anc + z_tol + 0.8, half_gap + float(curved_global_meta["w_lim"]) + 1.0)
+                if curved_global_meta is not None
+                else (half_gap + 0.2)
+            )
+            sock_m = _make_d_keyed_pin_manifold(sr, eff_pin_l + half_gap + z_tol, chamfer=0.1, anchor_extra=sock_anc)
+            if curved_global_meta is not None:
+                female_cuts.append(sock_m.transform(T_p[:3, :]))
+            else:
+                mouth = m3d.Manifold.cylinder(0.6, sr, sr + 0.5, 32, False).translate([0.0, 0.0, -0.45 - half_gap])
+                female_cuts.append((sock_m.transform(T_p[:3, :])) + mouth.translate([px, py, 0.0]))
             kept_pins += 1
 
         insertion_depth = max(pin_l if kept_pins else 0.0, boss_depth)
@@ -986,9 +1378,9 @@ def synthesize_joint(
                 pin_r_ref = pin_r
             pts_2d = _place_dowel_anchors(isl_poly, pin_r) if len(target_islands) == 1 else [(float(isl_pt.x), float(isl_pt.y))]
             for px, py in pts_2d:
-                pw = (M_loc_to_w @ np.array([px, py, 0.0, 1.0]))[:3]
-                local_p_depth = _ray_clearance_along(parent_mesh, pw - half_gap * n, -n)
-                local_c_depth = _ray_clearance_along(child_mesh, pw + half_gap * n, +n)
+                pw, z_here = _curved_seam_point_world(float(px), float(py))
+                local_p_depth = _ray_clearance_along(parent_mesh, pw - max(half_gap, 0.15) * n, -n)
+                local_c_depth = _ray_clearance_along(child_mesh, pw + max(half_gap, 0.15) * n, +n)
                 max_pl_p = local_p_depth - z_tol - MIN_BLIND_WALL_MM
                 max_anc_c = local_c_depth - MIN_BLIND_WALL_MM
                 if max_pl_p < 1.8 or max_anc_c < 0.9:
@@ -997,16 +1389,26 @@ def synthesize_joint(
                 pin_l = float(np.clip(min(12.0, local_p_depth * 0.65, pin_r * 3.0), 1.8, 12.0))
                 pl_in_parent = float(min(pin_l, max(1.8, local_p_depth * 0.68), max_pl_p))
                 pl_reach_parent = pl_in_parent + half_gap
-                anchor_here = half_gap + float(min(max(local_c_depth * 0.65, 0.9), 1.6, max_anc_c))
+                max_anc_cap = 2.4 if curved_global_meta is not None else 1.6
+                min_anc_floor = 1.2 if curved_global_meta is not None else 0.9
+                anchor_here = half_gap + float(min(max(local_c_depth * 0.65, min_anc_floor), max_anc_cap, max_anc_c))
 
-                T_p = np.eye(4); T_p[:3, :3] = R_flip; T_p[:3, 3] = [px, py, 0.0]
+                T_p = np.eye(4); T_p[:3, :3] = R_flip; T_p[:3, 3] = [px, py, z_here]
                 pin_m = _make_d_keyed_pin_manifold(pin_r, pl_reach_parent, chamfer=0.75, anchor_extra=anchor_here)
                 male_solids.append(pin_m.transform(T_p[:3, :]))
 
                 sr = pin_r + xy_tol
-                sock_m = _make_d_keyed_pin_manifold(sr, pl_reach_parent + z_tol, chamfer=0.1, anchor_extra=half_gap + 0.3)
-                mouth = m3d.Manifold.cylinder(0.7, sr, sr + 0.55, 36, False).translate([0.0, 0.0, -0.55 - half_gap])
-                female_cuts.append(sock_m.transform(T_p[:3, :]) + mouth.translate([px, py, 0.0]))
+                sock_anc = (
+                    max(anchor_here + z_tol + 0.8, half_gap + float(curved_global_meta["w_lim"]) + 1.0)
+                    if curved_global_meta is not None
+                    else (half_gap + 0.3)
+                )
+                sock_m = _make_d_keyed_pin_manifold(sr, pl_reach_parent + z_tol, chamfer=0.1, anchor_extra=sock_anc)
+                if curved_global_meta is not None:
+                    female_cuts.append(sock_m.transform(T_p[:3, :]))
+                else:
+                    mouth = m3d.Manifold.cylinder(0.7, sr, sr + 0.55, 36, False).translate([0.0, 0.0, -0.55 - half_gap])
+                    female_cuts.append(sock_m.transform(T_p[:3, :]) + mouth.translate([px, py, z_here]))
                 anchors_w.append(pw.tolist())
                 insertion_depth = max(insertion_depth, pl_reach_parent)
 
@@ -1207,7 +1609,7 @@ def plan_part_splits(
     max_parts: int = 8,
     enforce_build_volume: bool = True,
     manual_splits: Optional[List[SplitPlane]] = None,
-    seam_mode: str = "planar",
+    seam_mode: str = "auto",
     will_enforce_build_volume: bool = False,
 ) -> List[SplitPlane]:
     """Plan functional + branch-aware + printer build-volume splits cleanly."""
@@ -1215,6 +1617,7 @@ def plan_part_splits(
         return manual_splits
 
     use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
+    use_global_curved = _should_use_global_curved_seam(mesh, prim_model, seam_mode)
 
     splits: List[SplitPlane] = []
     if len(mesh.faces) == 0:
@@ -1323,6 +1726,23 @@ def plan_part_splits(
                                     if float(u_ex.distance(center_poly)) > cand_r + 1.0:
                                         loc_c_z = np.array([cx_t, cy_t, float(best_z)], dtype=np.float64)
                                         loc_r_z = float(cand_r)
+            g_is_curved = False
+            g_coeffs: Optional[List[float]] = None
+            g_cuv: Tuple[float, float] = (0.0, 0.0)
+            g_rscale = 0.0
+            g_wlim = 0.0
+            g_amp = 0.0
+            if loc_c_z is None and use_global_curved:
+                fit_g = _fit_global_curved_seam_harmonics(
+                    mesh,
+                    np.array([0.0, 0.0, float(best_z)], dtype=np.float64),
+                    np.array([1.0, 0.0, 0.0]),
+                    np.array([0.0, 1.0, 0.0]),
+                    np.array([0.0, 0.0, 1.0]),
+                )
+                if fit_g is not None:
+                    g_coeffs, g_cuv, g_rscale, g_wlim, g_amp = fit_g
+                    g_is_curved = True
             splits.append(
                 SplitPlane(
                     normal=np.array([0.0, 0.0, 1.0]),
@@ -1331,6 +1751,13 @@ def plan_part_splits(
                     joint_type=joint_type,
                     local_center_world=loc_c_z,
                     local_radius_mm=loc_r_z,
+                    curved_valley=g_is_curved,
+                    valley_harmonics=g_coeffs,
+                    valley_amplitude_mm=g_amp,
+                    global_curved=g_is_curved,
+                    valley_center_uv=g_cuv,
+                    valley_r_scale=g_rscale,
+                    valley_w_lim=g_wlim,
                 )
             )
         else:
@@ -1343,11 +1770,35 @@ def plan_part_splits(
             if branch_sp:
                 splits.extend(branch_sp)
             elif strategy == "functional" and not xy_overflows_z_fits:
-                # Force clean mid-plane split maximizing cross section along longest axis
+                # Force clean curved organic or planar mid-plane split along longest axis
                 ax_i = int(np.argmax(ext))
                 norm = np.zeros(3); norm[ax_i] = 1.0
                 off = 0.5 * float(bmin[ax_i] + bmax[ax_i])
-                splits.append(SplitPlane(normal=norm, offset=off, reason="mid_clamshell_split", joint_type=joint_type))
+                mc_u, mc_v, mc_n = _orthonormal_frame(norm)
+                fit_mc = (
+                    _fit_global_curved_seam_harmonics(mesh, float(off) * mc_n, mc_u, mc_v, mc_n)
+                    if use_global_curved
+                    else None
+                )
+                if fit_mc is not None:
+                    mc_c, mc_cuv, mc_rs, mc_wl, mc_amp = fit_mc
+                    splits.append(
+                        SplitPlane(
+                            normal=norm,
+                            offset=off,
+                            reason="mid_clamshell_split",
+                            joint_type=joint_type,
+                            curved_valley=True,
+                            valley_harmonics=mc_c,
+                            valley_amplitude_mm=mc_amp,
+                            global_curved=True,
+                            valley_center_uv=mc_cuv,
+                            valley_r_scale=mc_rs,
+                            valley_w_lim=mc_wl,
+                        )
+                    )
+                else:
+                    splits.append(SplitPlane(normal=norm, offset=off, reason="mid_clamshell_split", joint_type=joint_type))
 
     # 2. Check printer build-volume overflow if requested and add recursive branch/axis cuts when needed
     if enforce_build_volume:
@@ -1422,15 +1873,36 @@ def plan_part_splits(
                     if ar > best_area:
                         best_area = ar
                         best_off = off_c
-                splits.append(
-                    SplitPlane(
-                        normal=norm,
-                        offset=best_off,
-                        reason=f"build_volume_overflow_axis_{ax_i}",
-                        joint_type=joint_type,
-                    )
+                bv_sp = SplitPlane(
+                    normal=norm,
+                    offset=best_off,
+                    reason=f"build_volume_overflow_axis_{ax_i}",
+                    joint_type=joint_type,
                 )
-                p_l, n_l = split_solid_cleanly(target_pm, norm, best_off)
+                p_l: List[m3d.Manifold] = []
+                n_l: List[m3d.Manifold] = []
+                if use_global_curved:
+                    fit_bv = _fit_global_curved_seam_harmonics(t_mesh, best_off * norm, u_t, v_t, norm)
+                    if fit_bv is not None:
+                        bv_c, bv_cuv, bv_rs, bv_wl, bv_amp = fit_bv
+                        p_l, n_l = split_solid_curved_global(target_pm, norm, best_off, bv_c, bv_cuv, bv_rs, bv_wl)
+                        if p_l and n_l:
+                            bv_sp = SplitPlane(
+                                normal=norm,
+                                offset=best_off,
+                                reason=f"build_volume_overflow_axis_{ax_i}",
+                                joint_type=joint_type,
+                                curved_valley=True,
+                                valley_harmonics=bv_c,
+                                valley_amplitude_mm=bv_amp,
+                                global_curved=True,
+                                valley_center_uv=bv_cuv,
+                                valley_r_scale=bv_rs,
+                                valley_w_lim=bv_wl,
+                            )
+                if not (p_l and n_l):
+                    p_l, n_l = split_solid_cleanly(target_pm, norm, best_off)
+                splits.append(bv_sp)
                 if p_l and n_l:
                     cur_parts.pop(idx_b)
                     cur_parts.extend(p_l + n_l)
@@ -1527,7 +1999,7 @@ def _build_shared_topology_solid(w_mesh: trimesh.Trimesh) -> Optional[Any]:
     return None
 
 
-def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[Any]:
+def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) -> Optional[Any]:
     """Convert a single connected triangle mesh component into a closed valid OCCT TopoDS_Solid."""
     work = mesh.copy()
     work.update_faces(work.nondegenerate_faces())
@@ -1630,8 +2102,8 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) 
     if over_hard_cap or len(work.faces) > 3000:
         bmin, bmax = work.bounds
         ext = np.maximum(bmax - bmin, 1e-6)
-        tgt_vox = min(max(int(max_tris), 1600), 2000)
-        for grid_n, dil_iters, agg_v in ((96, 1, 5), (76, 0, 7), (64, 1, 7)):
+        tgt_vox = min(max(int(max_tris), 1600), 4800)
+        for grid_n, dil_iters, agg_v in ((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7)):
             try:
                 pitch = float(np.max(ext) / float(grid_n))
                 if pitch <= 1e-5:
@@ -1930,19 +2402,22 @@ def _render_assembly_qa(
     half = 0.58 * max(float(np.max(gmax - gmin)), 1.0)
 
     def plot_mesh_collection(ax, m_list: List[Tuple[trimesh.Trimesh, Tuple[float, float, float, float]]], lim_center, lim_half):
+        ldir1 = np.array([-0.38, -0.52, 0.76])
+        ldir2 = np.array([0.55, 0.35, 0.25])
         for m, col in m_list:
             plot_m = m
-            if len(m.faces) > 3200:
+            if len(m.faces) > 16000:
                 vs, fs = fast_simplification.simplify(
                     np.asarray(m.vertices, dtype=np.float64),
                     np.asarray(m.faces, dtype=np.int64),
-                    target_count=3200,
+                    target_count=16000,
+                    agg=4,
                 )
                 plot_m = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
                 plot_m.fix_normals()
             tris = plot_m.vertices[plot_m.faces]
-            ldir = np.array([-0.4, -0.6, 0.69])
-            shade = 0.55 + 0.45 * np.abs(plot_m.face_normals @ ldir)
+            fn = plot_m.face_normals
+            shade = 0.38 + 0.44 * np.maximum(0.0, fn @ ldir1) + 0.20 * np.maximum(0.0, fn @ ldir2)
             fc_rgba = np.tile(np.array(col), (len(tris), 1))
             fc_rgba[:, :3] = np.clip(fc_rgba[:, :3] * shade[:, None], 0.0, 1.0)
             ax.add_collection3d(Poly3DCollection(tris, facecolors=fc_rgba, edgecolors="none", antialiased=False))
@@ -2192,7 +2667,7 @@ def design_and_verify_assembly(
     export_step: bool = True,
     generate_coupon: bool = True,
     native_parts: Optional[List[Tuple[str, trimesh.Trimesh]]] = None,
-    seam_mode: str = "planar",
+    seam_mode: str = "auto",
 ) -> AssemblyResult:
     """Decompose mesh into interlocking printable components, verify zero collision/sweep, and export all deliverables."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2486,6 +2961,7 @@ def design_and_verify_assembly(
             assembly_mode = "tripo_native_parts"
 
     use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
+    use_global_curved = False
 
     # Pass 1B: Geometric split fallback (single-mesh input or <2 valid native parts)
     pending_edges: List[Dict[str, Any]] = []
@@ -2512,6 +2988,7 @@ def design_and_verify_assembly(
                     work_in = from_manifold(base_man)
             except Exception:
                 pass
+        use_global_curved = _should_use_global_curved_seam(work_in, prim_model, seam_mode)
 
         # Separate disconnected structural islands upfront so every part is single-component
         init_comps = sorted([c for c in base_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
@@ -2572,8 +3049,29 @@ def design_and_verify_assembly(
         if float(np.min(proj)) >= offset_in - 8.0 or float(np.max(proj)) <= offset_in + 8.0:
             return False
         is_localized = bool(split_spec is not None and split_spec.local_center_world is not None and split_spec.local_radius_mm is not None)
+        used_global_curved = False
         if is_localized and split_spec is not None:
             pos_list, neg_list = split_solid_localized(node.man, split_spec)
+        elif (
+            split_spec is not None
+            and split_spec.global_curved
+            and split_spec.valley_harmonics
+            and split_spec.valley_r_scale > 1e-3
+            and split_spec.valley_w_lim > 1e-3
+        ):
+            pos_list, neg_list = split_solid_curved_global(
+                node.man,
+                n,
+                offset_in,
+                split_spec.valley_harmonics,
+                split_spec.valley_center_uv,
+                split_spec.valley_r_scale,
+                split_spec.valley_w_lim,
+            )
+            if pos_list and neg_list:
+                used_global_curved = True
+            else:
+                pos_list, neg_list = split_solid_cleanly(node.man, n, offset_in)
         else:
             pos_list, neg_list = split_solid_cleanly(node.man, n, offset_in)
         if not pos_list or not neg_list:
@@ -2636,6 +3134,19 @@ def design_and_verify_assembly(
             a0_shift = float(split_spec.valley_harmonics[0])
             p_offset = p_offset + (a0_shift if np.allclose(p_norm, n) else -a0_shift)
 
+        cg_meta = (
+            {
+                "coeffs": list(split_spec.valley_harmonics),
+                "center_uv": tuple(split_spec.valley_center_uv),
+                "r_scale": float(split_spec.valley_r_scale),
+                "w_lim": float(split_spec.valley_w_lim),
+                "orig_n": n.copy(),
+                "orig_offset": float(offset_in),
+            }
+            if (used_global_curved and split_spec is not None and split_spec.valley_harmonics)
+            else None
+        )
+
         nodes[idx_n] = _WorkNode(
             man=parent_man,
             role="base_housing" if (tag == "func_0" and idx_n == 0) else node.role,
@@ -2666,6 +3177,7 @@ def design_and_verify_assembly(
                     "eff_gap": float(eff_gap),
                     "loc_c": loc_c,
                     "loc_r": loc_r,
+                    "curved_global_meta": cg_meta,
                 }
             )
 
@@ -2749,18 +3261,45 @@ def design_and_verify_assembly(
                 break
             norm = np.zeros(3, dtype=np.float64)
             norm[ax_i] = 1.0
+            proj_n = np.asarray(t_mesh.vertices, dtype=np.float64) @ norm
+            p_lo_n, p_hi_n = float(np.min(proj_n)), float(np.max(proj_n))
+            span_n = max(p_hi_n - p_lo_n, 1e-6)
             u_t, v_t, n_t = _orthonormal_frame(norm)
-            best_off = 0.5 * float(tb0[ax_i] + tb1[ax_i])
+            best_off = 0.5 * (p_lo_n + p_hi_n)
             best_area = -1.0
             for frac in (0.38, 0.44, 0.50, 0.56, 0.62):
-                off_c = float(tb0[ax_i] + frac * span)
+                off_c = float(p_lo_n + frac * span_n)
                 pls = _slice_polys_2d(t_mesh, off_c * n_t, u_t, v_t, n_t)
                 ar = sum(g.area for g in pls)
                 if ar > best_area:
                     best_area = ar
                     best_off = off_c
-            if not _apply_split_to_node(idx_b, norm, best_off, joint_type, f"bv{bv_step}"):
-                break
+            if use_global_curved and ax_i in (0, 1):
+                if int(np.sum(proj_n < best_off)) > int(np.sum(proj_n >= best_off)):
+                    norm = -norm
+                    best_off = -best_off
+                    u_t, v_t, n_t = _orthonormal_frame(norm)
+            bv_sp = None
+            if use_global_curved:
+                fit_bv = _fit_global_curved_seam_harmonics(t_mesh, best_off * n_t, u_t, v_t, n_t)
+                if fit_bv is not None:
+                    bv_c, bv_cuv, bv_rs, bv_wl, bv_amp = fit_bv
+                    bv_sp = SplitPlane(
+                        normal=norm,
+                        offset=best_off,
+                        reason=f"bv_{bv_step}_curved",
+                        joint_type=joint_type,
+                        curved_valley=True,
+                        valley_harmonics=bv_c,
+                        valley_amplitude_mm=bv_amp,
+                        global_curved=True,
+                        valley_center_uv=bv_cuv,
+                        valley_r_scale=bv_rs,
+                        valley_w_lim=bv_wl,
+                    )
+            if not _apply_split_to_node(idx_b, norm, best_off, joint_type, f"bv{bv_step}", split_spec=bv_sp):
+                if bv_sp is None or not _apply_split_to_node(idx_b, norm, best_off, joint_type, f"bv{bv_step}"):
+                    break
 
     # Pass 2.5: Synthesize mechanical joints once across the finalized arborescence of clean un-pinned leaf parts
     if assembly_mode == "geometric_split" and pending_edges:
@@ -2808,6 +3347,7 @@ def design_and_verify_assembly(
                     seam_gap_mm=pe["eff_gap"],
                     local_center_world=pe["loc_c"],
                     local_radius_mm=pe["loc_r"],
+                    curved_global_meta=pe.get("curved_global_meta"),
                 )
                 last_jrec = jrec
                 post_ov = float((p_cand ^ c_cand).volume())

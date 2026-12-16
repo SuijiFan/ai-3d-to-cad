@@ -343,7 +343,7 @@ def run_stress_audit(
                 material_name="PLA",
                 strategy="functional",
                 joint_type="auto",
-                seam_mode="curved_valley",
+                seam_mode="auto",
                 run_slicer=False,
                 export_step=True,
                 generate_coupon=False,

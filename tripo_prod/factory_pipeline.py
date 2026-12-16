@@ -119,10 +119,15 @@ def _render_factory_qa(
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig = plt.figure(figsize=(18.0, 11.5), dpi=140, facecolor="#F8FAFC")
 
-    def _decimate_with_classes(m: trimesh.Trimesh, cls: Optional[np.ndarray], max_f: int = 3400):
+    def _decimate_with_classes(m: trimesh.Trimesh, cls: Optional[np.ndarray], max_f: int = 22000):
         if len(m.faces) <= max_f:
             return m.vertices, m.faces, m.face_normals, cls
-        vs, fs = fast_simplification.simplify(np.asarray(m.vertices, dtype=np.float64), np.asarray(m.faces, dtype=np.int64), target_count=max_f)
+        vs, fs = fast_simplification.simplify(
+            np.asarray(m.vertices, dtype=np.float64),
+            np.asarray(m.faces, dtype=np.int64),
+            target_count=max_f,
+            agg=4,
+        )
         mt = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
         mt.fix_normals()
         cls_out = None
@@ -133,11 +138,12 @@ def _render_factory_qa(
         return mt.vertices, mt.faces, mt.face_normals, cls_out
 
     def _plot_3d(ax, items, center, half, title: str, elev: float = 24, azim: float = -126):
-        ldir = np.array([-0.4, -0.55, 0.72])
+        ldir1 = np.array([-0.38, -0.52, 0.76])
+        ldir2 = np.array([0.55, 0.35, 0.25])
         for m, col_or_cls, alpha in items:
             vs, fs, fn, cl = _decimate_with_classes(m, col_or_cls if isinstance(col_or_cls, np.ndarray) else None)
             tris = vs[fs]
-            shade = 0.55 + 0.45 * np.abs(fn @ ldir)
+            shade = 0.38 + 0.44 * np.maximum(0.0, fn @ ldir1) + 0.20 * np.maximum(0.0, fn @ ldir2)
             if cl is not None:
                 lut = np.array(
                     [
@@ -266,10 +272,10 @@ def _render_factory_qa(
             else ""
         ),
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v0.9.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v0.9.1] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v0.9.0)", fontsize=10.5, fontweight="bold")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v0.9.1)", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -393,6 +399,29 @@ def run_factory_dfm_pipeline(
 
     # F2: Draft Audit & Dual-Cone Draft Envelope Reconstruction (#1)
     draft_pre = analyze_draft_and_undercuts(base_mesh, min_draft_deg=material.min_draft_deg)
+    if prim_model is not None and len(base_mesh.faces) > 0:
+        analyt_area = sum(
+            p.area for p in prim_model.patches.values() if p.ptype in ("plane", "cylinder", "cone", "sphere")
+        )
+        analyt_pct = 100.0 * analyt_area / max(float(base_mesh.area), 1e-9)
+    else:
+        try:
+            m_chk = base_mesh
+            if len(base_mesh.faces) > 25000:
+                vs_c, fs_c = fast_simplification.simplify(
+                    np.asarray(base_mesh.vertices, dtype=np.float64),
+                    np.asarray(base_mesh.faces, dtype=np.int64),
+                    target_count=12000,
+                    agg=4,
+                )
+                m_chk = trimesh.Trimesh(vertices=vs_c, faces=fs_c, process=False)
+                m_chk.fix_normals()
+            ang_chk = np.asarray(m_chk.face_adjacency_angles, dtype=np.float64)
+            sharp_r = float(np.mean(ang_chk > np.radians(32.0))) if len(ang_chk) > 0 else 1.0
+            analyt_pct = 0.0 if sharp_r < 0.06 else 50.0
+        except Exception:
+            analyt_pct = 50.0
+
     draft_rec_meta: Dict[str, Any] = {"reconstructed": False, "reason": "disabled", "core_method": "sdf_cached"}
     skin_mesh = base_mesh
     draft_env: Optional[DraftEnvelopeGrid] = None
@@ -404,7 +433,21 @@ def run_factory_dfm_pipeline(
             audit_draft_deg=material.min_draft_deg,
             return_envelope=True,
         )
-        if draft_rec_meta.get("reconstructed") and len(skin_cand.faces) >= 12:
+        is_deep_organic_sculpture = bool(
+            draft_pre.undercut_pct >= 14.0
+            and analyt_pct < 40.0
+            and (float(draft_rec_meta.get("max_dev_mm", 0.0)) > 3.0 or float(draft_rec_meta.get("p95_dev_mm", 0.0)) > 0.90)
+        )
+        if is_deep_organic_sculpture:
+            skin_mesh = base_mesh
+            draft_env = None
+            draft_rec_meta = {
+                **draft_rec_meta,
+                "reconstructed": False,
+                "reason": "organic_slider_mold_a_surface_preserved",
+                "core_method": "sdf_cached",
+            }
+        elif draft_rec_meta.get("reconstructed") and len(skin_cand.faces) >= 12:
             skin_mesh = skin_cand
             draft_env = env_cand
 
@@ -735,7 +778,7 @@ def run_factory_dfm_pipeline(
                 ("Upper_Housing", upper_mesh, (0.20, 0.48, 0.82, 1.0)),
                 ("Lower_Housing", lower_mesh, (0.84, 0.50, 0.18, 1.0)),
             ]:
-                sol = _mesh_to_ocp_solid(m_obj, max_tris=1600)
+                sol = _mesh_to_ocp_solid(m_obj, max_tris=4600)
                 if sol is not None:
                     asm.add(cq.Shape(sol), name=pname, color=cq.Color(*rgba))
         for cname, cm in comp_meshes:
@@ -851,7 +894,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "0.9.0",
+        "version": "0.9.1",
         "material": {
             "name": material.name,
             "display_name": material.display_name,
@@ -893,7 +936,7 @@ def run_factory_dfm_pipeline(
     files["report_json"] = str(rep_json)
 
     md_lines = [
-        f"# Factory DFM Engineering Report (`{stem}` — v0.8.0)",
+        f"# Factory DFM Engineering Report (`{stem}` — v0.9.1)",
         "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",

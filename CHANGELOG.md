@@ -6,6 +6,30 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v0.9.1 (2026-12-17) — Global 3D Curved Organic Seams, Sculpted A-Surface DFM Preservation & Smooth STEP/QA
+
+### English
+- **Global 3D Curved Organic Seams (`assembly.py`, `cli.py`, `benchmarks/real_world_stress_suite.py`)**:
+  - Upgraded `assemble --seam-mode` default from `"planar"` to `"auto"` and added `_should_use_global_curved_seam()`, `_fit_global_curved_seam_harmonics()`, and `split_solid_curved_global()` (`40×40` C-inf heightfield manifold partition) so smooth organic forms (`02`, `03`, `04`, `06`, `07`, `08`) split along contoured 3D curved seams instead of flat orthogonal boxes while hybrid sharp-crease tools (`01_drill`, `05_dock`) keep clean planar mechanical joints.
+  - Enforced symmetric vertical-ruled visor-arch lateral curves (`dw/dZ = 0, dw/d|h| < 0`) and overflow-axis ordering in `Pass 2` (`04_real_shared_helmet`: `6` curved parts, `5× dowel_keyed`, `all_fit_bed=True`, **`deadlock_free=True`**), plus uphill socket clearance guards for sloped curved seams (`08_real_cat_tumbler`: `0.0000 mm³` collision, **`dowel_keyed`** active without falling back to `flush_seam`).
+- **High-Undercut Sculpted Organic A-Surface Preservation (`factory_pipeline.py`)**:
+  - Added the `is_deep_organic_sculpture` gate (`undercut_pct >= 14.0`, `analytical_area_pct < 40.0`, `max_dev > 3.0` or `p95_dev > 0.90`) routing deep sculpted silhouettes (`06_real_jade_frog`, `03_class_a_aroma_diffuser`, `02_cantilever_gooseneck_lamp`) to `reason="organic_slider_mold_a_surface_preserved"` + `core_method="sdf_cached"` with side-slider clustering, eliminating 2.5D vertical pillar over-extrusion.
+- **High-Res Smooth STEP Solids & 2-Light QA Renders (`assembly.py`, `factory_pipeline.py`)**:
+  - Raised housing STEP decimation cap (`1600 → 4600`) with `4800`-tri VTK proxy cascade `((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7))` (`04_real_shared_helmet` Track D now exports **`2` valid STEP solids**) and increased QA mesh density (`3.4k → 22k` in Track D, `3.2k → 16k` in Track C) with 2-light hemisphere shading so internal ribs no longer starve exterior organic A-surfaces.
+- **Regression Tests & Stress Re-Verification**: Refreshed `benchmark_out/real_stress_v09/stress_audit_v09_after.json` (**`32/32 PASS`**, `8/8` closed Track A STEP, `8/8` bed-fit zero-collision Track C STEP, `8/8` Track D STEP), updated `docs/assets/real_world_stress_v09_qa.png`, and added 2 `v0.9.1` regression tests in `tests/test_real_stress_v09.py` (total **`65/65 PASS`**).
+
+### 中文
+- **全局 3D 有机曲面分件与防死锁波浪接口（`assembly.py`, `cli.py`, `benchmarks/real_world_stress_suite.py`）**：
+  - 将 `assemble --seam-mode` 默认值切换为 `"auto"`，新增 `_should_use_global_curved_seam()`、`_fit_global_curved_seam_harmonics()` 与 `split_solid_curved_global()`（`40×40` 连续 C-inf 高度场流形切分），消除纯有机模型的平直盒切（`02`/`03`/`04`/`06`/`07`/`08`），同时保留混合硬表面锐角工具（`01`/`05`）的平整机械平面接口。
+  - 引入垂直直纹风镜拱对称曲率（`dw/dZ = 0, dw/d|h| < 0`）与 Pass 2 溢出主轴顺序守护（`04_real_shared_helmet` 拆为 `6` 件曲缝部件 + `5× dowel_keyed`，全部纳入 A1 mini 且 **`deadlock_free=True`**），并提升曲面斜坡处孔口上坡清理深度（`08_real_cat_tumbler` 稳定激活 `dowel_keyed`，碰撞 `0.0000 mm³`）。
+- **高倒扣有机雕塑 A 面原貌保留（`factory_pipeline.py`）**：
+  - 新增 `is_deep_organic_sculpture` 门控（`undercut_pct >= 14.0`、解析占比 `< 40%` 且直拔失真显著时自动走 `reason="organic_slider_mold_a_surface_preserved"` + `core_method="sdf_cached"` 三维抽壳与滑块集群），彻底解决 `06_real_jade_frog`、`03_class_a_aroma_diffuser` 与 `02_lamp` 被强行拔模成垂直方柱的问题。
+- **高分辨率保形 STEP 实体与双光源光滑 QA 出图（`assembly.py`, `factory_pipeline.py`）**：
+  - 将注塑壳体 STEP 导出面数上限由 `1600` 提至 `4600`（配合 `((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7))` VTK 代理级联，`04_helmet` Track D 导出 **`2` 个闭合 STEP 实体**），并将 QA 出图网格密度由 `3.4k / 3.2k` 提升至 `22k / 16k` 配双光源平滑着色，避免内部直角加强筋抢走 QEM 三角形预算导致外壳呈低模棱角。
+- **全量回归验证**：重刷 8 模型 32 项压力审计（**32/32 PASS**），更新 `docs/assets/real_world_stress_v09_qa.png` 前后对比看板，并在 `tests/test_real_stress_v09.py` 新增 2 项 `v0.9.1` 专项回归测试（全库 **65/65 离线单测通过**）。
+
+---
+
 ## v0.9.0 (2026-12-16) — Real-World Tripo Stress Hardening & C++ VTK Engine
 
 ### English

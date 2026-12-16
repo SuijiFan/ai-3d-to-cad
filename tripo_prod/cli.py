@@ -292,7 +292,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--shell-wall-mm", type=float, default=None)
     p_asm.add_argument("--open-bottom", action="store_true", default=False)
     p_asm.add_argument("--no-build-volume-split", action="store_true")
-    p_asm.add_argument("--seam-mode", choices=["planar", "curved_valley", "auto"], default="planar", help="Organic concave-valley harmonic saddle seam mode vs planar")
+    p_asm.add_argument("--seam-mode", choices=["planar", "curved_valley", "auto"], default="auto", help="Organic 3D curved seam mode vs planar")
     p_asm.add_argument("--no-step", action="store_true")
     p_asm.add_argument("--no-slice", action="store_true")
 
