@@ -123,4 +123,4 @@ __all__ = [
     "denoise_parts_seam_locked",
     "vtk_voxelize_solid",
 ]
-__version__ = "0.9.1"
+__version__ = "1.0.0"

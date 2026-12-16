@@ -114,6 +114,7 @@ def optimize_tripo_model(
         mesh_denoised,
         cfg,
         has_x_sym=bool(stage2_meta.get("symmetry_enforced")),
+        resolved_mode=resolved_mode,
     )
     # Final post-smoothing dimension re-calibration if an explicit target dimension was requested
     T_final_scale = np.eye(4, dtype=np.float64)
@@ -130,8 +131,6 @@ def optimize_tripo_model(
         T_f = np.diag([final_scale, final_scale, final_scale, 1.0])
         T_f[2, 3] = z_sh_f
         T_final_scale = T_f
-        raw_aligned_for_qa.apply_scale(final_scale)
-        raw_aligned_for_qa.apply_translation([0.0, 0.0, -float(raw_aligned_for_qa.bounds[0, 2])])
 
     # Compose exact raw -> canonical mm matrix & Blender glTF -> render meters matrix
     T_raw_to_work = np.asarray(stage1_meta.get("raw_to_work_matrix", np.eye(4)), dtype=np.float64)

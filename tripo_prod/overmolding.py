@@ -116,7 +116,7 @@ def _build_cluster_mask_manifold(
     if not np.any(occ):
         return None
     sdf = (distance_transform_edt(~occ) - distance_transform_edt(occ)).astype(np.float32) * np.float32(pitch_mm)
-    sdf = gaussian_filter(sdf, sigma=1.1).astype(np.float32)
+    sdf = gaussian_filter(sdf, sigma=1.6).astype(np.float32)
     mask_mesh = vtk_isosurface(-sdf, origin=bmin, spacing=pitch_mm, level=0.0)
     if len(mask_mesh.faces) < 12:
         return None
@@ -245,7 +245,7 @@ def synthesize_2k_overmold_grip(
     if tpe_base_space.volume() < 20.0:
         return upper_man, lower_man, [], {"overmolding_applied": False, "reason": "insufficient_outer_band"}
 
-    pitch_mask = float(np.clip(diag / 56.0, 1.5, 3.2))
+    pitch_mask = float(np.clip(diag / 135.0, 0.60, 1.25))
     tpe_parts: List[Tuple[str, m3d.Manifold]] = []
     tpe_union: Optional[m3d.Manifold] = None
     interlock_pins = 0

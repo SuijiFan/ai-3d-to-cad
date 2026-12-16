@@ -70,7 +70,7 @@ def project_shape_2d(
     mesh: trimesh.Trimesh,
     view_dir: Tuple[float, float, float],
     up_hint: Tuple[float, float, float],
-    crease_deg: float = 22.0,
+    crease_deg: float = 34.0,
     ocp_shape: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Extract clean visible & hidden 2D projection polylines (using exact OCCT HLR when available)."""
@@ -139,6 +139,8 @@ def project_shape_2d(
 
     keep_mask = sil_mask | crease_mask
     sel_edges = edges[keep_mask]
+    sel_sil = sil_mask[keep_mask]
+    sel_dot = dot_adj[keep_mask]
     if len(sel_edges) == 0:
         return {"visible": [], "hidden": [], "method": "mesh_edges"}
 
@@ -149,16 +151,19 @@ def project_shape_2d(
     x1 = p1 @ u
     y1 = p1 @ w
     len2d = np.hypot(x1 - x0, y1 - y0)
-    min_seg = max(0.25, 0.0025 * diag)
+    min_seg = max(0.35, 0.0035 * diag)
     keep_len = len2d >= min_seg
     sel_edges = sel_edges[keep_len]
+    sel_sil = sel_sil[keep_len]
+    sel_dot = sel_dot[keep_len]
     p0, p1 = p0[keep_len], p1[keep_len]
     x0, y0, x1, y1 = x0[keep_len], y0[keep_len], x1[keep_len], y1[keep_len]
+    len2d = len2d[keep_len]
 
     if len(sel_edges) == 0:
         return {"visible": [], "hidden": [], "method": "mesh_edges"}
 
-    mids = 0.5 * (p0 + p1) + max(0.08, 0.001 * diag) * v[None, :]
+    mids = 0.5 * (p0 + p1) + max(0.35, 0.0028 * diag) * v[None, :]
     dirs = np.tile(v, (len(mids), 1))
     try:
         occ = work_mesh.ray.intersects_any(ray_origins=mids, ray_directions=dirs)
@@ -166,10 +171,12 @@ def project_shape_2d(
         occ = np.zeros(len(mids), dtype=bool)
 
     vis_lines = [np.array([[x0[i], y0[i]], [x1[i], y1[i]]], dtype=np.float64) for i in np.flatnonzero(~occ)]
+    cos_hid = float(np.cos(np.radians(48.0)))
+    min_hid_len = max(2.2, 0.018 * diag)
     hid_lines = [
         np.array([[x0[i], y0[i]], [x1[i], y1[i]]], dtype=np.float64)
         for i in np.flatnonzero(occ)
-        if np.hypot(x1[i] - x0[i], y1[i] - y0[i]) >= max(0.8, 0.008 * diag)
+        if (sel_sil[i] or sel_dot[i] < cos_hid) and len2d[i] >= min_hid_len
     ]
     return {"visible": vis_lines, "hidden": hid_lines, "method": "mesh_silhouette_crease"}
 
@@ -817,7 +824,7 @@ def generate_engineering_drawing(
     proj_lbl = "PROJECTION: THIRD ANGLE (JIS/ASME)" if third_angle else "PROJECTION: ISO FIRST ANGLE"
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 5.5, proj_lbl, size_mm=1.95, ha="left")
     sheet.add_projection_symbol(tbx + 71.0, tby + 10.0, third_angle=third_angle)
-    sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 13.5, "SYSTEM: tripo-prod v0.5", size_mm=2.15, ha="left")
+    sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 13.5, "SYSTEM: ai-3d-to-cad v1.0.0", size_mm=2.15, ha="left")
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 5.5, "SHEET: 1 OF 1 (A3)", size_mm=2.15, ha="left")
 
     # 9. Export DXF via ezdxf

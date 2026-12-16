@@ -15,12 +15,13 @@ from scipy.spatial import cKDTree
 import trimesh
 
 from tripo_prod.alignment import align_and_symmetrize
-from tripo_prod.assembly import _mesh_to_ocp_solid, _should_use_global_curved_seam, design_and_verify_assembly
-from tripo_prod.cad_exporter import _estimate_mesh_genus_and_sharp_ratio, export_hybrid_step
+from tripo_prod.assembly import _mesh_to_ocp_solid, _should_use_global_curved_seam, design_and_verify_assembly, plan_part_splits
+from tripo_prod.cad_exporter import _estimate_mesh_genus_and_sharp_ratio, _try_build_surface_of_revolution, export_hybrid_step
 from tripo_prod.config import get_preset_config
+from tripo_prod.draft_mold import evaluate_pull_direction_and_tonnage
 from tripo_prod.factory_pipeline import run_factory_dfm_pipeline
 from tripo_prod.preprocess import from_manifold, to_manifold, vtk_voxelize_solid
-from tripo_prod.primitives import fit_and_regularize_primitives
+from tripo_prod.primitives import PrimitiveModel, fit_and_regularize_primitives
 from tripo_prod.print_optimizer import optimize_print_orientation
 from tripo_prod.print_profiles import get_printer_profile
 
@@ -312,6 +313,121 @@ def test_high_undercut_organic_dfm_preserves_a_surface_silhouette(tmp_path: Path
     assert res.verification["step_valid"] is True
 
 
+def test_v10_organic_preserves_recessed_features_and_rejects_false_sor(tmp_path: Path) -> None:
+    """9. v1.0.0: Organic tumbler preserves localized buttons/groove, skips quadric waist projection, exports SubD NURBS, & splits at equator groove."""
+    egg = m3d.Manifold.sphere(46.0, 64).scale([1.0, 1.0, 1.32]).translate([0.0, 0.0, 60.0])
+    bot_cut = m3d.Manifold.cube([140.0, 140.0, 40.0], True).translate([0.0, 0.0, -18.0])
+    # Sharp horizontal equator groove ring + two localized off-axis circular button recesses (0 deg and 90 deg)
+    grv_outer = m3d.Manifold.cylinder(2.6, 52.0, 52.0, 64, True).translate([0.0, 0.0, 64.0])
+    grv_inner = m3d.Manifold.cylinder(3.2, 43.2, 43.2, 64, True).translate([0.0, 0.0, 64.0])
+    groove_ring = grv_outer - grv_inner
+    btn_front = m3d.Manifold.cylinder(15.0, 11.0, 11.0, 32, True).rotate([90.0, 0.0, 0.0]).translate([0.0, -41.5, 86.0])
+    btn_side = m3d.Manifold.cylinder(14.0, 7.8, 7.8, 32, True).rotate([0.0, 90.0, 0.0]).translate([45.0, 0.0, 44.0])
+    tumbler = from_manifold((egg - bot_cut - groove_ring - btn_front - btn_side).refine_to_length(3.6))
+
+    cfg = get_preset_config("organic", symmetry="auto", cad_use_nurbs=True, cad_nurbs_quads=420)
+    aligned, meta_a = align_and_symmetrize(tumbler, cfg, resolved_mode="organic")
+    assert meta_a["symmetry_enforced"] is False, f"Localized 90-deg recessed buttons should not be mirrored: {meta_a}"
+
+    reg, prim_m, pmeta = fit_and_regularize_primitives(aligned, cfg, has_x_sym=False, resolved_mode="organic")
+    assert pmeta["analytical_area_pct"] < 12.0, f"Loose organic belt fitted as quadrics: {pmeta}"
+
+    diag = float(np.linalg.norm(reg.extents))
+    assert _try_build_surface_of_revolution(reg, tmp_path / "rej_sor.step", diag) is None
+    cad_res = export_hybrid_step(reg, prim_m, tmp_path / "tumbler_nurbs.step", cfg)
+    assert cad_res["step_valid"] is True
+    assert cad_res["cad_tier"] == "pn_quad_nurbs"
+    assert cad_res["surface_counts"]["bspline"] >= 150
+
+    pr = get_printer_profile("bambu_a1_mini")
+    splits = plan_part_splits(reg, prim_m, pr, strategy="functional", enforce_build_volume=False)
+    assert any(s.reason == "existing_horizontal_parting_groove" and abs(s.offset - 64.0) < 3.5 for s in splits), f"Missed equator groove split: {splits}"
+
+
+def test_v10_upright_pull_axis_and_prehollowed_single_wall_dfm(tmp_path: Path) -> None:
+    """10. v1.0.0: Pre-hollowed upright vase keeps +Z pull, seals nested chamber into single 2.2 mm DFM wall + rabbet_lip Track C."""
+    vase_out = m3d.Manifold.cylinder(130.0, 44.0, 32.0, 56, False)
+    vase_in = m3d.Manifold.cylinder(126.0, 36.0, 22.0, 56, False).translate([0.0, 0.0, 6.0])
+    top_dome = m3d.Manifold.sphere(32.0, 48).scale([1.0, 1.0, 0.55]).translate([0.0, 0.0, 130.0])
+    top_hole = m3d.Manifold.cylinder(40.0, 11.0, 11.0, 32, False).translate([0.0, 0.0, 118.0])
+    vase = from_manifold(((vase_out + top_dome) - vase_in - top_hole).refine_to_length(3.8))
+
+    ton = evaluate_pull_direction_and_tonnage(vase, auto_search=True)
+    assert abs(ton["recommended_axis"][2]) > 0.9, f"Standing vase tipped sideways: {ton}"
+
+    res_d = run_factory_dfm_pipeline(
+        vase,
+        out_dir=tmp_path / "prehollow_dfm",
+        stem="hollow_vase",
+        material_name="PC_ABS",
+        wall_mm=2.2,
+        pull_axis="auto",
+        enforce_draft=True,
+        parting_mode="planar",
+        add_lip_groove=True,
+        auto_packaging=False,
+        enable_ribs=False,
+        enable_bosses=False,
+        enable_snaps=False,
+        generate_drawings=False,
+        export_step=True,
+        export_parametric=False,
+    )
+    assert res_d.report["prehollow_normalization"]["prehollowed_sealed"] is True
+    assert res_d.report["mold_tonnage"]["world_pull_axis"] == [0.0, 0.0, 1.0]
+    assert res_d.verification["all_watertight"] is True
+    assert res_d.verification["step_valid"] is True
+
+    # Track C annular hollow waist should synthesize concentric 360-deg rabbet_lip
+    res_c = design_and_verify_assembly(
+        vase,
+        out_dir=tmp_path / "vase_asm",
+        stem="hollow_vase",
+        printer_name="bambu_a1_mini",
+        material_name="PLA",
+        strategy="functional",
+        joint_type="auto",
+        run_slicer=False,
+        export_step=False,
+        generate_coupon=False,
+    )
+    assert len(res_c.parts) == 2
+    assert any(j.joint_type == "rabbet_lip" for j in res_c.joints)
+    assert res_c.verification.collision_free is True
+
+
+def test_v10_bilateral_clamshell_closed_handle_deadlock_free(tmp_path: Path) -> None:
+    """11. v1.0.0: Closed-loop genus=1 bilateral D-handle tool splits along X=0 first and achieves A1 mini bed-fit + zero deadlock."""
+    grip = m3d.Manifold.cube([36.0, 96.0, 140.0], False).translate([-18.0, -48.0, 0.0])
+    hole = m3d.Manifold.cube([50.0, 42.0, 74.0], False).translate([-25.0, -18.0, 30.0])
+    barrel = m3d.Manifold.cylinder(195.0, 24.0, 24.0, 36, False).rotate([90.0, 0.0, 0.0]).translate([0.0, 95.0, 145.0])
+    foot = m3d.Manifold.cube([54.0, 82.0, 24.0], False).translate([-27.0, -42.0, 0.0])
+    tool = from_manifold(((grip - hole) + barrel + foot).refine_to_length(4.5))
+    ext0 = tool.extents
+    tool.apply_scale([68.0 / ext0[0], 138.0 / ext0[1], 212.0 / ext0[2]])
+
+    pr = get_printer_profile("bambu_a1_mini")
+    splits = plan_part_splits(tool, None, pr, strategy="functional", enforce_build_volume=False)
+    assert len(splits) >= 1 and splits[0].reason == "bilateral_clamshell_symmetry_split"
+
+    res = design_and_verify_assembly(
+        tool,
+        out_dir=tmp_path / "clamshell_drill",
+        stem="ergo_drill",
+        printer_name="bambu_a1_mini",
+        material_name="PLA",
+        strategy="functional",
+        joint_type="auto",
+        run_slicer=False,
+        export_step=False,
+        generate_coupon=False,
+    )
+    assert res.verification.all_watertight is True
+    assert res.verification.all_fit_bed is True
+    assert res.verification.collision_free is True
+    assert res.verification.deadlock_free_sequence is True
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         tp = Path(td)
@@ -331,3 +447,9 @@ if __name__ == "__main__":
         print("PASS test_global_organic_curved_seam_no_flat_box_cuts")
         test_high_undercut_organic_dfm_preserves_a_surface_silhouette(tp)
         print("PASS test_high_undercut_organic_dfm_preserves_a_surface_silhouette")
+        test_v10_organic_preserves_recessed_features_and_rejects_false_sor(tp)
+        print("PASS test_v10_organic_preserves_recessed_features_and_rejects_false_sor")
+        test_v10_upright_pull_axis_and_prehollowed_single_wall_dfm(tp)
+        print("PASS test_v10_upright_pull_axis_and_prehollowed_single_wall_dfm")
+        test_v10_bilateral_clamshell_closed_handle_deadlock_free(tp)
+        print("PASS test_v10_bilateral_clamshell_closed_handle_deadlock_free")

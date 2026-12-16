@@ -107,8 +107,8 @@ def _mirror_error_stats(
     theta: float,
     x_shift: float,
     roll_rad: float,
-) -> Tuple[float, float, float, float]:
-    """Evaluate mean, p90, p95, and p99 symmetric distance for plane defined by yaw theta, x_shift, and small roll."""
+) -> Tuple[float, float, float, float, float]:
+    """Evaluate mean, p90, p95, p99, and p99.8 symmetric distance for plane defined by yaw theta, x_shift, and small roll."""
     c_t, s_t = np.cos(-theta), np.sin(-theta)
     x0 = pts[:, 0] * c_t - pts[:, 1] * s_t
     y0 = pts[:, 0] * s_t + pts[:, 1] * c_t
@@ -140,19 +140,19 @@ def _mirror_error_stats(
     c_p, s_p = np.cos(theta), np.sin(theta)
     p_back = np.column_stack([xm * c_p - ym * s_p, xm * s_p + ym * c_p, zm])
     dists, _ = tree.query(p_back, k=1)
-    p90, p95, p99 = np.percentile(dists, [90, 95, 99])
-    return float(np.mean(dists)), float(p90), float(p95), float(p99)
+    p90, p95, p99, p998 = np.percentile(dists, [90, 95, 99, 99.8])
+    return float(np.mean(dists)), float(p90), float(p95), float(p99), float(p998)
 
 
 def _mirror_error(pts: np.ndarray, tree: cKDTree, theta: float, x_shift: float, roll_rad: float) -> Tuple[float, float]:
     """Evaluate mean and p90 symmetric distance for plane defined by yaw theta, x_shift, and small roll."""
-    m_d, p90_d, _, _ = _mirror_error_stats(pts, tree, theta, x_shift, roll_rad)
+    m_d, p90_d, _, _, _ = _mirror_error_stats(pts, tree, theta, x_shift, roll_rad)
     return m_d, p90_d
 
 
 def _find_symmetry_plane(mesh: trimesh.Trimesh, max_roll_deg: float = 5.0) -> Dict[str, Any]:
     """Search global bilateral symmetry plane (yaw in [0, pi), x_shift, small roll)."""
-    n_pts = min(5000, max(1500, len(mesh.faces)))
+    n_pts = min(9000, max(2000, len(mesh.faces)))
     pts, _ = trimesh.sample.sample_surface(mesh, n_pts, seed=42)
     center_xy = np.mean(pts[:, :2], axis=0)
     pts_c = pts.copy()
@@ -208,7 +208,7 @@ def _find_symmetry_plane(mesh: trimesh.Trimesh, max_roll_deg: float = 5.0) -> Di
                 best_mean, best_p90 = m_d, p_d
                 best_params = (float(res.x[0]), float(res.x[1]), float(res.x[2]))
 
-    best_mean, best_p90, best_p95, best_p99 = _mirror_error_stats(
+    best_mean, best_p90, best_p95, best_p99, best_p998 = _mirror_error_stats(
         pts_c, tree, float(best_params[0]), float(best_params[1]), float(best_params[2])
     )
     diag = max(float(np.linalg.norm(mesh.extents)), 1e-6)
@@ -221,10 +221,12 @@ def _find_symmetry_plane(mesh: trimesh.Trimesh, max_roll_deg: float = 5.0) -> Di
         "p90_dist_mm": best_p90,
         "p95_dist_mm": best_p95,
         "p99_dist_mm": best_p99,
+        "p998_dist_mm": best_p998,
         "mean_ratio": best_mean / diag,
         "p90_ratio": best_p90 / diag,
         "p95_ratio": best_p95 / diag,
         "p99_ratio": best_p99 / diag,
+        "p998_ratio": best_p998 / diag,
     }
 
 
@@ -397,24 +399,30 @@ def align_and_symmetrize(
         p90_lim = min(float(config.sym_auto_p90_ratio), 0.0135)
         p95_lim = 0.0151
         p99_lim = 0.0225
+        p998_lim = 0.0225
     else:
         mean_lim = min(float(config.sym_auto_mean_ratio), 0.0150)
         p90_lim = min(float(config.sym_auto_p90_ratio), 0.0220)
         p95_lim = 0.0240
         p99_lim = 0.0340
+        p998_lim = 0.0420
 
     auto_tail_pass = (
         sym_info["mean_ratio"] <= mean_lim
         and sym_info["p90_ratio"] <= p90_lim
         and sym_info["p95_ratio"] <= p95_lim
         and sym_info["p99_ratio"] <= p99_lim
+        and sym_info["p998_ratio"] <= p998_lim
     )
     should_sym = (config.symmetry == "force") or (config.symmetry == "auto" and auto_tail_pass)
     skip_reason = None
     if config.symmetry == "off":
         skip_reason = "symmetry_off"
     elif not should_sym:
-        skip_reason = f"asymmetric_tail_preserved(mode={eff_mode},mean={sym_info['mean_ratio']:.4f},p95={sym_info['p95_ratio']:.4f},p99={sym_info['p99_ratio']:.4f})"
+        skip_reason = (
+            f"asymmetric_tail_preserved(mode={eff_mode},mean={sym_info['mean_ratio']:.4f},"
+            f"p95={sym_info['p95_ratio']:.4f},p99={sym_info['p99_ratio']:.4f},p998={sym_info['p998_ratio']:.4f})"
+        )
 
     sym_enforce_meta: Dict[str, Any] = {"applied": False, "reason": skip_reason or "skipped_by_mode_or_threshold"}
     if should_sym and config.symmetry != "off":
@@ -454,6 +462,7 @@ def align_and_symmetrize(
         "pre_sym_p90_ratio": float(sym_info["p90_ratio"]),
         "pre_sym_p95_ratio": float(sym_info["p95_ratio"]),
         "pre_sym_p99_ratio": float(sym_info["p99_ratio"]),
+        "pre_sym_p998_ratio": float(sym_info["p998_ratio"]),
         "post_sym_mean_dist_mm": float(np.mean(v2m_dists)),
         "post_sym_p90_dist_mm": float(np.percentile(v2m_dists, 90)),
         "ground_vertices_snapped": snapped_ground,

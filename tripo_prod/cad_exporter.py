@@ -63,7 +63,7 @@ import trimesh
 from .blender_backend import run_blender_quad_remesh_for_nurbs
 from .config import OptimizationConfig
 from .diagnostics import bounded_closest_distances
-from .preprocess import vtk_isosurface, vtk_voxelize_solid
+from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
 from .primitives import PrimitiveModel, PrimitivePatch
 
 
@@ -668,6 +668,7 @@ def _try_build_surface_of_revolution(
     zs: List[float] = []
     rs: List[float] = []
     stds: List[float] = []
+    spreads: List[float] = []
     weights: List[int] = []
 
     for k in range(n_slices):
@@ -686,6 +687,8 @@ def _try_build_surface_of_revolution(
         zs.append(0.5 * float(z_edges[k] + z_edges[k + 1]))
         rs.append(float(np.median(r)))
         stds.append(float(np.std(r)))
+        if cnt >= 30:
+            spreads.append(float(np.percentile(r, 98.5) - np.percentile(r, 1.5)))
         weights.append(cnt)
 
     if len(zs) < int(0.88 * n_slices):
@@ -697,6 +700,10 @@ def _try_build_surface_of_revolution(
     p95_std = float(np.percentile(std_arr, 95))
     if mean_std > 0.011 * diag or p95_std > 0.024 * diag:
         return None
+    if spreads:
+        sp_arr = np.asarray(spreads, dtype=np.float64)
+        if float(np.percentile(sp_arr, 90)) > 0.014 * diag or float(np.max(sp_arr)) > 0.022 * diag:
+            return None
 
     # Bottom and top end-cap outer radii
     bot_mask = pts[:, 2] <= z0 + 0.012 * h
@@ -764,7 +771,15 @@ def _try_build_surface_of_revolution(
         if ws != 1 or not out_step.exists():
             return None
         rt = _verify_step_roundtrip(out_step, mesh)
-        if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.012 * diag:
+        if (
+            not rt.get("step_valid")
+            or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.012 * diag
+            or float(rt.get("roundtrip_p95_mm", 1e9)) > 0.0055 * diag
+        ):
+            try:
+                out_step.unlink()
+            except OSError:
+                pass
             return None
 
         return {
@@ -1171,37 +1186,25 @@ def audit_bezier_patch_continuity(
     }
 
 
-def _try_build_pn_quad_nurbs_solid(
+def _build_single_island_nurbs_shape(
     mesh: trimesh.Trimesh,
-    out_step: Path,
-    diag: float,
+    tmp_dir: Path,
+    tag: str,
+    target_quads: int,
     config: OptimizationConfig,
-) -> Optional[Dict[str, Any]]:
-    """Tier C: Watertight G2 Catmull-Clark SubD or PN-Quad bicubic Bezier NURBS closed solid."""
-    if not (config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists()):
-        return None
-
-    genus, sharp_ratio = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
-    target_quads = int(
-        min(
-            4800,
-            max(
-                config.cad_nurbs_quads,
-                config.cad_nurbs_quads + 450 * genus + int(1800 * min(sharp_ratio, 0.35)),
-            ),
-        )
-    )
+) -> Optional[Tuple[Any, bool, str, Dict[str, Any], Dict[str, Any]]]:
+    """Remesh one connected mesh island to quads and build a C0/G2 closed Bezier NURBS shape."""
+    _, sharp_ratio = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
     preserve_sharp = bool(sharp_ratio >= 0.045)
-
-    tmp_stl = out_step.parent / "_tmp_nurbs_in.stl"
-    tmp_json = out_step.parent / "_tmp_nurbs_quad.json"
+    tmp_stl = tmp_dir / f"_tmp_nurbs_{tag}.stl"
+    tmp_json = tmp_dir / f"_tmp_nurbs_{tag}.json"
     mesh.export(str(tmp_stl))
     try:
         qmeta = run_blender_quad_remesh_for_nurbs(
             blender_exe=config.blender_exe,
             in_stl_mm=tmp_stl,
             out_json=tmp_json,
-            target_quads=target_quads,
+            target_quads=int(max(240, target_quads)),
             preserve_sharp=preserve_sharp,
         )
         payload = json.loads(tmp_json.read_text(encoding="utf-8"))
@@ -1252,40 +1255,129 @@ def _try_build_pn_quad_nurbs_solid(
             continue
 
         cand_shape, is_closed = _sew_and_solidify(bz_faces, tol=0.05, unify=False)
-        if cand_shape is None:
-            continue
-
-        w = STEPControl_Writer()
-        w.Transfer(cand_shape, STEPControl_AsIs)
-        ws = w.Write(str(out_step))
-        if ws != 1 or not out_step.exists():
-            continue
-
-        rt = _verify_step_roundtrip(out_step, mesh)
-        if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.015 * diag:
-            continue
-
-        return {
-            "write_ok": True,
-            "cad_tier": "pn_quad_nurbs",
-            "nurbs_continuity": cont_label,
-            "is_closed_solid": bool(is_closed),
-            "analytical_patches_built": 0,
-            "analytical_patches_fallback": 0,
-            "analytical_area_pct": 0.0,
-            "nurbs_quad_area_pct": 100.0,
-            "facet_area_pct": 0.0,
-            "nurbs_quad_stats": {
-                **qmeta,
-                "mesh_genus": int(genus),
-                "sharp_edge_ratio": round(float(sharp_ratio), 4),
-                "target_quads_requested": int(target_quads),
-                **cont_info,
-            },
-            **rt,
-        }
-
+        if cand_shape is not None:
+            return cand_shape, bool(is_closed), cont_label, qmeta, cont_info
     return None
+
+
+def _try_build_pn_quad_nurbs_solid(
+    mesh: trimesh.Trimesh,
+    out_step: Path,
+    diag: float,
+    config: OptimizationConfig,
+) -> Optional[Dict[str, Any]]:
+    """Tier C: Watertight G2 Catmull-Clark SubD or PN-Quad bicubic Bezier NURBS closed solid (single or multi-island)."""
+    if not (config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists()):
+        return None
+
+    genus, sharp_ratio = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
+    target_quads = int(
+        min(
+            4800,
+            max(
+                config.cad_nurbs_quads,
+                config.cad_nurbs_quads + 450 * genus + int(1800 * min(sharp_ratio, 0.35)),
+            ),
+        )
+    )
+
+    sig_comps: List[trimesh.Trimesh] = []
+    try:
+        man = to_manifold(mesh)
+        if man is not None:
+            raw_c = sorted([c for c in man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+            if len(raw_c) >= 2:
+                v_cut = max(15.0, 0.015 * float(raw_c[0].volume()))
+                kept = [c for c in raw_c if float(c.volume()) >= v_cut]
+                if 2 <= len(kept) <= 4:
+                    sig_comps = [from_manifold(c) for c in kept]
+    except Exception:
+        sig_comps = []
+
+    if len(sig_comps) >= 2:
+        total_a = max(sum(float(c.area) for c in sig_comps), 1e-6)
+        builder = BRep_Builder()
+        comp_shape = TopoDS_Compound()
+        builder.MakeCompound(comp_shape)
+        island_qmetas: List[Dict[str, Any]] = []
+        island_conts: List[Dict[str, Any]] = []
+        cont_labels: List[str] = []
+        all_closed = True
+        built_all = True
+        for ci, c_mesh in enumerate(sig_comps):
+            tq_i = int(max(360, round(target_quads * (float(c_mesh.area) / total_a))))
+            sub_res = _build_single_island_nurbs_shape(c_mesh, out_step.parent, f"isl{ci}", tq_i, config)
+            if sub_res is None:
+                built_all = False
+                break
+            c_sh, c_closed, c_lbl, c_qm, c_ci = sub_res
+            builder.Add(comp_shape, c_sh)
+            all_closed = all_closed and bool(c_closed)
+            cont_labels.append(c_lbl)
+            island_qmetas.append(c_qm)
+            island_conts.append(c_ci)
+
+        if built_all and island_qmetas:
+            w = STEPControl_Writer()
+            w.Transfer(comp_shape, STEPControl_AsIs)
+            ws = w.Write(str(out_step))
+            if ws == 1 and out_step.exists():
+                rt = _verify_step_roundtrip(out_step, mesh)
+                if rt.get("step_valid") and float(rt.get("roundtrip_chamfer_mm", 1e9)) <= 0.018 * diag:
+                    return {
+                        "write_ok": True,
+                        "cad_tier": "pn_quad_nurbs",
+                        "nurbs_continuity": cont_labels[0],
+                        "is_closed_solid": bool(all_closed),
+                        "analytical_patches_built": 0,
+                        "analytical_patches_fallback": 0,
+                        "analytical_area_pct": 0.0,
+                        "nurbs_quad_area_pct": 100.0,
+                        "facet_area_pct": 0.0,
+                        "nurbs_quad_stats": {
+                            "multi_island_count": len(sig_comps),
+                            "mesh_genus": int(genus),
+                            "sharp_edge_ratio": round(float(sharp_ratio), 4),
+                            "target_quads_requested": int(target_quads),
+                            "islands": island_qmetas,
+                            "max_c0_seam_gap_mm": max(float(ci.get("max_c0_seam_gap_mm", 0.0)) for ci in island_conts),
+                        },
+                        **rt,
+                    }
+
+    sub_single = _build_single_island_nurbs_shape(mesh, out_step.parent, "main", target_quads, config)
+    if sub_single is None:
+        return None
+    cand_shape, is_closed, cont_label, qmeta, cont_info = sub_single
+    w = STEPControl_Writer()
+    w.Transfer(cand_shape, STEPControl_AsIs)
+    ws = w.Write(str(out_step))
+    if ws != 1 or not out_step.exists():
+        return None
+
+    rt = _verify_step_roundtrip(out_step, mesh)
+    if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.015 * diag:
+        return None
+
+    return {
+        "write_ok": True,
+        "cad_tier": "pn_quad_nurbs",
+        "nurbs_continuity": cont_label,
+        "is_closed_solid": bool(is_closed),
+        "analytical_patches_built": 0,
+        "analytical_patches_fallback": 0,
+        "analytical_area_pct": 0.0,
+        "nurbs_quad_area_pct": 100.0,
+        "facet_area_pct": 0.0,
+        "nurbs_quad_stats": {
+            **qmeta,
+            "mesh_genus": int(genus),
+            "sharp_edge_ratio": round(float(sharp_ratio), 4),
+            "target_quads_requested": int(target_quads),
+            **cont_info,
+        },
+        **rt,
+    }
 
 
 def export_hybrid_step(
@@ -1324,6 +1416,7 @@ def export_hybrid_step(
     # Tier B: Analytical Plane / Cylinder / Cone / Sphere + unified facets
     genus_b, _ = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
     valid_faces: List[Any] = []
+    face_sources: List[Tuple[Any, np.ndarray]] = []
     analytical_area = 0.0
     facet_area = 0.0
     analytical_built = 0
@@ -1331,6 +1424,8 @@ def export_hybrid_step(
     total_facet_budget = min(14000, max(6000, 5000 + 120 * len(prim_model.patches) + 1000 * genus_b))
 
     for patch in prim_model.patches.values():
+        p_pts_idx = np.unique(faces[patch.face_indices].ravel())
+        p_cen = np.mean(verts[p_pts_idx], axis=0) if len(p_pts_idx) > 0 else np.zeros(3)
         built: List[Any] = []
         if patch.ptype == "plane":
             pf = _build_plane_face(verts, faces, patch, diag)
@@ -1351,6 +1446,8 @@ def export_hybrid_step(
 
         if built:
             valid_faces.extend(built)
+            for bf in built:
+                face_sources.append((bf, p_cen))
             analytical_area += patch.area
             analytical_built += 1
         else:
@@ -1360,6 +1457,8 @@ def export_hybrid_step(
             ffaces = _build_facet_faces(verts, faces, patch.face_indices, max_tris=share)
             valid_ffaces = [ff for ff in ffaces if BRepCheck_Analyzer(ff).IsValid()]
             valid_faces.extend(valid_ffaces)
+            for ff in valid_ffaces:
+                face_sources.append((ff, p_cen))
             facet_area += patch.area
 
     unify_needed = facet_area > 0.05 * total_area
@@ -1379,8 +1478,63 @@ def export_hybrid_step(
     if final_shape is None:
         final_shape, is_closed_solid = _sew_and_solidify(valid_faces, 0.005, unify=unify_needed)
 
-    # If mixed analytical+freeform patches still leave an open shell, fallback to watertight Tier C NURBS or manifold B-Rep solid
     used_closed_fb = False
+    # If a multi-body assembly didn't close as a single compound, close each disconnected body individually
+    # so closed analytical bodies keep CYLINDRICAL_SURFACE / PLANE solids instead of falling back wholesale to facets!
+    if (not is_closed_solid) and est_analytical_pct >= 25.0:
+        try:
+            man_mb = to_manifold(mesh)
+            if man_mb is not None:
+                raw_mb = sorted([c for c in man_mb.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+                if len(raw_mb) >= 2:
+                    v_cut_mb = max(15.0, 0.015 * float(raw_mb[0].volume()))
+                    kept_mb = [from_manifold(c) for c in raw_mb if float(c.volume()) >= v_cut_mb]
+                    if 2 <= len(kept_mb) <= 4:
+                        comp_trees = [cKDTree(np.asarray(cm.vertices, dtype=np.float64)) for cm in kept_mb]
+                        per_comp_faces: List[List[Any]] = [[] for _ in kept_mb]
+                        for bf, fc_pt in face_sources:
+                            best_ci = min(range(len(comp_trees)), key=lambda ci: float(comp_trees[ci].query(fc_pt, k=1)[0]))
+                            per_comp_faces[best_ci].append(bf)
+                        comp_solids: List[Any] = []
+                        any_fb = False
+                        from .assembly import _mesh_to_ocp_solid
+
+                        for ci, c_faces in enumerate(per_comp_faces):
+                            c_sh, c_cl = None, False
+                            if c_faces:
+                                for tol_c in (tight_tol, max(0.14, 0.0012 * diag), max(0.35, 0.0028 * diag)):
+                                    c_sh_try, c_cl_try = _sew_and_solidify(c_faces, float(tol_c), unify=unify_needed)
+                                    if c_sh_try is not None and c_cl_try:
+                                        c_sh, c_cl = c_sh_try, True
+                                        break
+                            if c_cl and c_sh is not None:
+                                comp_solids.append(c_sh)
+                            else:
+                                any_fb = True
+                                c_m = kept_mb[ci]
+                                c_sub = None
+                                if config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists():
+                                    n_res = _build_single_island_nurbs_shape(c_m, out_step.parent, f"tb_{ci}", 640, config)
+                                    if n_res is not None and n_res[1]:
+                                        c_sub = n_res[0]
+                                if c_sub is None:
+                                    c_sub = _mesh_to_ocp_solid(c_m, max_tris=2200)
+                                if c_sub is not None and BRepCheck_Analyzer(c_sub).IsValid():
+                                    comp_solids.append(c_sub)
+                        if len(comp_solids) == len(kept_mb):
+                            b_mb = BRep_Builder()
+                            cmp_mb = TopoDS_Compound()
+                            b_mb.MakeCompound(cmp_mb)
+                            for cs in comp_solids:
+                                b_mb.Add(cmp_mb, cs)
+                            if BRepCheck_Analyzer(cmp_mb).IsValid():
+                                final_shape = cmp_mb
+                                is_closed_solid = True
+                                used_closed_fb = any_fb
+        except Exception:
+            pass
+
+    # If mixed analytical+freeform patches still leave an open shell, fallback to watertight Tier C NURBS or manifold B-Rep solid
     if (not is_closed_solid) and est_analytical_pct < 85.0:
         nurbs_fallback = _try_build_pn_quad_nurbs_solid(mesh, out_step, diag, config)
         if nurbs_fallback is not None and nurbs_fallback.get("is_closed_solid"):

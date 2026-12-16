@@ -19,10 +19,12 @@ from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.STEPControl import STEPControl_Reader
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
+from scipy.ndimage import binary_fill_holes, distance_transform_edt, gaussian_filter
 from scipy.spatial import cKDTree
+from shapely.geometry import Polygon
 import trimesh
 
-from .assembly import _mesh_to_ocp_solid
+from .assembly import _mesh_to_ocp_solid, _slice_polys_2d
 from .config import OptimizationConfig
 from .draft_mold import (
     DraftAudit,
@@ -64,7 +66,7 @@ from .parting_line import (
     extract_parting_surface,
     split_along_parting_surface,
 )
-from .preprocess import from_manifold, to_manifold
+from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
 from .primitives import PrimitiveModel
 
 
@@ -114,6 +116,7 @@ def _render_factory_qa(
     comp_meshes: List[Tuple[str, trimesh.Trimesh]],
     report: Dict[str, Any],
     out_png: Path,
+    overmold_parts: Optional[List[Tuple[str, trimesh.Trimesh]]] = None,
 ) -> Path:
     """Render 6-panel visual QA sheet inspecting draft heatmap, parting groove, exploded components, cutaway & interior."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -185,9 +188,12 @@ def _render_factory_qa(
 
     # 2. Assembled Post-DFM Shell + Contoured Parting Line
     ax2 = fig.add_subplot(232, projection="3d", facecolor="#F8FAFC")
+    assm_items = [(upper_mesh, (0.20, 0.48, 0.82, 1.0), 1.0), (lower_mesh, (0.84, 0.50, 0.18, 1.0), 1.0)]
+    for _, om_m in (overmold_parts or []):
+        assm_items.append((om_m, (0.20, 0.24, 0.30, 1.0), 1.0))
     _plot_3d(
         ax2,
-        [(upper_mesh, (0.20, 0.48, 0.82, 1.0), 1.0), (lower_mesh, (0.84, 0.50, 0.18, 1.0), 1.0)],
+        assm_items,
         center,
         half,
         f"2. Post-DFM Parting ({parting.mode}, ΔZ={2.0*parting.z_amplitude_mm:.1f}mm) & Reveal",
@@ -195,7 +201,7 @@ def _render_factory_qa(
     pts_c = parting.contour_xyz
     ax2.plot(pts_c[:, 0], pts_c[:, 1], pts_c[:, 2], color="#DC2626", linewidth=2.2)
 
-    # 3. Exploded Assembly + Packaging Internals
+    # 3. Exploded Assembly + Packaging Internals + 2K Overmolding
     ax3 = fig.add_subplot(233, projection="3d", facecolor="#F8FAFC")
     sh = max(0.32 * float(gmax[2] - gmin[2]), 18.0)
     u_exp = upper_mesh.copy()
@@ -205,6 +211,14 @@ def _render_factory_qa(
     exp_items = [(u_exp, (0.20, 0.48, 0.82, 1.0), 0.92), (l_exp, (0.84, 0.50, 0.18, 1.0), 0.92)]
     for _, cm in comp_meshes:
         exp_items.append((cm, (0.12, 0.72, 0.44, 1.0), 1.0))
+    for _, om_m in (overmold_parts or []):
+        om_e = om_m.copy()
+        d_rad = om_e.centroid - center
+        d_rad[2] = 0.0
+        n_rad = float(np.linalg.norm(d_rad))
+        shift_v = (d_rad / n_rad * (0.42 * sh)) if n_rad > 1e-4 else np.array([0.0, 0.0, 0.25 * sh])
+        om_e.apply_translation([shift_v[0], shift_v[1], 0.18 * sh])
+        exp_items.append((om_e, (0.20, 0.24, 0.30, 1.0), 1.0))
     _plot_3d(
         ax3,
         exp_items,
@@ -217,10 +231,13 @@ def _render_factory_qa(
     ax4 = fig.add_subplot(234, facecolor="#FFFFFF")
     sec_orig = np.array([center[0], center[1], center[2]], dtype=np.float64)
     sec_n = np.array([0.0, 1.0, 0.0])
-    for m_obj, col_hex, lbl in [
+    cut_items = [
         (upper_mesh, "#1D4ED8", "Upper Housing"),
         (lower_mesh, "#EA580C", "Lower Housing"),
-    ] + [(cm, "#059669", cname) for cname, cm in comp_meshes]:
+    ] + [(cm, "#059669", cname) for cname, cm in comp_meshes]
+    for idx_om, (_, om_m) in enumerate(overmold_parts or []):
+        cut_items.append((om_m, "#334155", "2K TPE Grip" if idx_om == 0 else None))
+    for m_obj, col_hex, lbl in cut_items:
         sec = m_obj.section(plane_origin=sec_orig, plane_normal=sec_n)
         if sec is not None:
             first = True
@@ -272,15 +289,139 @@ def _render_factory_qa(
             else ""
         ),
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v0.9.1] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v1.0.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v0.9.1)", fontsize=10.5, fontweight="bold")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v1.0.0)", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
     plt.close(fig)
     return out_png
+
+
+def _seal_prehollowed_open_cavity_for_dfm(
+    base_man: m3d.Manifold,
+    base_mesh: trimesh.Trimesh,
+    wall_mm: float,
+) -> Tuple[m3d.Manifold, trimesh.Trimesh, Optional[m3d.Manifold], Optional[m3d.Manifold], Dict[str, Any]]:
+    """Detect pre-shelled/open-top vessel cavities and normalize into a clean solid outer envelope + top port cutters."""
+    if len(base_mesh.faces) < 24:
+        return base_man, base_mesh, None, None, {"prehollowed_sealed": False}
+
+    eval_m = base_mesh
+    if len(base_mesh.faces) > 22000:
+        try:
+            vs_s, fs_s = fast_simplification.simplify(
+                np.asarray(base_mesh.vertices, dtype=np.float64),
+                np.asarray(base_mesh.faces, dtype=np.int64),
+                target_count=20000,
+                agg=4,
+            )
+            eval_m = trimesh.Trimesh(vertices=vs_s, faces=fs_s, process=False)
+            eval_m.fix_normals()
+        except Exception:
+            eval_m = base_mesh
+
+    bmin, bmax = eval_m.bounds
+    ext = np.maximum(bmax - bmin, 1e-6)
+    h = float(ext[2])
+    if h < 20.0:
+        return base_man, base_mesh, None, None, {"prehollowed_sealed": False}
+
+    ux = np.array([1.0, 0.0, 0.0])
+    uy = np.array([0.0, 1.0, 0.0])
+    uz = np.array([0.0, 0.0, 1.0])
+    hollow_slices = 0
+    for z in np.linspace(float(bmin[2]) + 0.20 * h, float(bmin[2]) + 0.82 * h, 9):
+        pls = _slice_polys_2d(eval_m, np.array([0.0, 0.0, float(z)]), ux, uy, uz)
+        if any(
+            len(p.interiors) > 0 and sum(Polygon(ir).area for ir in p.interiors) >= 0.06 * max(p.area, 1e-6)
+            for p in pls
+        ):
+            hollow_slices += 1
+
+    if hollow_slices < 4:
+        return base_man, base_mesh, None, None, {"prehollowed_sealed": False}
+
+    # Scan upper dome [78%..98% H] to extract functional top mist/pouring opening polygons before filling cavity
+    z_throat = float(bmin[2]) + 0.88 * h
+    throat_holes: List[Polygon] = []
+    for z_u in np.linspace(float(bmin[2]) + 0.78 * h, float(bmin[2]) + 0.98 * h, 24):
+        pls_u = _slice_polys_2d(eval_m, np.array([0.0, 0.0, float(z_u)]), ux, uy, uz)
+        holes_u = [Polygon(ir) for p in pls_u for ir in p.interiors if Polygon(ir).area >= 6.0]
+        if holes_u:
+            z_throat = float(z_u)
+            throat_holes = holes_u
+
+    diag = max(float(np.linalg.norm(ext)), 1.0)
+    pitch = float(np.clip(diag / 165.0, 0.55, 1.05))
+    origin = bmin - 3.0 * pitch
+    gmax = bmax + 3.0 * pitch
+    shape = tuple(int(x) for x in (np.ceil((gmax - origin) / pitch).astype(int) + 1))
+    occ = vtk_voxelize_solid(base_mesh, origin=origin, spacing=pitch, shape=shape)
+    occ_zf = np.stack([binary_fill_holes(occ[:, :, k]) for k in range(shape[2])], axis=2)
+    cav = occ_zf & (~occ)
+    if int(np.sum(cav)) < 12:
+        return base_man, base_mesh, None, None, {"prehollowed_sealed": False}
+
+    dist_ext = distance_transform_edt(occ_zf).astype(np.float32) * np.float32(pitch)
+    sdf_cav = (distance_transform_edt(~cav) - distance_transform_edt(cav)).astype(np.float32) * np.float32(pitch)
+    margin_ext = float(max(1.0, 0.42 * wall_mm))
+    field_plug = np.minimum(-(sdf_cav - np.float32(0.95 * pitch)), dist_ext - np.float32(margin_ext))
+    field_plug = gaussian_filter(field_plug, sigma=0.7).astype(np.float32)
+
+    plug_mesh = vtk_isosurface(field_plug, origin=origin, spacing=pitch, level=0.0)
+    plug_man = to_manifold(plug_mesh) if len(plug_mesh.faces) >= 12 else None
+    if plug_man is None or plug_man.volume() <= 10.0:
+        return base_man, base_mesh, None, None, {"prehollowed_sealed": False}
+
+    sealed_man = base_man + plug_man
+    comps = sorted([c for c in sealed_man.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+    if not comps:
+        return base_man, base_mesh, None, None, {"prehollowed_sealed": False}
+    thresh = max(15.0, 0.025 * float(comps[0].volume()))
+    kept = [c for c in comps if float(c.volume()) >= thresh] or [comps[0]]
+    sealed_man = kept[0] if len(kept) == 1 else m3d.Manifold.compose(kept)
+    sealed_mesh = from_manifold(sealed_man)
+
+    def _extrude_holes(polys: List[Polygon], buf_mm: float, z0: float, z1: float) -> Optional[m3d.Manifold]:
+        parts: List[m3d.Manifold] = []
+        h_ext = max(z1 - z0, 1.0)
+        for ph in polys:
+            pg = ph.buffer(buf_mm) if abs(buf_mm) > 1e-6 else ph
+            geoms = [pg] if isinstance(pg, Polygon) else [g for g in getattr(pg, "geoms", []) if isinstance(g, Polygon)]
+            for g in geoms:
+                if g.is_empty or g.area < 4.0:
+                    continue
+                coords = np.asarray(g.exterior.coords, dtype=np.float64)[:-1, :2]
+                if len(coords) >= 3:
+                    parts.append(m3d.Manifold.extrude(m3d.CrossSection([coords]), h_ext).translate([0.0, 0.0, z0]))
+        if not parts:
+            return None
+        out = parts[0]
+        for pm in parts[1:]:
+            out = out + pm
+        return out
+
+    z_cut_lo = max(float(bmin[2]) + 0.58 * h, float(z_throat) - max(4.5 * wall_mm, 14.0))
+    z_cut_hi = float(bmax[2]) + 6.0
+    port_cutter = _extrude_holes(throat_holes, -0.15, z_cut_lo, z_cut_hi)
+    port_keepout = _extrude_holes(throat_holes, 3.2, z_cut_lo - 4.0, z_cut_hi)
+
+    return (
+        sealed_man,
+        sealed_mesh,
+        port_cutter,
+        port_keepout,
+        {
+            "prehollowed_sealed": True,
+            "hollow_slices_detected": int(hollow_slices),
+            "throat_z_mm": round(float(z_throat), 2),
+            "top_ports_preserved": int(len(throat_holes)),
+            "plug_volume_cm3": round(float(plug_man.volume()) / 1000.0, 2),
+        },
+    )
 
 
 def run_factory_dfm_pipeline(
@@ -342,6 +483,9 @@ def run_factory_dfm_pipeline(
 
     base_man, base_body_count = _keep_significant_manifold(base_man)
     base_mesh = from_manifold(base_man)
+    base_man, base_mesh, preserved_port_cutter, preserved_port_keepout, prehollow_meta = (
+        _seal_prehollowed_open_cavity_for_dfm(base_man, base_mesh, wall)
+    )
     if len(base_mesh.faces) > 100_000:
         try:
             vs_d, fs_d = fast_simplification.simplify(
@@ -393,6 +537,11 @@ def run_factory_dfm_pipeline(
         )
     tonnage_meta["world_pull_axis"] = world_pull_axis
     tonnage_meta["world_to_mold_matrix"] = T_world_to_mold.tolist()
+    if not np.allclose(T_world_to_mold, np.eye(4)):
+        if preserved_port_cutter is not None:
+            preserved_port_cutter = preserved_port_cutter.transform(T_world_to_mold[:3, :])
+        if preserved_port_keepout is not None:
+            preserved_port_keepout = preserved_port_keepout.transform(T_world_to_mold[:3, :])
 
     # F1: Initial Parting Surface Extraction (#5)
     parting_init = extract_parting_surface(base_mesh, mode=parting_mode)
@@ -544,6 +693,12 @@ def run_factory_dfm_pipeline(
             keepout_man = ko_list[0] if len(ko_list) == 1 else m3d.Manifold.compose(ko_list)
 
     port_keepout_man = build_port_keepout_manifold(spec, skin_mesh, margin_mm=3.5)
+    if preserved_port_keepout is not None and preserved_port_keepout.volume() > 1e-2:
+        port_keepout_man = (
+            preserved_port_keepout
+            if port_keepout_man is None
+            else (port_keepout_man + preserved_port_keepout)
+        )
 
     pack_feat_meta: Dict[str, Any] = {"standoffs_built": 0, "retention_cradles_built": 0, "ports_cut": []}
     if spec is not None and has_hollow_cavity:
@@ -624,6 +779,10 @@ def run_factory_dfm_pipeline(
             if c is not None:
                 lower_man = lower_man - c
                 upper_man = upper_man - c
+
+    if preserved_port_cutter is not None and preserved_port_cutter.volume() > 1e-2:
+        upper_man = upper_man - preserved_port_cutter
+        lower_man = lower_man - preserved_port_cutter
 
     ov_final = float((upper_man ^ lower_man).volume())
     if ov_final > 1e-6:
@@ -894,7 +1053,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "0.9.1",
+        "version": "1.0.0",
         "material": {
             "name": material.name,
             "display_name": material.display_name,
@@ -904,6 +1063,7 @@ def run_factory_dfm_pipeline(
             "allowable_strain_pct": material.allowable_strain_pct,
         },
         "wall_mm": round(wall, 3),
+        "prehollow_normalization": prehollow_meta,
         "mold_tonnage": tonnage_meta,
         "draft_reconstruction": draft_rec_meta,
         "draft_pre": draft_pre.to_summary_dict(),
@@ -928,6 +1088,7 @@ def run_factory_dfm_pipeline(
         comp_meshes=comp_meshes,
         report=report,
         out_png=out_dir / "factory_dfm_qa.png",
+        overmold_parts=overmold_parts,
     )
     files["factory_dfm_qa_png"] = str(qa_png)
 
@@ -936,7 +1097,7 @@ def run_factory_dfm_pipeline(
     files["report_json"] = str(rep_json)
 
     md_lines = [
-        f"# Factory DFM Engineering Report (`{stem}` — v0.9.1)",
+        f"# Factory DFM Engineering Report (`{stem}` — v1.0.0)",
         "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",

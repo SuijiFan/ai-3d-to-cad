@@ -820,6 +820,18 @@ def split_solid_curved_global(
     if not kept_neg:
         kept_neg = neg_comps[:1]
 
+    try:
+        pos_u = m3d.Manifold.compose(kept_pos) if len(kept_pos) > 1 else kept_pos[0]
+        disjoint_neg: List[m3d.Manifold] = []
+        for cn in kept_neg:
+            d_cn = cn - pos_u
+            if d_cn.status() == m3d.Error.NoError and d_cn.volume() > 1e-2:
+                disjoint_neg.extend([c for c in d_cn.decompose() if c.volume() > 1e-2])
+        if disjoint_neg:
+            kept_neg = disjoint_neg
+    except Exception:
+        pass
+
     final_pos = sorted([d for c in kept_pos for d in c.decompose() if d.volume() > 1e-2], key=lambda c: -c.volume())
     final_neg = sorted([d for c in kept_neg for d in c.decompose() if d.volume() > 1e-2], key=lambda c: -c.volume())
     return final_pos, final_neg
@@ -1164,7 +1176,7 @@ def synthesize_joint(
     if resolved_type == "auto":
         if curved_global_meta is not None:
             resolved_type = "dowel_keyed"
-        elif is_annular and wall_est < 6.5:
+        elif is_annular and wall_est <= 16.0:
             resolved_type = "rabbet_lip"
         else:
             resolved_type = "dowel_keyed"
@@ -1203,21 +1215,37 @@ def synthesize_joint(
 
     max_lip_p = p_depth - z_tol - MIN_BLIND_WALL_MM
     max_lip_c = c_depth - MIN_BLIND_WALL_MM
-    if resolved_type == "rabbet_lip" and is_annular and min(max_lip_p, max_lip_c) >= 1.8:
-        lip_len = float(min(4.5, max(1.8, min(p_depth * 0.65, c_depth * 0.75)), max_lip_p, max_lip_c))
+    if resolved_type == "rabbet_lip" and is_annular and min(max_lip_p, max_lip_c) >= 1.4:
+        lip_len = float(min(4.2, max(1.4, min(p_depth * 0.65, c_depth * 0.75)), max_lip_p, max_lip_c))
         outer_raw = Polygon(sec_poly.exterior)
-        hole_raw = Polygon(sec_poly.interiors[0])
-        lip_outer = outer_raw.buffer(-0.48 * wall_est, join_style=2)
-        if isinstance(lip_outer, Polygon) and not lip_outer.is_empty:
-            lip_poly = lip_outer.difference(hole_raw.buffer(-0.02))
+        holes_union = unary_union([Polygon(ir) for ir in sec_poly.interiors])
+        lip_outer = outer_raw.buffer(-0.46 * wall_est, join_style=2)
+        if not lip_outer.is_empty:
+            lip_raw = lip_outer.difference(holes_union.buffer(-0.02))
         else:
-            lip_poly = Polygon()
-        if isinstance(lip_poly, Polygon) and lip_poly.area > max(1.0, 0.25 * sec_poly.area):
-            lip_man = _extrude_polygon_manifold(lip_poly, -(lip_len + half_gap), anchor_reach)
-            # Groove in parent: +xy_tol outward radially, cleared completely into hollow center
-            sock_poly = lip_outer.buffer(xy_tol, join_style=2).difference(hole_raw.buffer(-1.2))
-            sock_man = _extrude_polygon_manifold(sock_poly, -(lip_len + half_gap + z_tol), half_gap + 0.25)
-            if lip_man is not None and sock_man is not None:
+            lip_raw = Polygon()
+        lip_geoms = [lip_raw] if isinstance(lip_raw, Polygon) else [g for g in getattr(lip_raw, "geoms", []) if isinstance(g, Polygon)]
+        valid_lip_geoms = [g for g in lip_geoms if g.area > max(0.8, 0.12 * sec_poly.area)]
+        if valid_lip_geoms:
+            lip_mans = [
+                m for g in valid_lip_geoms
+                for m in [_extrude_polygon_manifold(g, -(lip_len + half_gap), anchor_reach)]
+                if m is not None
+            ]
+            sock_raw = lip_outer.buffer(xy_tol, join_style=2).difference(holes_union.buffer(-1.2))
+            sock_geoms = [sock_raw] if isinstance(sock_raw, Polygon) else [g for g in getattr(sock_raw, "geoms", []) if isinstance(g, Polygon)]
+            sock_mans = [
+                m for g in sock_geoms if g.area > 0.5
+                for m in [_extrude_polygon_manifold(g, -(lip_len + half_gap + z_tol), half_gap + 0.25)]
+                if m is not None
+            ]
+            if lip_mans and sock_mans:
+                lip_man = lip_mans[0]
+                for lm in lip_mans[1:]:
+                    lip_man = lip_man + lm
+                sock_man = sock_mans[0]
+                for sm in sock_mans[1:]:
+                    sock_man = sock_man + sm
                 male_solids.append(lip_man)
                 female_cuts.append(sock_man)
                 insertion_depth = lip_len
@@ -1600,6 +1628,110 @@ def detect_localized_branch_splits(
     return chosen_splits
 
 
+def _detect_horizontal_feature_groove_z(mesh: trimesh.Trimesh) -> Optional[float]:
+    """Detect an existing sharp circumferential horizontal design/parting groove (e.g. tumbler equator seam)."""
+    if len(mesh.faces) < 24:
+        return None
+    bmin, bmax = mesh.bounds
+    ext = bmax - bmin
+    h = float(ext[2])
+    if h < 35.0:
+        return None
+
+    m_eval = mesh
+    if len(mesh.faces) > 80000:
+        try:
+            vs, fs = fast_simplification.simplify(
+                np.asarray(mesh.vertices, dtype=np.float64),
+                np.asarray(mesh.faces, dtype=np.int64),
+                target_count=60000,
+                agg=4,
+            )
+            m_eval = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            m_eval.merge_vertices()
+            m_eval.fix_normals()
+        except Exception:
+            m_eval = mesh
+
+    zs = np.linspace(float(bmin[2]) + 0.22 * h, float(bmax[2]) - 0.22 * h, 72)
+    ux = np.array([1.0, 0.0, 0.0])
+    uy = np.array([0.0, 1.0, 0.0])
+    uz = np.array([0.0, 0.0, 1.0])
+    r_eff = np.zeros(len(zs), dtype=np.float64)
+    n_loops = np.zeros(len(zs), dtype=np.int32)
+    for k, z in enumerate(zs):
+        pls = _slice_polys_2d(m_eval, np.array([0.0, 0.0, float(z)]), ux, uy, uz)
+        n_loops[k] = len(pls)
+        area_k = sum(p.area for p in pls)
+        r_eff[k] = float(np.sqrt(max(area_k, 0.0) / np.pi))
+
+    # Measure sharp horizontal edge density per azimuthal sector at each Z bin
+    verts = np.asarray(m_eval.vertices, dtype=np.float64)
+    edges = np.asarray(m_eval.face_adjacency_edges, dtype=np.int64)
+    angles = np.asarray(m_eval.face_adjacency_angles, dtype=np.float64)
+    cx = 0.5 * float(bmin[0] + bmax[0])
+    cy = 0.5 * float(bmin[1] + bmax[1])
+    h_edge_mids = np.empty((0, 3), dtype=np.float64)
+    if len(edges) > 0 and len(angles) == len(edges):
+        p0 = verts[edges[:, 0]]
+        p1 = verts[edges[:, 1]]
+        dv = p1 - p0
+        el = np.maximum(np.linalg.norm(dv, axis=1), 1e-12)
+        is_horiz = (np.abs(dv[:, 2]) / el <= 0.28) & (angles >= np.radians(12.0))
+        if np.any(is_horiz):
+            h_edge_mids = 0.5 * (p0[is_horiz] + p1[is_horiz])
+
+    dz = float(zs[1] - zs[0])
+    band = max(2.2, 1.6 * dz)
+    band_counts = np.zeros(len(zs), dtype=np.float64)
+    band_covs = np.zeros(len(zs), dtype=np.int32)
+    band_q25 = np.zeros(len(zs), dtype=np.float64)
+    if len(h_edge_mids) > 0:
+        for k in range(len(zs)):
+            near = h_edge_mids[np.abs(h_edge_mids[:, 2] - float(zs[k])) <= band]
+            band_counts[k] = float(len(near))
+            if len(near) >= 12:
+                az = np.arctan2(near[:, 1] - cy, near[:, 0] - cx)
+                bins = np.floor(((az + np.pi) / (2.0 * np.pi)) * 12.0).astype(int) % 12
+                cnts = np.bincount(bins, minlength=12)
+                band_covs[k] = int(np.sum(cnts > 0))
+                band_q25[k] = float(np.percentile(cnts, 25))
+    bg_med = float(np.median(band_counts[5:-5])) if len(band_counts) > 12 else 0.0
+
+    best_score = 0.0
+    best_z: Optional[float] = None
+    for k in range(5, len(zs) - 5):
+        if int(n_loops[k]) != 1 or int(n_loops[k - 3]) != 1 or int(n_loops[k + 3]) != 1:
+            continue
+        r_lo = float(np.max(r_eff[k - 5 : k - 1]))
+        r_hi = float(np.max(r_eff[k + 2 : k + 6]))
+        notch = min(r_lo - float(r_eff[k]), r_hi - float(r_eff[k]))
+        lin_notch = 0.5 * (float(r_eff[k - 2]) + float(r_eff[k + 2])) - float(r_eff[k])
+        bg_sym = abs(r_lo - r_hi) / max(0.5 * (r_lo + r_hi), 1.0)
+        sec_cov = int(band_covs[k])
+        edge_cnt = float(band_counts[k])
+
+        if notch >= max(0.65, 0.0045 * h) and bg_sym <= 0.14:
+            score = notch * (1.0 + 0.12 * sec_cov)
+        elif (
+            sec_cov >= 11
+            and band_q25[k] >= 6.0
+            and edge_cnt >= max(240.0, 5.0 * max(bg_med, 10.0))
+            and max(notch, lin_notch) >= -0.02
+            and bg_sym <= 0.18
+        ):
+            # Sharp 360-degree circumferential horizontal parting seam line even on sloped outer walls
+            score = edge_cnt * 0.01 * (1.0 + max(lin_notch, 0.0))
+        else:
+            continue
+
+        if score > best_score:
+            best_score = score
+            best_z = float(zs[k])
+
+    return best_z
+
+
 def plan_part_splits(
     mesh: trimesh.Trimesh,
     prim_model: Optional[PrimitiveModel],
@@ -1616,8 +1748,8 @@ def plan_part_splits(
     if manual_splits:
         return manual_splits
 
-    use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
     use_global_curved = _should_use_global_curved_seam(mesh, prim_model, seam_mode)
+    use_curved_v = (seam_mode.strip().lower() == "curved_valley") or use_global_curved
 
     splits: List[SplitPlane] = []
     if len(mesh.faces) == 0:
@@ -1626,6 +1758,34 @@ def plan_part_splits(
     bmin, bmax = mesh.bounds
     ext = bmax - bmin
     h = float(ext[2])
+
+    # 0. Bilateral clamshell split for closed-loop (genus >= 1) symmetric tools (e.g. D-handle cordless drill)
+    # Splitting along X=0 opens closed loops into deadlock-free left/right half-shells.
+    if strategy in ("auto", "functional") and abs(float(bmin[0] + bmax[0])) <= 0.12 * max(ext) and float(ext[0]) <= 0.65 * float(ext[1]) and h >= 1.10 * float(ext[0]):
+        try:
+            from .cad_exporter import _estimate_mesh_genus_and_sharp_ratio
+
+            genus_est, _ = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
+            if genus_est >= 1:
+                man_cl = to_manifold(mesh)
+                if man_cl is not None:
+                    pos_c, neg_c = split_solid_cleanly(man_cl, np.array([1.0, 0.0, 0.0]), 0.0)
+                    if len(pos_c) == 1 and len(neg_c) == 1:
+                        vp, vn = float(pos_c[0].volume()), float(neg_c[0].volume())
+                        if vn > 1e-6 and 0.25 <= (vp / vn) <= 4.0:
+                            splits.append(
+                                SplitPlane(
+                                    normal=np.array([1.0, 0.0, 0.0]),
+                                    offset=0.0,
+                                    reason="bilateral_clamshell_symmetry_split",
+                                    joint_type=joint_type,
+                                    curved_valley=False,
+                                    global_curved=False,
+                                )
+                            )
+                            return splits
+        except Exception:
+            pass
 
     # 1. Functional Z profile scan: detect topological leg/seat loop jumps and major cover steps
     if strategy in ("auto", "functional"):
@@ -1654,9 +1814,9 @@ def plan_part_splits(
                     best_reason = f"topological_limb_junction ({loops[k-1]}->{loops[k]} loops)"
                     break
 
-        # If no loop merge found, look for neck / pedestal-base / top-cap area step (ignoring <5% tiny lugs/knobs)
+        # If no loop merge found, look for neck / pedestal-base / top-cap area step (ignoring <5% tiny lugs/knobs and top rim openings)
         if best_z is None:
-            for k in range(max(1, int(0.06 * len(zs))), int(0.92 * len(zs))):
+            for k in range(max(1, int(0.06 * len(zs))), int(0.86 * len(zs))):
                 a_prev, a_cur = max(areas[k - 1], 1.0), max(areas[k], 1.0)
                 ratio = a_cur / a_prev
                 if 0.05 <= ratio < 0.52:
@@ -1666,7 +1826,7 @@ def plan_part_splits(
                     else:
                         # High shoulder transitions into top cap: step slightly below shoulder so lower body houses joint
                         z_cand = max(float(bmin[2]) + 14.0, float(zs[k]) - min(9.0, 0.06 * h))
-                    if float(bmin[2]) + 9.0 < z_cand < float(bmax[2]) - 12.0:
+                    if float(bmin[2]) + 9.0 < z_cand < min(float(bmax[2]) - 12.0, float(bmin[2]) + 0.80 * h):
                         best_z = z_cand
                         best_reason = f"cover_shoulder_transition (area ratio {ratio:.2f})"
                         break
@@ -1676,6 +1836,13 @@ def plan_part_splits(
                         best_z = z_cand
                         best_reason = f"base_flare_transition (area ratio {ratio:.2f})"
                         break
+
+        # Detect built-in horizontal circumferential parting groove (e.g. tumbler equator)
+        if best_z is None:
+            groove_z = _detect_horizontal_feature_groove_z(mesh)
+            if groove_z is not None:
+                best_z = groove_z
+                best_reason = "existing_horizontal_parting_groove"
 
         # Avoid horizontal Z-pancaking on low-profile domes/decks whose Z already fits bed while XY overflows bed
         bv_active = bool(enforce_build_volume or will_enforce_build_volume)
@@ -1732,7 +1899,15 @@ def plan_part_splits(
             g_rscale = 0.0
             g_wlim = 0.0
             g_amp = 0.0
-            if loc_c_z is None and use_global_curved:
+            polys_bz = _slice_polys_2d(
+                mesh,
+                np.array([0.0, 0.0, float(best_z)]),
+                np.array([1.0, 0.0, 0.0]),
+                np.array([0.0, 1.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+            )
+            bz_is_annular = any(len(p.interiors) > 0 for p in polys_bz)
+            if loc_c_z is None and use_global_curved and (not bz_is_annular) and ("existing_horizontal_parting_groove" not in best_reason):
                 fit_g = _fit_global_curved_seam_harmonics(
                     mesh,
                     np.array([0.0, 0.0, float(best_z)], dtype=np.float64),
@@ -1761,7 +1936,18 @@ def plan_part_splits(
                 )
             )
         else:
-            branch_sp = [] if xy_overflows_z_fits else detect_localized_branch_splits(
+            mid_polys = _slice_polys_2d(
+                mesh,
+                np.array([0.0, 0.0, 0.5 * float(bmin[2] + bmax[2])]),
+                np.array([1.0, 0.0, 0.0]),
+                np.array([0.0, 1.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+            )
+            mid_is_annular = any(
+                len(p.interiors) > 0 and sum(Polygon(ir).area for ir in p.interiors) >= 0.06 * max(p.area, 1e-6)
+                for p in mid_polys
+            )
+            branch_sp = [] if (xy_overflows_z_fits or mid_is_annular) else detect_localized_branch_splits(
                 mesh,
                 max_branches=1,
                 joint_type=joint_type,
@@ -1775,9 +1961,11 @@ def plan_part_splits(
                 norm = np.zeros(3); norm[ax_i] = 1.0
                 off = 0.5 * float(bmin[ax_i] + bmax[ax_i])
                 mc_u, mc_v, mc_n = _orthonormal_frame(norm)
+                pls_mc = _slice_polys_2d(mesh, float(off) * mc_n, mc_u, mc_v, mc_n)
+                mc_is_annular = any(len(p.interiors) > 0 for p in pls_mc)
                 fit_mc = (
                     _fit_global_curved_seam_harmonics(mesh, float(off) * mc_n, mc_u, mc_v, mc_n)
-                    if use_global_curved
+                    if (use_global_curved and not mc_is_annular)
                     else None
                 )
                 if fit_mc is not None:
@@ -1926,7 +2114,8 @@ def _build_shared_topology_solid(w_mesh: trimesh.Trimesh) -> Optional[Any]:
             key = (ua, vb) if ua < vb else (vb, ua)
             base_e = edge_map.get(key)
             if base_e is None:
-                if float(np.linalg.norm(verts[ua] - verts[vb])) < 1e-7:
+                dv = verts[ua] - verts[vb]
+                if float(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]) < 1e-14:
                     return None
                 eb = BRepBuilderAPI_MakeEdge(v_shapes[key[0]], v_shapes[key[1]])
                 if not eb.IsDone():
@@ -1935,19 +2124,24 @@ def _build_shared_topology_solid(w_mesh: trimesh.Trimesh) -> Optional[Any]:
                 edge_map[key] = base_e
             return base_e if ua < vb else TopoDS.Edge_s(base_e.Reversed())
 
+        tri_i0 = faces[:, 0]
+        tri_i1 = faces[:, 1]
+        tri_i2 = faces[:, 2]
+        tri_nondeg = (tri_i0 != tri_i1) & (tri_i1 != tri_i2) & (tri_i2 != tri_i0)
+        v0 = verts[tri_i0]
+        v1 = verts[tri_i1]
+        v2 = verts[tri_i2]
+        cross_v = np.cross(v1 - v0, v2 - v0)
+        area2 = np.linalg.norm(cross_v, axis=1)
+        valid_mask = tri_nondeg & (area2 >= 1e-8)
+
         builder = BRep_Builder()
         shell = TopoDS_Shell()
         builder.MakeShell(shell)
         n_added = 0
-        n_valid_tris = 0
-        for tri in faces:
+        n_valid_tris = int(np.sum(valid_mask))
+        for tri in faces[valid_mask]:
             i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
-            if i0 == i1 or i1 == i2 or i2 == i0:
-                continue
-            p0, p1, p2 = verts[i0], verts[i1], verts[i2]
-            if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
-                continue
-            n_valid_tris += 1
             e0 = _get_oriented_edge(i0, i1)
             e1 = _get_oriented_edge(i1, i2)
             e2 = _get_oriented_edge(i2, i0)
@@ -2007,11 +2201,13 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) 
     work.merge_vertices()
     if len(work.faces) < 4:
         return None
-    hard_cap = max(12000, int(4.5 * max_tris))
+    low_budget = int(max_tris) < 1600
+    hard_cap = max(1400, int(2.6 * max_tris)) if low_budget else max(12000, int(4.5 * max_tris))
     if len(work.faces) > max_tris:
         simplified_ok = False
         best_cand: Optional[trimesh.Trimesh] = None
-        for tgt_n, agg_val in ((max_tris, 5), (max_tris, 7), (int(max_tris * 1.4), 8), (int(max_tris * 2.0), 9)):
+        simp_cands = ((max_tris, 6),) if low_budget else ((max_tris, 5), (max_tris, 7), (int(max_tris * 1.4), 8), (int(max_tris * 2.0), 9))
+        for tgt_n, agg_val in simp_cands:
             try:
                 vs_c, fs_c = fast_simplification.simplify(
                     np.asarray(work.vertices, dtype=np.float64),
@@ -2043,7 +2239,7 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) 
 
     # Iterative multi-pass decimation cascade so thin multi-ribbed shells always drop below hard_cap
     over_hard_cap = len(work.faces) > hard_cap
-    if over_hard_cap:
+    if over_hard_cap and not low_budget:
         cur = work.copy()
         for pass_i in range(6):
             if len(cur.faces) <= hard_cap:
@@ -2082,7 +2278,7 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) 
         else:
             work = cur
             over_hard_cap = True
-    else:
+    elif not over_hard_cap:
         # Ensure clean closed manifold before Fast Path A
         man_w = to_manifold(work)
         if man_w is not None and man_w.volume() > 1e-2:
@@ -2102,8 +2298,14 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) 
     if over_hard_cap or len(work.faces) > 3000:
         bmin, bmax = work.bounds
         ext = np.maximum(bmax - bmin, 1e-6)
-        tgt_vox = min(max(int(max_tris), 1600), 4800)
-        for grid_n, dil_iters, agg_v in ((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7)):
+        min_vox_floor = 900 if low_budget else 1600
+        tgt_vox = min(max(int(max_tris), min_vox_floor), 4800)
+        vox_tiers = (
+            ((76, 0, 7), (96, 1, 5), (64, 1, 7))
+            if low_budget
+            else ((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7))
+        )
+        for grid_n, dil_iters, agg_v in vox_tiers:
             try:
                 pitch = float(np.max(ext) / float(grid_n))
                 if pitch <= 1e-5:
@@ -2989,6 +3191,7 @@ def design_and_verify_assembly(
             except Exception:
                 pass
         use_global_curved = _should_use_global_curved_seam(work_in, prim_model, seam_mode)
+        use_curved_v = (seam_mode.strip().lower() == "curved_valley") or use_global_curved
 
         # Separate disconnected structural islands upfront so every part is single-component
         init_comps = sorted([c for c in base_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
@@ -3243,7 +3446,8 @@ def design_and_verify_assembly(
             t_mesh = from_manifold(t_man_b)
             tb0, tb1 = t_mesh.bounds
             span = float(tb1[ax_i] - tb0[ax_i])
-            loc_cands = detect_localized_branch_splits(t_mesh, max_branches=3, joint_type=joint_type, curved_valley=use_curved_v)
+            is_clamshell_half = any(sp.reason == "bilateral_clamshell_symmetry_split" for sp in splits)
+            loc_cands = [] if is_clamshell_half else detect_localized_branch_splits(t_mesh, max_branches=3, joint_type=joint_type, curved_valley=use_curved_v)
             applied_loc = False
             for loc_sp in loc_cands:
                 p_chk, n_chk = split_solid_localized(t_man_b, loc_sp)
@@ -3280,7 +3484,7 @@ def design_and_verify_assembly(
                     best_off = -best_off
                     u_t, v_t, n_t = _orthonormal_frame(norm)
             bv_sp = None
-            if use_global_curved:
+            if use_global_curved and not is_clamshell_half:
                 fit_bv = _fit_global_curved_seam_harmonics(t_mesh, best_off * n_t, u_t, v_t, n_t)
                 if fit_bv is not None:
                     bv_c, bv_cuv, bv_rs, bv_wl, bv_amp = fit_bv

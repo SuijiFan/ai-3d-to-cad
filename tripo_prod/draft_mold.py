@@ -653,11 +653,33 @@ def evaluate_pull_direction_and_tonnage(
         except Exception:
             eval_mesh = mesh
 
+    bmin_e, bmax_e = eval_mesh.bounds
+    ext_e = np.maximum(bmax_e - bmin_e, 1e-6)
+    fc_e = np.asarray(eval_mesh.triangles_center, dtype=np.float64)
+    fn_e = np.asarray(eval_mesh.face_normals, dtype=np.float64)
+    fa_e = np.asarray(eval_mesh.area_faces, dtype=np.float64)
+    base_mask = (fc_e[:, 2] <= float(bmin_e[2]) + max(1.2, 0.012 * float(ext_e[2]))) & (fn_e[:, 2] <= -0.75)
+    base_flat_ratio = float(np.sum(fa_e[base_mask])) / max(float(ext_e[0] * ext_e[1]), 1.0)
+    is_bilateral_thin_tool = bool(
+        float(ext_e[0]) <= 0.65 * float(ext_e[1])
+        and float(ext_e[2]) >= 1.15 * float(ext_e[0])
+    )
+    xy_round = 0.72 <= (float(ext_e[0]) / max(float(ext_e[1]), 1e-6)) <= 1.38
+    is_upright_standing = bool(
+        (not is_bilateral_thin_tool)
+        and (base_flat_ratio >= 0.035 or (xy_round and float(ext_e[2]) >= 0.65 * max(float(ext_e[0]), float(ext_e[1]))))
+    )
+
     def _eval_axis(ax: Tuple[float, float, float]) -> Dict[str, Any]:
         aud = analyze_draft_and_undercuts(eval_mesh, pull_axis=ax, min_draft_deg=min_draft_deg)
         proj_mm2 = _projected_area_mm2(eval_mesh, ax)
         ton = float(proj_mm2 * float(cavity_pressure_mpa) * 1.20 / 9806.65)
         score = aud.undercut_pct * 3.0 + aud.zero_draft_pct * 0.6 + len(aud.sliders) * 4.0 + 0.08 * ton
+        sel_score = score
+        if is_bilateral_thin_tool and abs(ax[0]) > 0.9:
+            sel_score -= 22.0
+        elif is_upright_standing and abs(ax[2]) < 0.9:
+            sel_score += 65.0
         return {
             "axis": [round(float(x), 4) for x in ax],
             "projected_area_mm2": round(proj_mm2, 1),
@@ -667,6 +689,7 @@ def evaluate_pull_direction_and_tonnage(
             "zero_draft_pct": round(aud.zero_draft_pct, 2),
             "slider_count": len(aud.sliders),
             "cost_score": round(score, 2),
+            "selection_score": round(sel_score, 2),
         }
 
     p_in = np.asarray(pull_axis, dtype=np.float64)
@@ -685,7 +708,7 @@ def evaluate_pull_direction_and_tonnage(
         }
 
     cands = [_eval_axis(ax) for ax in ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))]
-    best = min(cands, key=lambda d: d["cost_score"])
+    best = min(cands, key=lambda d: d["selection_score"])
     return {
         "selected_axis": cur["axis"],
         "recommended_axis": best["axis"],

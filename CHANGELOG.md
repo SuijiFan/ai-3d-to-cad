@@ -6,6 +6,46 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v1.0.0 (2026-12-17) — Class-A Organic Feature & SubD STEP Fidelity, Groove/Clamshell 8/8 Zero-Deadlock DFA & Single-Wall Upright DFM
+
+### English
+- **Localized Pocket Asymmetry Guard, Organic Quadric Suppression & QA Fixes (`alignment.py`, `primitives.py`, `pipeline.py`, `visual_qa.py`)**:
+  - Increased symmetry surface sampling (`n_pts` up to `9,000`) and added `p99.8` extreme-tail asymmetry gating (`p998_ratio <= 0.0225` in `organic`, `0.0420` in `hybrid`), preserving `08_real_cat_tumbler`'s `90°`-offset recessed circular buttons (`sym=False`, `p998=0.0297`) and `03_class_a_aroma_diffuser`'s dual top mist ports + spiral S-ridge (`sym=False`, `p998=0.0261`) without accidental mirror copying.
+  - Tightened quadric fitting (`rms <= 0.0012*diag`) and suppressed radial vertex projection onto loose cylinders/cones/spheres in `organic` mode, eliminating `08`'s waist pimple belt (`analytical_area_pct: 31.28% → 0.63%`, NNI `-36.31%`) and `03`'s `-86.5%` over-smoothing spike (`NNI -10.96%`).
+  - Removed duplicate `final_scale`/Z-shift on `raw_aligned_for_qa` in `pipeline.py` (eliminating `03`'s artificial `1.4 mm` dome error band; `chamfer_p95 = 0.26 mm`) and added a `22k`-tri 2-light matte clay front elevation in `visual_qa.py` so QA sheets never leave blank viewports when Blender is disabled.
+- **Azimuthal Guard on `SURFACE_OF_REVOLUTION` & Multi-Island Closed B-Rep STEP (`cad_exporter.py`)**:
+  - Added azimuthal radial-spread (`p98.5 - p1.5`) and round-trip P95 checks to `_try_build_surface_of_revolution`, stopping `08_real_cat_tumbler` from collapsing into a featureless revolved egg so it exports **`1,654` Catmull-Clark $G^2$ SubD `B_SPLINE_SURFACE_WITH_KNOTS`** faces (`94.5%` regular $G^2$, `0.098°` smooth cross-edge normal jump).
+  - Extracted multi-island `_build_single_island_nurbs_shape` (`2..4` islands) and added per-component analytical B-Rep sewing in `export_hybrid_step` so multi-body CAD assemblies (`05_real_docking_station`, `82.41%` analytical) close as mixed analytical + B-Spline solids (`1,206` B-Spline + `2,196` Plane faces, `is_closed_solid=True`).
+- **Equator Groove Split, Hollow-Vessel `rabbet_lip`, Bilateral Clamshell & `8/8` Zero-Deadlock DFA (`assembly.py`)**:
+  - Added `_detect_horizontal_feature_groove_z()` combining waist notch geometry and `12/12`-sector `360°` sharp horizontal dihedral edge density, splitting `08_real_cat_tumbler` cleanly along its built-in equator parting groove at `Z = 77.59 mm` (`dowel_keyed`, `col = 0.0000 mm³`).
+  - Added `mid_is_annular` hollow-vessel guarding + upgraded `360°` concentric `rabbet_lip` (`wall_est <= 16.0 mm`, `min_depth >= 1.4 mm`), splitting `03_class_a_aroma_diffuser` horizontally into `2` concentric mating parts (`rabbet_lip`, `col = 0.0000 mm³`) with both top mist ports intact.
+  - Added `bilateral_clamshell_symmetry_split` (`X = 0`) + `is_clamshell_half` Pass-2 guard for thin bilateral closed-loop (`genus >= 1`) tools (`01_cordless_ergo_drill` splits into a `4`-part clamshell tree with `3× dowel_keyed`, `all_fit_bed=True`, **`deadlock_free=True`**), enforced disjoint `kept_neg - pos_u` after curved shard merging and hard-surface planar collar gating (`05_dock`: `7` parts, `col = 0.0000 mm³`, **`8/8` `deadlock_free=True`** across all 8 real-world archetypes), and vectorized `_build_shared_topology_solid` + low-budget VTK proxy routing.
+- **Upright Pull-Axis Scoring, Pre-Hollowed Single-Wall DFM, Rendered 2K Grips & `34°`-Crease `v1.0.0` Drawings (`draft_mold.py`, `factory_pipeline.py`, `overmolding.py`, `drawing_2d.py`)**:
+  - Added standing-base upright vs laterally-thin tool `selection_score` in `evaluate_pull_direction_and_tonnage` (`03` & `08` remain upright on `+Z` `world_pull_axis=[0, 0, 1]`, while `01` & `02` select `+X` clamshell pull).
+  - Added pre-`F0` `_seal_prehollowed_open_cavity_for_dfm()` to normalize pre-hollowed internal vessel chambers (`prehollowed_sealed=True`) while preserving exterior Class-A faces and re-cutting preserved top mist openings after `2.20 mm` shelling—eliminating `03`'s nested double-walled Russian-doll cutaway.
+  - Tightened 2K elastomer grid pitch (`0.60–1.25 mm`), rendered `overmold_parts` in charcoal `#334155` inside `factory_dfm_qa.png`, raised 2D drawing crease threshold (`22° → 34°`) with silhouette/major-feature hidden-line filtering and `ai-3d-to-cad v1.0.0` titleblocks.
+- **Verification**: **`32/32`** real-world tracks PASS (**`8/8` `deadlock_free=True`**, **`8/8` `collision_free=True`**, **`24/24` STEP valid**); **`68/68`** offline unit tests PASS (`3` new `v1.0.0` regression tests in `tests/test_real_stress_v09.py`).
+
+### 中文
+- **局部凹坑尾部非对称守卫、有机二次曲面过拟合抑制与 QA 校准修复（`alignment.py`, `primitives.py`, `pipeline.py`, `visual_qa.py`）**：
+  - 将对称检测表面采样提至 `9,000` 点并引入 `p99.8` 极端尾部比例守卫（`organic` `0.0225` / `hybrid` `0.0420`），完整保住 `08_real_cat_tumbler` 成 `90°` 夹角的局部圆形按键凹坑（`sym=False`，`p998=0.0297`）与 `03_class_a_aroma_diffuser` 顶部双扩香口和螺旋 S 脊线（`sym=False`，`p998=0.0261`），杜绝误镜像。
+  - 收紧 `organic` 模式下解析基元拟合误差（`rms <= 0.0012*diag`）并禁止把自由有机顶点径向拉向松散圆柱/圆锥/球面，消除 `08` 腰部疹点环带（解析面积 `31.28% → 0.63%`，NNI `-36.31%`）与 `03` 虚假 `-86.5%` 法向过平失真（真实 `NNI -10.96%`）。
+  - 修复 `pipeline.py` 对 `raw_aligned_for_qa` 重复乘以 `final_scale` 导致的 `03` 顶部虚假 `1.4 mm` 误差带（`chamfer_p95 = 0.26 mm`），并在 `visual_qa.py` 补全 `22k` 面双光源哑光灰模第 4 视图兜底渲染。
+- **旋转体周向半径散度守卫与多岛混合闭合 B-Rep STEP（`cad_exporter.py`）**：
+  - 在 `_try_build_surface_of_revolution` 增加周向径向散度（`p98.5 - p1.5`）与往返误差校核，阻止 `08` 退化为无按钮/无腰线的光滑旋转蛋，正确导出 **`1,654` 张 Catmull-Clark $G^2$ SubD `B_SPLINE_SURFACE_WITH_KNOTS`** 光顺曲面（规则 $G^2$ 占比 `94.5%`，平滑跨边法向跳变仅 `0.098°`）。
+  - 抽取多岛 `_build_single_island_nurbs_shape` 并在 Tier B 增加逐体局部解析缝合，`05_real_docking_station`（`82.41%` 解析度）导出含 `1,206` 张 B-Spline + `2,196` 张解析平面的完整闭合多实体 STEP（`is_closed_solid=True`）。
+- **赤道特征槽直劈、中空器皿 360° 止口、闭环蚌壳 `X=0` 分件与 8/8 全零死锁 DFA（`assembly.py`）**：
+  - 新增 `_detect_horizontal_feature_groove_z()`，融合斜壁环带颈缩与 `12/12` 扇区锐角水平二面角边密度，沿 `08` 原生赤道槽 `Z = 77.59 mm` 无痕分件（`dowel_keyed`，碰撞 `0.0000 mm³`）。
+  - 在 `plan_part_splits` 加入 `mid_is_annular` 中空器皿守卫并放宽 `rabbet_lip` 壁厚与多孔并集支持（`wall_est <= 16.0 mm`、`min_depth >= 1.4 mm`），`03` 沿腰线平分为 `2` 个带 **360° 同心子母止口** 的闭合部件（碰撞 `0.0000 mm³`）且保住顶部双孔。
+  - 新增 `bilateral_clamshell_symmetry_split`（`X = 0` 对剖）与 Pass-2 `is_clamshell_half` 护栏，`01_cordless_ergo_drill` 闭环 D 型手柄拆为 `4` 件左/右蚌壳树（`3× dowel_keyed`，全部纳入 A1 mini 且 **`deadlock_free=True`**）；配合碎片回并后严格差集 `kept_neg - pos_u` 与硬表面平口衣领门控（`05_dock` 碰撞 `0.0000 mm³`），**8 款真实模型全部实现 `deadlock_free=True` 与 `collision_free=True`**；同步向量化 `_build_shared_topology_solid` 与低面数预算 VTK 代理路由。
+- **立式开模轴防倾倒、预掏空壳体单壁化 DFM、实显 2K 包胶与干净 `v1.0.0` 工程图（`draft_mold.py`, `factory_pipeline.py`, `overmolding.py`, `drawing_2d.py`）**：
+  - `evaluate_pull_direction_and_tonnage` 按平底坐立底座 vs 双侧扁平工具区分 `selection_score`（`03`/`08` 保持 `+Z` 竖直开模，`01`/`02` 保持 `+X` 对开），杜绝直立器皿被侧翻 `90°` 挤压。
+  - 在 `F0` 前置运行 `_seal_prehollowed_open_cavity_for_dfm()`（逐层二维闭孔填腔 + 内缩保留全部原始 Class-A 外表面 + 抽壳后还原顶部扩香孔），根治 `03` 剖面“俄罗斯套娃”双层壳壁缺陷（`prehollowed_sealed=True`，单一均匀 `2.20 mm` 壁厚）。
+  - 收紧 2K 软胶网格步距并在 `factory_dfm_qa.png` 用碳灰 `#334155` 渲染包胶块；将 2D 图纸折线角阈值从 `22°` 提至 `34°` 并过滤 B 面零碎虚线，图框署名 `v1.0.0`。
+- **全量验证**：8 模型 × 4 轨 **32/32 PASS**（**`8/8` `deadlock_free=True`**、**`8/8` `collision_free=True`**、`24/24` STEP 有效）；8 套离线单测 **68/68 PASS**（`tests/test_real_stress_v09.py` 新增 3 项 `v1.0.0` 专项回归）。
+
+---
+
 ## v0.9.1 (2026-12-17) — Global 3D Curved Organic Seams, Sculpted A-Surface DFM Preservation & Smooth STEP/QA
 
 ### English

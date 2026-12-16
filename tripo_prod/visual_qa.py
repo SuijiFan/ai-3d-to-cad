@@ -105,6 +105,50 @@ def _render_cross_section_panel(mesh_mfg: trimesh.Trimesh, out_png: Path) -> Non
     plt.close(fig)
 
 
+def _render_smooth_clay_fallback(mesh: trimesh.Trimesh, out_png: Path) -> None:
+    """Render high-density 2-light matte studio clay front-3/4 elevation when Blender QA render is disabled."""
+    max_f = 22000
+    if len(mesh.faces) > max_f:
+        v_s, f_s = fast_simplification.simplify(
+            np.asarray(mesh.vertices, dtype=np.float64),
+            np.asarray(mesh.faces, dtype=np.int64),
+            target_count=max_f,
+            agg=4,
+        )
+        proxy = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
+        proxy.fix_normals()
+    else:
+        proxy = mesh
+
+    tris = proxy.vertices[proxy.faces]
+    fn = proxy.face_normals
+    ldir1 = np.array([-0.42, -0.62, 0.66])
+    ldir1 /= np.linalg.norm(ldir1)
+    ldir2 = np.array([0.60, 0.30, 0.35])
+    ldir2 /= np.linalg.norm(ldir2)
+    shade = 0.36 + 0.48 * np.maximum(0.0, fn @ ldir1) + 0.22 * np.maximum(0.0, fn @ ldir2)
+    base_rgb = np.array([0.82, 0.80, 0.77], dtype=np.float64)
+    fc = np.ones((len(tris), 4), dtype=np.float64)
+    fc[:, :3] = np.clip(base_rgb[None, :] * shade[:, None], 0.0, 1.0)
+
+    fig = plt.figure(figsize=(6.0, 5.5), dpi=140, facecolor="#F5F6F8")
+    ax = fig.add_subplot(111, projection="3d", facecolor="#F5F6F8")
+    ax.add_collection3d(Poly3DCollection(tris, facecolors=fc, edgecolors="none", antialiased=False))
+    bmin, bmax = proxy.bounds
+    center = 0.5 * (bmin + bmax)
+    half = 0.55 * float(np.max(bmax - bmin))
+    ax.set_xlim(center[0] - half, center[0] + half)
+    ax.set_ylim(center[1] - half, center[1] + half)
+    ax.set_zlim(center[2] - half, center[2] + half)
+    ax.view_init(elev=14, azim=-92)
+    ax.set_box_aspect([1, 1, 1])
+    ax.set_axis_off()
+    ax.set_title("OPTIMIZED · Matte Clay Front View", fontsize=11, fontweight="bold", color="#1A1D23", pad=6)
+    plt.tight_layout(pad=0.6)
+    fig.savefig(str(out_png), dpi=140)
+    plt.close(fig)
+
+
 def generate_qa_comparison(
     raw_aligned_mesh: trimesh.Trimesh,
     opt_render_mesh: trimesh.Trimesh,
@@ -178,6 +222,12 @@ def generate_qa_comparison(
     sec_png = qa_dir / "diag_section.png"
     _render_cross_section_panel(opt_mfg_mesh, sec_png)
 
+    # 3b. Matte studio clay fallback when Blender QA render is off or unavailable
+    clay_fallback_png: Optional[Path] = None
+    if not config.qa_render:
+        clay_fallback_png = qa_dir / "diag_opt_clay_front.png"
+        _render_smooth_clay_fallback(opt_render_mesh, clay_fallback_png)
+
     # 4. Blender Clay & Zebra Renders (if enabled)
     blender_imgs: Dict[str, Path] = {}
     if config.qa_render and config.use_blender and Path(config.blender_exe).exists():
@@ -231,11 +281,17 @@ def generate_qa_comparison(
             load_tile(blender_imgs.get("opt_zebra_side"), "OPTIMIZED · Zebra Side"),
         ])
 
+    opt_front_img = blender_imgs.get("opt_clay_front") if blender_imgs else clay_fallback_png
+    if opt_front_img is None:
+        clay_fallback_png = qa_dir / "diag_opt_clay_front.png"
+        _render_smooth_clay_fallback(opt_render_mesh, clay_fallback_png)
+        opt_front_img = clay_fallback_png
+
     rows.append([
         load_tile(dev_png, "Fidelity Error Heatmap (mm)"),
         load_tile(seg_png, "Primitive Decomposition"),
         load_tile(sec_png, "Manufacturing Mid-Y Section"),
-        load_tile(blender_imgs.get("opt_clay_front") if blender_imgs else None, "OPTIMIZED · Front Elevation"),
+        load_tile(opt_front_img, "OPTIMIZED · Front Elevation"),
     ])
 
     cols = 4

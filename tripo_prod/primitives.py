@@ -829,6 +829,7 @@ def fit_and_regularize_primitives(
     mesh: trimesh.Trimesh,
     config: OptimizationConfig,
     has_x_sym: bool = False,
+    resolved_mode: Optional[str] = None,
 ) -> Tuple[trimesh.Trimesh, PrimitiveModel, Dict[str, Any]]:
     """Segment mesh into analytical primitives + freeform, apply GlobFit, and refit sharp intersections."""
     v = np.asarray(mesh.vertices, dtype=np.float64).copy()
@@ -838,12 +839,19 @@ def fit_and_regularize_primitives(
     areas = np.asarray(mesh.area_faces, dtype=np.float64)
     total_area = max(float(np.sum(areas)), 1e-9)
 
+    eff_mode = (resolved_mode or config.mode or "auto").strip().lower()
+    is_organic = eff_mode == "organic"
+
     labels, n_patches = _segment_patches(mesh, break_angle_deg=config.patch_break_angle_deg)
-    cap_plane = 1.4 if config.mode == "hard-surface" else 0.75
+    cap_plane = 1.4 if eff_mode == "hard-surface" else (0.45 if is_organic else 0.75)
     plane_tol = min(config.plane_rms_ratio * diag, cap_plane)
+    if is_organic:
+        plane_tol = min(plane_tol, 0.0022 * diag)
     cyl_tol = config.cyl_rms_ratio * diag
+    quadric_rms_lim = min(cyl_tol, 0.0012 * diag) if is_organic else cyl_tol
+    quadric_p95_lim = min(2.8 * cyl_tol, 0.0025 * diag) if is_organic else (2.8 * cyl_tol)
     min_patch_area = config.min_patch_area_ratio * total_area
-    max_p90_normal = 8.0 if config.mode == "hard-surface" else 6.5
+    max_p90_normal = 8.0 if eff_mode == "hard-surface" else (5.0 if is_organic else 6.5)
 
     patches: Dict[int, PrimitivePatch] = {}
     face_centers = np.asarray(mesh.triangles_center, dtype=np.float64)
@@ -877,7 +885,7 @@ def fit_and_regularize_primitives(
         # 2. Try Cylinder / Sphere / Cone and pick the lowest valid RMS fit
         candidates: List[Tuple[float, str, Dict[str, Any]]] = []
         cyl = _fit_cylinder(pts, face_centers[f_idx], face_normals[f_idx], areas[f_idx], diag)
-        if cyl is not None and cyl["rms"] <= cyl_tol and cyl["p95"] <= 2.8 * cyl_tol and cyl["rms"] < 0.7 * p_rms:
+        if cyl is not None and cyl["rms"] <= quadric_rms_lim and cyl["p95"] <= quadric_p95_lim and cyl["rms"] < 0.7 * p_rms:
             candidates.append(
                 (
                     cyl["rms"],
@@ -892,7 +900,7 @@ def fit_and_regularize_primitives(
             )
 
         sph = _fit_sphere(pts, face_centers[f_idx], face_normals[f_idx], diag)
-        if sph is not None and sph["rms"] <= cyl_tol and sph["p95"] <= 2.8 * cyl_tol and sph["rms"] < 0.7 * p_rms:
+        if sph is not None and sph["rms"] <= quadric_rms_lim and sph["p95"] <= quadric_p95_lim and sph["rms"] < 0.7 * p_rms:
             candidates.append(
                 (
                     sph["rms"],
@@ -906,7 +914,7 @@ def fit_and_regularize_primitives(
             )
 
         cone = _fit_cone(pts, face_centers[f_idx], face_normals[f_idx], areas[f_idx], diag)
-        if cone is not None and cone["rms"] <= cyl_tol and cone["p95"] <= 2.8 * cyl_tol and cone["rms"] < 0.7 * p_rms:
+        if cone is not None and cone["rms"] <= quadric_rms_lim and cone["p95"] <= quadric_p95_lim and cone["rms"] < 0.7 * p_rms:
             candidates.append(
                 (
                     cone["rms"],
@@ -1083,7 +1091,7 @@ def fit_and_regularize_primitives(
                     if _is_truly_planar(v, f, c_faces, face_normals, pn, pd, p_rms, p_p95, plane_tol, max_p90_normal_deg=max_p90_normal):
                         continue
                     cyl = _fit_cylinder(c_v, face_centers[c_faces], face_normals[c_faces], areas[c_faces], diag)
-                    if cyl is not None and cyl["rms"] <= cyl_tol and cyl["p95"] <= 2.8 * cyl_tol and cyl["rms"] < 0.7 * p_rms:
+                    if cyl is not None and cyl["rms"] <= quadric_rms_lim and cyl["p95"] <= quadric_p95_lim and cyl["rms"] < 0.7 * p_rms:
                         labels[c_faces] = next_pid
                         patches[next_pid] = PrimitivePatch(
                             patch_id=next_pid,
@@ -1207,7 +1215,11 @@ def fit_and_regularize_primitives(
         for vi, pset in enumerate(v_patches):
             if not pset:
                 continue
-            analyt = [patches[pid] for pid in pset if patches[pid].ptype != "freeform"]
+            analyt = [
+                patches[pid]
+                for pid in pset
+                if patches[pid].ptype != "freeform" and (not is_organic or patches[pid].ptype == "plane")
+            ]
             has_freeform = any(
                 patches[pid].ptype == "freeform" and patches[pid].area >= min_patch_area
                 for pid in pset
