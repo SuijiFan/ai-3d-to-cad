@@ -124,7 +124,7 @@ def _render_factory_qa(
 
     def _decimate_with_classes(m: trimesh.Trimesh, cls: Optional[np.ndarray], max_f: int = 22000):
         if len(m.faces) <= max_f:
-            return m.vertices, m.faces, m.face_normals, cls
+            return m.vertices, m.faces, np.nan_to_num(m.face_normals, nan=0.0), cls
         vs, fs = fast_simplification.simplify(
             np.asarray(m.vertices, dtype=np.float64),
             np.asarray(m.faces, dtype=np.int64),
@@ -132,13 +132,15 @@ def _render_factory_qa(
             agg=4,
         )
         mt = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+        mt.update_faces(mt.nondegenerate_faces(height=1e-7))
+        mt.remove_unreferenced_vertices()
         mt.fix_normals()
         cls_out = None
         if cls is not None:
             tree = cKDTree(np.asarray(m.triangles_center, dtype=np.float64))
             _, nn = tree.query(np.asarray(mt.triangles_center, dtype=np.float64), k=1)
             cls_out = cls[nn]
-        return mt.vertices, mt.faces, mt.face_normals, cls_out
+        return mt.vertices, mt.faces, np.nan_to_num(mt.face_normals, nan=0.0), cls_out
 
     def _plot_3d(ax, items, center, half, title: str, elev: float = 24, azim: float = -126):
         ldir1 = np.array([-0.38, -0.52, 0.76])
@@ -289,10 +291,10 @@ def _render_factory_qa(
             else ""
         ),
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v1.0.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v1.1.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v1.0.0)", fontsize=10.5, fontweight="bold")
+    ax6.set_title("6. Factory DFM Verification Scorecard (v1.1.0)", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -574,7 +576,13 @@ def run_factory_dfm_pipeline(
     draft_rec_meta: Dict[str, Any] = {"reconstructed": False, "reason": "disabled", "core_method": "sdf_cached"}
     skin_mesh = base_mesh
     draft_env: Optional[DraftEnvelopeGrid] = None
-    if enforce_draft:
+    if enforce_draft and (draft_pre.zero_draft_pct <= 2.5 and draft_pre.undercut_pct <= 1.2):
+        draft_rec_meta = {
+            "reconstructed": False,
+            "reason": "already_draft_compliant",
+            "core_method": "sdf_cached",
+        }
+    elif enforce_draft:
         skin_cand, draft_rec_meta, env_cand = reconstruct_drafted_solid(
             base_mesh,
             parting=parting_init,
@@ -769,11 +777,13 @@ def run_factory_dfm_pipeline(
             port_keepout_man=port_keepout_man,
         )
 
-    # Final safety trim: re-apply packaging nominal + port subtracts & enforce zero shell overlap
+    # Final safety trim: re-apply interior-clipped packaging nominal + port subtracts & enforce zero shell overlap
     if spec is not None:
         for nm, _ in build_component_manifolds(spec).values():
-            lower_man = lower_man - nm
-            upper_man = upper_man - nm
+            nm_trim = nm ^ inner_clip_tongue
+            if nm_trim.volume() > 1e-4:
+                lower_man = lower_man - nm_trim
+                upper_man = upper_man - nm_trim
         for p in spec.ports:
             c = _port_cutter_manifold(p, skin_mesh)
             if c is not None:
@@ -813,13 +823,23 @@ def run_factory_dfm_pipeline(
 
     upper_mesh = from_manifold(upper_man)
     lower_mesh = from_manifold(lower_man)
+    for idx_m, m_raw in enumerate((upper_mesh, lower_mesh)):
+        m_cand = m_raw.copy()
+        m_cand.update_faces(m_cand.nondegenerate_faces(height=1e-8))
+        m_cand.remove_unreferenced_vertices()
+        m_cand.fix_normals()
+        if m_cand.is_watertight and len(m_cand.faces) >= 12:
+            if idx_m == 0:
+                upper_mesh = m_cand
+            else:
+                lower_mesh = m_cand
 
     # F6: Quantitative Verification & Post-Feature Draft / Slider Audit
     shell_ov = float((upper_man ^ lower_man).volume())
     om_collision_mm3 = float(overmold_meta.get("max_tpe_collision_mm3", 0.0)) if overmold_meta.get("overmolding_applied") else 0.0
     max_total_collision = max(shell_ov, om_collision_mm3)
     pack_audit = (
-        audit_packaging({"Upper_Housing": upper_man, "Lower_Housing": lower_man}, spec)
+        audit_packaging({"Upper_Housing": upper_man, "Lower_Housing": lower_man}, spec, outer_solid_man=skin_man)
         if spec is not None
         else {"component_count": 0, "all_hard_collision_free": True, "max_hard_collision_mm3": 0.0}
     )
@@ -1053,7 +1073,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "1.0.0",
+        "version": "1.1.0",
         "material": {
             "name": material.name,
             "display_name": material.display_name,
@@ -1097,7 +1117,7 @@ def run_factory_dfm_pipeline(
     files["report_json"] = str(rep_json)
 
     md_lines = [
-        f"# Factory DFM Engineering Report (`{stem}` — v1.0.0)",
+        f"# Factory DFM Engineering Report (`{stem}` — v1.1.0)",
         "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",

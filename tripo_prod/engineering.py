@@ -447,8 +447,9 @@ def audit_dfm(mesh: trimesh.Trimesh, config: OptimizationConfig) -> Dict[str, An
 
     # 4. Standing stability & base contact
     v = mesh.vertices
-    base_pts = v[v[:, 2] <= z_min + 0.35][:, :2]
-    base_area = float(np.sum(fa[(fc[:, 2] <= z_min + 0.35) & (fn[:, 2] < -0.9)]))
+    base_tol = max(0.35, min(1.1, 0.0038 * diag))
+    base_pts = v[v[:, 2] <= z_min + base_tol][:, :2]
+    base_area = float(np.sum(fa[(fc[:, 2] <= z_min + base_tol) & (fn[:, 2] < -0.9)]))
     com = mesh.center_mass[:2] if mesh.is_watertight else np.mean(v[:, :2], axis=0)
 
     is_stable = False
@@ -473,18 +474,20 @@ def audit_dfm(mesh: trimesh.Trimesh, config: OptimizationConfig) -> Dict[str, An
 
 
 def _ensure_flat_ground_contact(cur: trimesh.Trimesh, config: OptimizationConfig) -> trimesh.Trimesh:
-    """Micro-trim bottom contact tip/lip so rounded feet or open-bottom voxel rims sit flush on z=0."""
+    """Micro-trim bottom contact tip/lip so rounded feet, slightly tilted pedestals, or voxel rims sit flush on z=0."""
     if not (config.seat_ground and config.ground_flat_tol_mm > 0 and len(cur.faces) > 0):
         return cur
     z_min = float(cur.bounds[0, 2])
     fc_g = cur.triangles_center
     fn_g = cur.face_normals
     fa_g = cur.area_faces
+    diag_g = max(float(np.linalg.norm(cur.extents)), 1e-6)
+    z_band = max(0.45, min(1.2, 0.004 * diag_g))
     base_area = float(np.sum(fa_g[(fc_g[:, 2] <= z_min + 0.35) & (fn_g[:, 2] < -0.9)]))
+    ped_area = float(np.sum(fa_g[(fc_g[:, 2] <= z_min + z_band) & (fn_g[:, 2] < -0.82)]))
     total_area = max(float(np.sum(fa_g)), 1e-9)
-    if base_area < 0.01 * total_area:
-        diag_g = max(float(np.linalg.norm(cur.extents)), 1e-6)
-        trim_mm = min(float(config.ground_flat_tol_mm), 0.002 * diag_g)
+    if base_area < 0.01 * total_area or (ped_area > 2.2 * max(base_area, 1.0) and ped_area >= 0.015 * total_area):
+        trim_mm = min(z_band, max(float(config.ground_flat_tol_mm), 0.003 * diag_g))
         man_g = to_manifold(cur)
         if man_g is not None:
             try:

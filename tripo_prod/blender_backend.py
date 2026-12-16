@@ -913,10 +913,12 @@ def run_blender_quad_remesh_for_nurbs(
     out_json: Path,
     target_quads: int = 1600,
     preserve_sharp: bool = False,
+    mesh_genus: int = 0,
 ) -> Dict[str, Any]:
     """Generate a shrinkwrapped watertight all-quad control mesh in Blender for PN-Quad bicubic NURBS STEP."""
     in_p = str(in_stl_mm.resolve()).replace("\\", "/")
     out_p = str(out_json.resolve()).replace("\\", "/")
+    high_genus = int(mesh_genus) >= 3
     script = f"""
 import json, bpy
 
@@ -938,7 +940,7 @@ bpy.context.collection.objects.link(ref)
 ref.name = "TargetRef"
 
 diag_m = max(float(ref.dimensions.length), 0.01)
-vox = float(min(max(diag_m / 130.0, 0.001), 0.015))
+vox = float(min(max(diag_m / 215.0, 0.00075), 0.010)) if {high_genus} else float(min(max(diag_m / 130.0, 0.001), 0.015))
 
 bpy.ops.object.select_all(action='DESELECT')
 obj.select_set(True)
@@ -947,8 +949,8 @@ obj.data.remesh_voxel_size = vox
 bpy.ops.object.voxel_remesh()
 
 sm = obj.modifiers.new("PreSmooth", "SMOOTH")
-sm.factor = 0.5
-sm.iterations = 2
+sm.factor = {0.22 if high_genus else 0.5}
+sm.iterations = {1 if high_genus else 2}
 bpy.ops.object.modifier_apply(modifier=sm.name)
 
 bpy.ops.object.mode_set(mode='EDIT')

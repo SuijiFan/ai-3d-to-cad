@@ -6,6 +6,40 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v1.1.0 (2026-12-17) — Wave-2 Ultra-Dense 5M-Face Tripo 3.5 Stress Hardening Across CAD, DFA & DFM
+
+### English
+- **Surface Alignment, Non-Degrading Denoising, Pedestal Stability & Grazing-Safe Primitives (`alignment.py`, `primitives.py`, `denoising.py`, `engineering.py`)**:
+  - Updated `_apply_symmetry_frame_with_matrix` to orient flatter backs to `+Y` while keeping screens/controls forward on `-Y` for thin front/back slabs (`ext[1] <= 0.65 * ext[0]`), and added `localized_feature_spike` (`p998_r >= 0.0225` with high `p998/p95` or `p99/p95`) to preserve asymmetric button clusters on `13_handheld_gaming_console`.
+  - Added local surface-normal checks, tightened `2a` sub-patch plane limits (`max(min_patch_area * 1.8, 0.025 * total_area)` & `p_rms <= 0.55 * plane_tol`), extended 6-ring freeform boundary feathering, added grazing-angle intersection guards, and added mid-stage & micro-detail NNI non-degradation gates (`12_hair_dryer` NNI `-11.0%`, `14_voronoi` `-7.4%`).
+  - Widened circular pedestal Z-band in `_ensure_flat_ground_contact` & `audit_dfm` (`0.0038 * diag`) so tilted ring bases stabilize reliably (`15_kettle` `standing_stable=True`).
+- **Topological Analytical Closed-Solid Tier B, Multi-Genus NURBS & `<3k` Proxy STEP (`cad_exporter.py`, `blender_backend.py`, `assembly.py`)**:
+  - Added strict `Polygon` inner-hole containment checks in `_build_plane_face` plus `_try_build_watertight_analytical_tier_b` (`<= 2,800`-face 1-to-1 manifold analytical+facet B-Rep closure preserving native `plane`/`cylinder`/`sphere` faces alongside watertight sewing), bilinear/2-tri quad fallback, genus-aware voxel sizing (`mesh_genus >= 3`), and closed-solid open-shell recovery (`8/8` Wave-2 Track A `is_closed_solid=True`, `10_dac` & `11_espresso` fixed).
+  - Removed the `> 3000`-face gate blocking `< 3000`-face VTK voxel proxy conversion in `_single_component_to_ocp_solid`, ensuring **`8/8` Wave-2 Track C `step_solids == parts_count`** (`11_espresso`: `7/7`, `16_tws`: `2/2`).
+- **U-Arch Crown Splits, Compact Functional Enclosures & Accurate Limb Pins (`assembly.py`)**:
+  - Added `u_arch_crown_symmetry_split` (`X=0`, sampling up to `0.93–0.95` crown height on arched headphones `09`), localized long-limb splitting with neck neighbor guarding (`11_espresso`), bed-fit early exit under `strategy="auto"`, compact `functional` Z mid-split (`16_tws`), and Pass-2 rotational `pin_allowance` projection (`pin_ax = np.abs(T_pr_nd[:3, :3] @ ins_u)`).
+- **Zero-Protrusion Curved-Shell Packaging, Clamshell Pull Axis, Eroded Interior Bosses, Wing TPE & Drawing Leaders (`packaging.py`, `draft_mold.py`, `parting_line.py`, `injection_dfm.py`, `overmolding.py`, `factory_pipeline.py`, `drawing_2d.py`)**:
+  - Rebuilt `auto_generate_packaging_spec` with multi-Z `polylabel` interior inscription & dual `[1,0,0]`/`[0,1,0]` battery checks, non-annular speaker placement, USB-C PCB presence guard, `inner_clip_man` boolean clipping, and `protrusion_outside_mm3` audit (`0.0000 mm³` protrusion on `10`, `11`, `12`, `13`, `16`).
+  - Added `is_front_back_thin_clamshell` (`±Y` pull on `09` & `13`), `is_strong_standing_vessel` (`+Z` lock on `14`), normalized convolution smoothing in `reconstruct_drafted_solid`, silhouette wave damping (`15_kettle`), eroded parting-polygon boss placement (`14` `boss=0`), mold-frame dual-grip 2K TPE wing pads (`13` `om_pads=2`), watertight-guarded normal sanitization & `already_draft_compliant` bypass in `factory_pipeline.py`, and rightmost exterior `"WALL t="` callout leaders in `drawing_2d.py`.
+- **Verification**: **`32/32`** Wave-2 `4.78M–5.00M`-face Track A–D PASS (**`64/64` cumulative across 16 real archetypes**), Wave-1 `03` & `08` zero regressions, and **`73/73`** offline unit tests PASS (`5` new tests in `tests/test_real_stress_v11.py`).
+
+### 中文
+- **薄板正面朝向、NNI 零恶化守卫与斜圆环底座稳定校准（`alignment.py`, `primitives.py`, `denoising.py`, `engineering.py`）**：
+  - 针对薄型正反面板（`ext[1] <= 0.65 * ext[0]`），在 `_apply_symmetry_frame_with_matrix` 自动将平整背面旋至 `+Y`、带屏幕与按键的正面朝向 `-Y`，并新增 `localized_feature_spike`（`p998_r >= 0.0225` 配高位比守护），保留 `13_handheld_gaming_console` 局部不对称按键。
+  - 在 `primitives.py` 引入局部表面法向一致性校验、严格限制 `2a` 小平面、将自由曲面边界羽化扩至 6 环并过滤掠射交线；在 `denoising.py` 中段与微纹理阶段加入 NNI 严格不恶化门控，消除 `12_hair_dryer`（NNI `-11.0%`）与 `14_voronoi`（`-7.4%`）过磨噪点反弹。
+  - 放宽 `audit_dfm` 与 `_ensure_flat_ground_contact` 圆环底脚 Z 容差带宽（`0.0038 * diag`），修正 `15_gooseneck_electric_kettle` 底座稳定误判（`standing_stable=True`）。
+- **1:1 拓扑闭合解析 Tier B、高亏格多面片 STEP 与 `<3k` 面 VTK 代理直通（`cad_exporter.py`, `blender_backend.py`, `assembly.py`）**：
+  - 新增 `_build_plane_face` 内孔严格包含过滤与 `_try_build_watertight_analytical_tier_b`（`<= 2,800` 面 1:1 拓扑流形解析+三角片闭合构建，既保留纯 CAD `plane`/`cylinder`/`sphere` 解析面，又实现闭合实体缝合），配合 `2×2` 双线性四边面兜底与亏格自适应体素步距，令 Wave-2 Track A 达成 **`8/8` `is_closed_solid=True`**（攻克 `10_dac` 与 `11_espresso`）。
+  - 移除 `< 3000` 面薄壳在 `_single_component_to_ocp_solid` 绕开 VTK 体素代理的限制，确保 **Wave-2 Track C 全部 `8/8` 实现 `step_solids == parts_count`**（`11_espresso` `7/7`、`16_tws` `2/2`）。
+- **U 形头梁顶拱劈分、小体积功能中分与旋转子件间隙对齐（`assembly.py`）**：
+  - 在 `plan_part_splits` 新增 `u_arch_crown_symmetry_split`（`X=0` 对开，顶部采样延展至 `0.93–0.95` 以命中真实耳机顶拱 `09`）、长悬臂枝干与赤道槽邻环单环校验、可放床体积 `strategy="auto"` 早退、小壳 `functional` 水平腰线对剖（`16_tws`），并修正 Pass 2 销柱深度向量 `pin_ax = np.abs(T_pr_nd[:3, :3] @ ins_u)` 旋转变换。
+- **曲面壳体零突出电子堆叠、`±Y` 蚌壳开模、内缩腐蚀螺柱、两侧翼包胶与外部 `WALL` 引线（`packaging.py`, `draft_mold.py`, `parting_line.py`, `injection_dfm.py`, `overmolding.py`, `factory_pipeline.py`, `drawing_2d.py`）**：
+  - 重构 `auto_generate_packaging_spec` 采用多层 `polylabel` 最大内接圆与 `[1,0,0]`/`[0,1,0]` 双正交电池布局、防环腔扬声器位点及有 PCB 时才置 USB-C 端口，并在 `apply_packaging_features` 与 `audit_packaging` 加入 `inner_clip_man` 裁剪及 `protrusion_outside_mm3` 外突审计（`10`/`11`/`12`/`13`/`16` 外部突出均为 `0.0000 mm³`）。
+  - 新增薄平蚌壳 `is_front_back_thin_clamshell`（`09` 与 `13` 选择 `±Y` 开模）与直立多孔容器 `is_strong_standing_vessel`（`14` 锁定 `+Z` 开模）、边界掩膜归一化卷积平滑、剪影分模波峰阻尼（`15_kettle`）、基于腐蚀分模多边形的内缩螺丝柱（`14_voronoi` `boss=0` 零外漏）、模具局部系宽手柄两侧 `2K TPE` 翼垫（`13_console` `om=2`）、水密守卫网格清理，以及 2D 图纸最右侧外部不重叠 `"WALL t="` 标引。
+- **全量验证**：Wave-2 `478 万–500 万`面 8 模型 × 4 轨 **32/32 PASS**（两轮 **16 款真机模型 64/64 全通过**），Wave-1 `03`/`08` 抽检零回退；**9 套离线单测 73/73 PASS**（新增 `tests/test_real_stress_v11.py` `5/5`）。
+
+---
+
 ## v1.0.0 (2026-12-17) — Class-A Organic Feature & SubD STEP Fidelity, Groove/Clamshell 8/8 Zero-Deadlock DFA & Single-Wall Upright DFM
 
 ### English

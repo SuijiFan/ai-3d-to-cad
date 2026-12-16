@@ -56,6 +56,8 @@ from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Compound
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 import trimesh
@@ -232,8 +234,24 @@ def _build_plane_face(
     if outer_w is None:
         return None
 
+    outer_pg = Polygon(poly_loops[0][1])
+    if not outer_pg.is_valid:
+        try:
+            outer_pg = outer_pg.buffer(0)
+        except Exception:
+            pass
+    outer_inner = outer_pg.buffer(-1e-3) if (outer_pg.is_valid and not outer_pg.is_empty) else None
+    accepted_holes: List[Polygon] = []
+
     fb = BRepBuilderAPI_MakeFace(pln, outer_w, True)
     for _, hole_pts2 in poly_loops[1:]:
+        if outer_inner is not None:
+            h_pg = Polygon(hole_pts2)
+            if not (h_pg.is_valid and not h_pg.is_empty and h_pg.within(outer_inner)):
+                continue
+            if any(h_pg.intersects(prev) for prev in accepted_holes):
+                continue
+            accepted_holes.append(h_pg)
         hw = make_wire(hole_pts2, want_ccw=False)
         if hw is not None:
             fb.Add(hw)
@@ -475,6 +493,328 @@ def _build_facet_faces(
         if fb.IsDone():
             out_faces.append(fb.Face())
     return out_faces
+
+
+def _face_connected_subsets(faces: np.ndarray, face_indices: np.ndarray) -> List[np.ndarray]:
+    """Partition `face_indices` into edge-connected face components sorted largest-first."""
+    if len(face_indices) <= 1:
+        return [face_indices]
+    sub = faces[face_indices]
+    edge_map: Dict[Tuple[int, int], int] = {}
+    rows: List[int] = []
+    cols: List[int] = []
+    for li, tri in enumerate(sub):
+        t0, t1, t2 = int(tri[0]), int(tri[1]), int(tri[2])
+        for a, b in ((t0, t1), (t1, t2), (t2, t0)):
+            key = (a, b) if a < b else (b, a)
+            prev = edge_map.get(key)
+            if prev is not None:
+                rows.extend([prev, li])
+                cols.extend([li, prev])
+            else:
+                edge_map[key] = li
+    if not rows:
+        return [np.array([fi], dtype=np.int64) for fi in face_indices]
+    graph = coo_matrix(
+        (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+        shape=(len(face_indices), len(face_indices)),
+    )
+    nc, labels = connected_components(graph, directed=False)
+    comps = [face_indices[labels == ci] for ci in range(nc)]
+    comps.sort(key=lambda arr: -len(arr))
+    return comps
+
+
+def _build_exact_plane_face(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    face_indices: np.ndarray,
+    params: Dict[str, Any],
+) -> Optional[Any]:
+    """Construct an unsimplified 1-to-1 topological Geom_Plane face with strict hole checks."""
+    loops = _extract_patch_boundary_loops(faces, face_indices)
+    if not loops:
+        return None
+    u, v, n = _orthonormal_basis(params["normal"])
+    offset = float(params["offset"])
+    origin = offset * n
+
+    poly_loops: List[Tuple[float, np.ndarray, Polygon]] = []
+    for lp in loops:
+        if len(lp) < 3:
+            return None
+        pts3 = verts[lp] - ((verts[lp] @ n) - offset)[:, None] * n[None, :]
+        pts2 = np.column_stack([(pts3 - origin) @ u, (pts3 - origin) @ v])
+        diffs = np.linalg.norm(pts2 - np.roll(pts2, -1, axis=0), axis=1)
+        pts2 = pts2[diffs > 1e-5]
+        if len(pts2) < 3:
+            return None
+        pg = Polygon(pts2)
+        if not pg.is_valid or pg.is_empty:
+            return None
+        area2 = _polygon_area_2d(pts2)
+        if abs(area2) < 1e-3:
+            return None
+        poly_loops.append((area2, pts2, pg))
+
+    poly_loops.sort(key=lambda t: -abs(t[0]))
+    _, outer_pts2, outer_pg = poly_loops[0]
+    outer_in = outer_pg.buffer(-1e-4)
+    accepted_holes: List[Polygon] = []
+    for _, _, h_pg in poly_loops[1:]:
+        if not h_pg.within(outer_in):
+            return None
+        if any(h_pg.intersects(prev) for prev in accepted_holes):
+            return None
+        accepted_holes.append(h_pg)
+
+    pln = gp_Pln(gp_Ax3(gp_Pnt(*origin), gp_Dir(*n), gp_Dir(*u)))
+
+    def make_wire(pts2: np.ndarray, want_ccw: bool):
+        area2 = _polygon_area_2d(pts2)
+        arr = pts2 if (area2 > 0) == want_ccw else pts2[::-1]
+        pb = BRepBuilderAPI_MakePolygon()
+        for x2, y2 in arr:
+            p3 = origin + x2 * u + y2 * v
+            pb.Add(gp_Pnt(float(p3[0]), float(p3[1]), float(p3[2])))
+        pb.Close()
+        return pb.Wire() if pb.IsDone() else None
+
+    outer_w = make_wire(outer_pts2, want_ccw=True)
+    if outer_w is None:
+        return None
+    fb = BRepBuilderAPI_MakeFace(pln, outer_w, True)
+    for _, hole_pts2, _ in poly_loops[1:]:
+        hw = make_wire(hole_pts2, want_ccw=False)
+        if hw is None:
+            return None
+        fb.Add(hw)
+    if not fb.IsDone():
+        return None
+    ff = ShapeFix_Face(fb.Face())
+    ff.Perform()
+    face = ff.Face()
+    return face if BRepCheck_Analyzer(face).IsValid() else None
+
+
+def _build_exact_uv_face(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    fset: np.ndarray,
+    geom_surf: Any,
+    uv_from_pts: Callable[[np.ndarray], np.ndarray],
+    want_ccw: bool,
+) -> Optional[Any]:
+    """Construct a single unsimplified 1-to-1 topological UV-trimmed face on an analytical quadric."""
+    if len(fset) < 4:
+        return None
+    loops = _extract_patch_boundary_loops(faces, fset)
+    if len(loops) != 1:
+        return None
+    uv = uv_from_pts(verts[loops[0]])
+    ang = np.unwrap(uv[:, 0])
+    mean_a = float(np.mean(ang))
+    if mean_a < 0.0:
+        ang += 2.0 * np.pi * np.ceil(-mean_a / (2.0 * np.pi))
+    uv = np.column_stack([ang, uv[:, 1]])
+    diffs = np.hypot(
+        np.diff(np.append(uv[:, 0], uv[0, 0])),
+        np.diff(np.append(uv[:, 1], uv[0, 1])),
+    )
+    uv = uv[diffs > 1e-6]
+    if len(uv) < 3:
+        return None
+    pg = Polygon(uv)
+    if not pg.is_valid or pg.is_empty:
+        return None
+    if (_polygon_area_2d(uv) > 0) != want_ccw:
+        uv = uv[::-1]
+
+    wb = BRepBuilderAPI_MakeWire()
+    for i in range(len(uv)):
+        p1, p2 = uv[i], uv[(i + 1) % len(uv)]
+        seg = GCE2d_MakeSegment(
+            gp_Pnt2d(float(p1[0]), float(p1[1])),
+            gp_Pnt2d(float(p2[0]), float(p2[1])),
+        ).Value()
+        edge_maker = BRepBuilderAPI_MakeEdge(seg, geom_surf)
+        if not edge_maker.IsDone():
+            return None
+        wb.Add(edge_maker.Edge())
+    if not wb.IsDone():
+        return None
+
+    wire = wb.Wire()
+    BRepLib.BuildCurves3d_s(wire)
+    fb = BRepBuilderAPI_MakeFace(geom_surf, wire, True)
+    if not fb.IsDone():
+        return None
+    ff = ShapeFix_Face(fb.Face())
+    ff.Perform()
+    face = ff.Face()
+    return face if BRepCheck_Analyzer(face).IsValid() else None
+
+
+def _try_build_watertight_analytical_tier_b(
+    mesh: trimesh.Trimesh,
+    prim_model: PrimitiveModel,
+    diag: float,
+) -> Tuple[Optional[Any], bool]:
+    """Close Tier B analytical+facet B-Rep via <=2800-face 1-to-1 topological manifold patches."""
+    if len(mesh.faces) < 16 or not prim_model.patches or len(prim_model.face_patch_ids) != len(mesh.faces):
+        return None, False
+
+    work = mesh
+    if len(work.faces) > 2800 or not work.is_watertight:
+        man = to_manifold(mesh)
+        best_cand: Optional[trimesh.Trimesh] = None
+        if man is not None:
+            for eps_f in (0.0012, 0.0022, 0.0038, 0.0065, 0.0110, 0.0180):
+                try:
+                    cand = from_manifold(man.simplify(eps_f * diag))
+                except Exception:
+                    continue
+                if cand.is_watertight and len(cand.faces) >= 64:
+                    if best_cand is None or len(cand.faces) < len(best_cand.faces):
+                        best_cand = cand
+                    if len(cand.faces) <= 2800:
+                        work = cand
+                        break
+            else:
+                if best_cand is not None:
+                    work = best_cand
+
+    if len(work.faces) > 2800 and work.is_watertight:
+        v_in = np.asarray(work.vertices, dtype=np.float64)
+        f_in = np.asarray(work.faces, dtype=np.int64)
+        for agg in (6, 7, 8, 9):
+            try:
+                v_s, f_s = fast_simplification.simplify(v_in, f_in, target_count=2200, agg=agg)
+                cand2 = trimesh.Trimesh(vertices=v_s, faces=f_s, process=True)
+                if cand2.is_watertight and 64 <= len(cand2.faces) <= 2800:
+                    work = cand2
+                    break
+            except Exception:
+                continue
+
+    if (not work.is_watertight) or len(work.faces) > 2800 or len(work.faces) < 12:
+        return None, False
+
+    tree = cKDTree(np.asarray(mesh.triangles_center, dtype=np.float64))
+    _, idx = tree.query(np.asarray(work.triangles_center, dtype=np.float64), k=1)
+    f_pid = prim_model.face_patch_ids[idx]
+
+    verts = np.asarray(work.vertices, dtype=np.float64)
+    faces = np.asarray(work.faces, dtype=np.int64)
+    fnorms = np.asarray(work.face_normals, dtype=np.float64)
+    fcens = np.asarray(work.triangles_center, dtype=np.float64)
+
+    vfaces: List[Any] = []
+    for pid, patch in prim_model.patches.items():
+        f_idx_all = np.flatnonzero(f_pid == pid)
+        if len(f_idx_all) == 0:
+            continue
+
+        if patch.ptype == "plane":
+            n = patch.params["normal"]
+            off = float(patch.params["offset"])
+            plane_tol = max(0.35, 0.0035 * diag)
+            good_mask = (fnorms[f_idx_all] @ n >= 0.80) & (np.abs((fcens[f_idx_all] @ n) - off) <= plane_tol)
+            bad_idx = f_idx_all[~good_mask]
+            good_idx = f_idx_all[good_mask]
+            if len(bad_idx) > 0:
+                vfaces.extend(_build_facet_faces(verts, faces, bad_idx, max_tris=len(bad_idx) + 16))
+            for comp_idx in _face_connected_subsets(faces, good_idx):
+                pf = _build_exact_plane_face(verts, faces, comp_idx, patch.params) if len(comp_idx) >= 6 else None
+                if pf is not None:
+                    vfaces.append(pf)
+                else:
+                    vfaces.extend(_build_facet_faces(verts, faces, comp_idx, max_tris=len(comp_idx) + 16))
+            continue
+
+        if patch.ptype == "cylinder":
+            u_dir, v_dir, ax = _orthonormal_basis(patch.params["axis"])
+            center = patch.params["center"]
+            radius = float(patch.params["radius"])
+            outward = bool(patch.params.get("outward", True))
+            d_c = fcens[f_idx_all] - center
+            rad_v = d_c - (d_c @ ax)[:, None] * ax[None, :]
+            rad_len = np.linalg.norm(rad_v, axis=1)
+            rad_n = rad_v / np.maximum(rad_len[:, None], 1e-8)
+            if not outward:
+                rad_n = -rad_n
+            dist_r = np.abs(rad_len - radius)
+            cyl_tol = max(0.45, 0.004 * diag)
+            good_mask = (np.sum(fnorms[f_idx_all] * rad_n, axis=1) >= 0.65) & (dist_r <= cyl_tol)
+            bad_idx = f_idx_all[~good_mask]
+            good_idx = f_idx_all[good_mask]
+            if len(bad_idx) > 0:
+                vfaces.extend(_build_facet_faces(verts, faces, bad_idx, max_tris=len(bad_idx) + 16))
+            cyl_surf = Geom_CylindricalSurface(gp_Ax3(gp_Pnt(*center), gp_Dir(*ax), gp_Dir(*u_dir)), radius)
+
+            def cyl_uv_fn(pts3: np.ndarray, c=center, ud=u_dir, vd=v_dir, a=ax) -> np.ndarray:
+                d = pts3 - c
+                return np.column_stack([np.arctan2(d @ vd, d @ ud), d @ a])
+
+            for comp_idx in _face_connected_subsets(faces, good_idx):
+                for s_raw in _split_azimuthal_subsets(verts, faces, comp_idx, center, u_dir, v_dir):
+                    for s_cc in _face_connected_subsets(faces, s_raw):
+                        fc = _build_exact_uv_face(verts, faces, s_cc, cyl_surf, cyl_uv_fn, outward)
+                        if fc is not None:
+                            vfaces.append(fc)
+                        else:
+                            vfaces.extend(_build_facet_faces(verts, faces, s_cc, max_tris=len(s_cc) + 16))
+            continue
+
+        if patch.ptype == "sphere":
+            center = patch.params["center"]
+            radius = float(patch.params["radius"])
+            outward = bool(patch.params.get("outward", True))
+            u_dir, v_dir, ax = _orthonormal_basis(np.array([0.0, 0.0, 1.0]))
+            p_v = verts[np.unique(faces[f_idx_all].ravel())]
+            lats = np.arcsin(np.clip(((p_v - center) @ ax) / max(radius, 1e-6), -1.0, 1.0))
+            if float(np.max(np.abs(lats))) <= np.radians(82.0):
+                d_c = fcens[f_idx_all] - center
+                rad_len = np.linalg.norm(d_c, axis=1)
+                rad_n = d_c / np.maximum(rad_len[:, None], 1e-8)
+                if not outward:
+                    rad_n = -rad_n
+                dist_r = np.abs(rad_len - radius)
+                sph_tol = max(0.45, 0.004 * diag)
+                good_mask = (np.sum(fnorms[f_idx_all] * rad_n, axis=1) >= 0.65) & (dist_r <= sph_tol)
+                bad_idx = f_idx_all[~good_mask]
+                good_idx = f_idx_all[good_mask]
+                if len(bad_idx) > 0:
+                    vfaces.extend(_build_facet_faces(verts, faces, bad_idx, max_tris=len(bad_idx) + 16))
+                sph_surf = Geom_SphericalSurface(gp_Ax3(gp_Pnt(*center), gp_Dir(*ax), gp_Dir(*u_dir)), radius)
+
+                def sph_uv_fn(pts3: np.ndarray, c=center, ud=u_dir, vd=v_dir, a=ax, r=radius) -> np.ndarray:
+                    d = pts3 - c
+                    return np.column_stack([
+                        np.arctan2(d @ vd, d @ ud),
+                        np.arcsin(np.clip((d @ a) / max(r, 1e-6), -0.9999, 0.9999)),
+                    ])
+
+                for comp_idx in _face_connected_subsets(faces, good_idx):
+                    for s_raw in _split_azimuthal_subsets(verts, faces, comp_idx, center, u_dir, v_dir):
+                        for s_cc in _face_connected_subsets(faces, s_raw):
+                            fc = _build_exact_uv_face(verts, faces, s_cc, sph_surf, sph_uv_fn, outward)
+                            if fc is not None:
+                                vfaces.append(fc)
+                            else:
+                                vfaces.extend(_build_facet_faces(verts, faces, s_cc, max_tris=len(s_cc) + 16))
+                continue
+
+        vfaces.extend(_build_facet_faces(verts, faces, f_idx_all, max_tris=len(f_idx_all) + 16))
+
+    if not vfaces:
+        return None, False
+
+    for tol in (0.08, 0.22, 0.45, 0.85):
+        cand_sh, cand_cl = _sew_and_solidify(vfaces, tol, unify=False)
+        if cand_cl and cand_sh is not None:
+            return cand_sh, True
+    return None, False
 
 
 def _sew_and_solidify(face_list: List[Any], tol: float, unify: bool = False) -> Tuple[Any, bool]:
@@ -1192,6 +1532,7 @@ def _build_single_island_nurbs_shape(
     tag: str,
     target_quads: int,
     config: OptimizationConfig,
+    mesh_genus: int = 0,
 ) -> Optional[Tuple[Any, bool, str, Dict[str, Any], Dict[str, Any]]]:
     """Remesh one connected mesh island to quads and build a C0/G2 closed Bezier NURBS shape."""
     _, sharp_ratio = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
@@ -1206,6 +1547,7 @@ def _build_single_island_nurbs_shape(
             out_json=tmp_json,
             target_quads=int(max(240, target_quads)),
             preserve_sharp=preserve_sharp,
+            mesh_genus=int(mesh_genus),
         )
         payload = json.loads(tmp_json.read_text(encoding="utf-8"))
     except Exception:
@@ -1224,6 +1566,7 @@ def _build_single_island_nurbs_shape(
         return None
 
     mode_order = ["g2_subd", "c0_pn"] if getattr(config, "cad_nurbs_continuity", "g2_subd") == "g2_subd" else ["c0_pn"]
+    best_open: Optional[Tuple[Any, bool, str, Dict[str, Any], Dict[str, Any]]] = None
     for c_mode in mode_order:
         if c_mode == "g2_subd":
             nets, cont_info = _compute_catmull_clark_subd_bezier_nets(verts, normals, quads, sharp_deg=32.0)
@@ -1243,21 +1586,70 @@ def _build_single_island_nurbs_shape(
                 for iv in range(4):
                     pt = P[iu, iv]
                     arr.SetValue(iu + 1, iv + 1, gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
+            face_ok = False
             try:
                 bz = Geom_BezierSurface(arr)
                 fb = BRepBuilderAPI_MakeFace(bz, 1e-5)
                 if fb.IsDone():
                     bz_faces.append(fb.Face())
+                    face_ok = True
             except Exception:
-                continue
+                face_ok = False
+
+            if not face_ok:
+                # Degree-1 bilinear 2x2 patch preserves exact C0 quad boundary without dropping holes
+                try:
+                    arr2 = TColgp_Array2OfPnt(1, 2, 1, 2)
+                    arr2.SetValue(1, 1, gp_Pnt(float(P[0, 0, 0]), float(P[0, 0, 1]), float(P[0, 0, 2])))
+                    arr2.SetValue(2, 1, gp_Pnt(float(P[3, 0, 0]), float(P[3, 0, 1]), float(P[3, 0, 2])))
+                    arr2.SetValue(1, 2, gp_Pnt(float(P[0, 3, 0]), float(P[0, 3, 1]), float(P[0, 3, 2])))
+                    arr2.SetValue(2, 2, gp_Pnt(float(P[3, 3, 0]), float(P[3, 3, 1]), float(P[3, 3, 2])))
+                    bz2 = Geom_BezierSurface(arr2)
+                    fb2 = BRepBuilderAPI_MakeFace(bz2, 1e-5)
+                    if fb2.IsDone():
+                        bz_faces.append(fb2.Face())
+                        face_ok = True
+                except Exception:
+                    face_ok = False
+
+            if not face_ok:
+                # Planar 2-triangle quad cap fallback when an edge collapses at a narrow spout tip
+                p00, p10, p11, p01 = P[0, 0], P[3, 0], P[3, 3], P[0, 3]
+                for a, b, c in ((p00, p10, p11), (p00, p11, p01)):
+                    if np.linalg.norm(np.cross(b - a, c - a)) < 1e-8:
+                        continue
+                    try:
+                        pb = BRepBuilderAPI_MakePolygon()
+                        pb.Add(gp_Pnt(float(a[0]), float(a[1]), float(a[2])))
+                        pb.Add(gp_Pnt(float(b[0]), float(b[1]), float(b[2])))
+                        pb.Add(gp_Pnt(float(c[0]), float(c[1]), float(c[2])))
+                        pb.Close()
+                        if pb.IsDone():
+                            fbt = BRepBuilderAPI_MakeFace(pb.Wire(), True)
+                            if fbt.IsDone():
+                                bz_faces.append(fbt.Face())
+                    except Exception:
+                        continue
 
         if len(bz_faces) < int(0.95 * len(quads)):
             continue
 
-        cand_shape, is_closed = _sew_and_solidify(bz_faces, tol=0.05, unify=False)
+        cand_shape = None
+        is_closed = False
+        for tol_s in (0.05, 0.16, 0.35):
+            sh_try, cl_try = _sew_and_solidify(bz_faces, tol=tol_s, unify=False)
+            if sh_try is not None:
+                if cand_shape is None or cl_try:
+                    cand_shape = sh_try
+                if cl_try:
+                    is_closed = True
+                    break
         if cand_shape is not None:
-            return cand_shape, bool(is_closed), cont_label, qmeta, cont_info
-    return None
+            if is_closed:
+                return cand_shape, True, cont_label, qmeta, cont_info
+            if best_open is None:
+                best_open = (cand_shape, False, cont_label, qmeta, cont_info)
+    return best_open
 
 
 def _try_build_pn_quad_nurbs_solid(
@@ -1271,9 +1663,10 @@ def _try_build_pn_quad_nurbs_solid(
         return None
 
     genus, sharp_ratio = _estimate_mesh_genus_and_sharp_ratio(mesh, sharp_deg=32.0)
+    max_q_cap = 5600 if genus >= 4 else 4800
     target_quads = int(
         min(
-            4800,
+            max_q_cap,
             max(
                 config.cad_nurbs_quads,
                 config.cad_nurbs_quads + 450 * genus + int(1800 * min(sharp_ratio, 0.35)),
@@ -1306,7 +1699,8 @@ def _try_build_pn_quad_nurbs_solid(
         built_all = True
         for ci, c_mesh in enumerate(sig_comps):
             tq_i = int(max(360, round(target_quads * (float(c_mesh.area) / total_a))))
-            sub_res = _build_single_island_nurbs_shape(c_mesh, out_step.parent, f"isl{ci}", tq_i, config)
+            g_i, _ = _estimate_mesh_genus_and_sharp_ratio(c_mesh, sharp_deg=32.0)
+            sub_res = _build_single_island_nurbs_shape(c_mesh, out_step.parent, f"isl{ci}", tq_i, config, mesh_genus=g_i)
             if sub_res is None:
                 built_all = False
                 break
@@ -1317,18 +1711,19 @@ def _try_build_pn_quad_nurbs_solid(
             island_qmetas.append(c_qm)
             island_conts.append(c_ci)
 
-        if built_all and island_qmetas:
+        chamfer_lim_mb = (0.022 if genus >= 3 else 0.018) * diag
+        if built_all and all_closed and island_qmetas:
             w = STEPControl_Writer()
             w.Transfer(comp_shape, STEPControl_AsIs)
             ws = w.Write(str(out_step))
             if ws == 1 and out_step.exists():
                 rt = _verify_step_roundtrip(out_step, mesh)
-                if rt.get("step_valid") and float(rt.get("roundtrip_chamfer_mm", 1e9)) <= 0.018 * diag:
+                if rt.get("step_valid") and float(rt.get("roundtrip_chamfer_mm", 1e9)) <= chamfer_lim_mb:
                     return {
                         "write_ok": True,
                         "cad_tier": "pn_quad_nurbs",
                         "nurbs_continuity": cont_labels[0],
-                        "is_closed_solid": bool(all_closed),
+                        "is_closed_solid": True,
                         "analytical_patches_built": 0,
                         "analytical_patches_fallback": 0,
                         "analytical_area_pct": 0.0,
@@ -1345,18 +1740,21 @@ def _try_build_pn_quad_nurbs_solid(
                         **rt,
                     }
 
-    sub_single = _build_single_island_nurbs_shape(mesh, out_step.parent, "main", target_quads, config)
+    sub_single = _build_single_island_nurbs_shape(mesh, out_step.parent, "main", target_quads, config, mesh_genus=genus)
     if sub_single is None:
         return None
     cand_shape, is_closed, cont_label, qmeta, cont_info = sub_single
+    if not is_closed:
+        return None
     w = STEPControl_Writer()
     w.Transfer(cand_shape, STEPControl_AsIs)
     ws = w.Write(str(out_step))
     if ws != 1 or not out_step.exists():
         return None
 
+    chamfer_lim = (0.022 if genus >= 3 else 0.015) * diag
     rt = _verify_step_roundtrip(out_step, mesh)
-    if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > 0.015 * diag:
+    if not rt.get("step_valid") or float(rt.get("roundtrip_chamfer_mm", 1e9)) > chamfer_lim:
         return None
 
     return {
@@ -1463,20 +1861,38 @@ def export_hybrid_step(
 
     unify_needed = facet_area > 0.05 * total_area
     tight_tol = float(np.clip(0.0003 * diag, 0.01, 0.05))
-    final_shape, is_closed_solid = _sew_and_solidify(valid_faces, tight_tol, unify=unify_needed)
+    final_shape, is_closed_solid = _sew_and_solidify(valid_faces, tight_tol, unify=False)
     if not is_closed_solid:
         for extra_tol in (
             max(0.14, 0.0012 * diag),
             max(0.35, 0.0028 * diag),
             max(0.75, 0.0050 * diag),
         ):
-            cand_s, cand_closed = _sew_and_solidify(valid_faces, float(extra_tol), unify=unify_needed)
+            cand_s, cand_closed = _sew_and_solidify(valid_faces, float(extra_tol), unify=False)
             if cand_s is not None and (cand_closed or final_shape is None):
                 final_shape, is_closed_solid = cand_s, cand_closed
                 if is_closed_solid:
                     break
     if final_shape is None:
-        final_shape, is_closed_solid = _sew_and_solidify(valid_faces, 0.005, unify=unify_needed)
+        final_shape, is_closed_solid = _sew_and_solidify(valid_faces, 0.005, unify=False)
+    if not is_closed_solid:
+        try:
+            wt_sh, wt_cl = _try_build_watertight_analytical_tier_b(mesh, prim_model, diag)
+            if wt_cl and wt_sh is not None:
+                final_shape, is_closed_solid = wt_sh, True
+        except Exception:
+            pass
+    if is_closed_solid and unify_needed and final_shape is not None and len(valid_faces) <= 2800:
+        try:
+            up = ShapeUpgrade_UnifySameDomain(final_shape, True, True, False)
+            up.Build()
+            u_shape = up.Shape()
+            if BRepCheck_Analyzer(u_shape).IsValid():
+                e_sol_u = TopExp_Explorer(u_shape, TopAbs_SOLID)
+                if e_sol_u.More():
+                    final_shape = u_shape
+        except Exception:
+            pass
 
     used_closed_fb = False
     # If a multi-body assembly didn't close as a single compound, close each disconnected body individually
@@ -1503,7 +1919,7 @@ def export_hybrid_step(
                             c_sh, c_cl = None, False
                             if c_faces:
                                 for tol_c in (tight_tol, max(0.14, 0.0012 * diag), max(0.35, 0.0028 * diag)):
-                                    c_sh_try, c_cl_try = _sew_and_solidify(c_faces, float(tol_c), unify=unify_needed)
+                                    c_sh_try, c_cl_try = _sew_and_solidify(c_faces, float(tol_c), unify=False)
                                     if c_sh_try is not None and c_cl_try:
                                         c_sh, c_cl = c_sh_try, True
                                         break
@@ -1514,7 +1930,8 @@ def export_hybrid_step(
                                 c_m = kept_mb[ci]
                                 c_sub = None
                                 if config.cad_use_nurbs and config.use_blender and Path(config.blender_exe).exists():
-                                    n_res = _build_single_island_nurbs_shape(c_m, out_step.parent, f"tb_{ci}", 640, config)
+                                    g_cm, _ = _estimate_mesh_genus_and_sharp_ratio(c_m, sharp_deg=32.0)
+                                    n_res = _build_single_island_nurbs_shape(c_m, out_step.parent, f"tb_{ci}", 640, config, mesh_genus=g_cm)
                                     if n_res is not None and n_res[1]:
                                         c_sub = n_res[0]
                                 if c_sub is None:
@@ -1534,12 +1951,12 @@ def export_hybrid_step(
         except Exception:
             pass
 
-    # If mixed analytical+freeform patches still leave an open shell, fallback to watertight Tier C NURBS or manifold B-Rep solid
-    if (not is_closed_solid) and est_analytical_pct < 85.0:
+    # If Tier B still left an open shell (at any analytical %), close via Tier C NURBS or manifold B-Rep solid
+    if (not is_closed_solid) and est_analytical_pct >= 55.0:
         nurbs_fallback = _try_build_pn_quad_nurbs_solid(mesh, out_step, diag, config)
         if nurbs_fallback is not None and nurbs_fallback.get("is_closed_solid"):
             return nurbs_fallback
-    if (not is_closed_solid) and est_analytical_pct < 85.0:
+    if not is_closed_solid:
         try:
             from .assembly import _mesh_to_ocp_solid
 

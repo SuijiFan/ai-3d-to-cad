@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import manifold3d as m3d
 import numpy as np
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box as shapely_box
-from shapely.ops import unary_union
+from shapely.ops import polylabel, unary_union
 import trimesh
 
 from .assembly import _extrude_polygon_manifold, _local_to_world_4x4, _orthonormal_frame, _slice_polys_2d
@@ -367,163 +367,225 @@ def _port_cutter_manifold(port: PortCutout, outer_mesh: trimesh.Trimesh) -> Opti
     return base_w
 
 
+def _largest_valid_polygon(geom: Any) -> Optional[Polygon]:
+    if geom is None or geom.is_empty:
+        return None
+    if isinstance(geom, MultiPolygon) and geom.geoms:
+        cand = max((g for g in geom.geoms if isinstance(g, Polygon) and not g.is_empty), key=lambda g: g.area, default=None)
+        return cand
+    if isinstance(geom, Polygon) and not geom.is_empty:
+        return geom
+    return None
+
+
+def _eroded_safe_poly_at_z(
+    outer_mesh: trimesh.Trimesh,
+    z_val: float,
+    margin_mm: float,
+) -> Optional[Polygon]:
+    u, v, n = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
+    pls = _slice_polys_2d(outer_mesh, np.array([0.0, 0.0, float(z_val)]), u, v, n)
+    if not pls:
+        return None
+    u_raw = unary_union(pls)
+    er = u_raw.buffer(-float(margin_mm))
+    return _largest_valid_polygon(er)
+
+
 def auto_generate_packaging_spec(
     outer_mesh: trimesh.Trimesh,
     wall_mm: float = 2.2,
     parting_z: Optional[float] = None,
     product_name: str = "product",
 ) -> PackagingSpec:
-    """Automatically synthesize a guaranteed-fitting PCB + Battery + USB-C + Grille layout for an enclosure."""
+    """Automatically synthesize a guaranteed-fitting PCB + Battery + USB-C + Grille layout strictly inside the enclosure."""
     bmin, bmax = outer_mesh.bounds
     h = float(bmax[2] - bmin[2])
     zp = float(parting_z) if parting_z is not None else float(bmin[2] + 0.48 * h)
-    safe_margin = float(wall_mm) + 2.5
-
-    # Probe safe cavity cross-section below parting plane (in [bmin[2] + wall + 4, zp - 3])
-    z_pcb = float(min(bmin[2] + wall_mm + 6.0, bmin[2] + 0.28 * h))
+    safe_margin = float(wall_mm) + 2.2
     u, v, n = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])
-    polys = _slice_polys_2d(outer_mesh, np.array([0.0, 0.0, z_pcb]), u, v, n)
-    if not polys:
-        polys = _slice_polys_2d(outer_mesh, np.array([0.0, 0.0, zp]), u, v, n)
 
+    # Probe candidate lower-cavity Z slices using pole-of-inaccessibility (handles hollow rings / handles safely)
+    z_pcb = float(min(bmin[2] + wall_mm + 6.0, bmin[2] + 0.28 * h))
+    cand_zs = [z_pcb] + list(np.linspace(float(bmin[2]) + wall_mm + 4.0, max(float(bmin[2]) + wall_mm + 4.5, zp - 3.0), 6))
+    best_pcb_score = -1.0
     inner_safe: Optional[Polygon] = None
-    if polys:
-        er = polys[0].buffer(-safe_margin)
-        if isinstance(er, MultiPolygon) and er.geoms:
-            er = max(er.geoms, key=lambda g: g.area)
-        if isinstance(er, Polygon) and not er.is_empty and er.area > 80.0:
+    for z_try in cand_zs:
+        er = _eroded_safe_poly_at_z(outer_mesh, float(z_try), safe_margin)
+        if er is None or er.area <= 80.0:
+            continue
+        pl = polylabel(er, tolerance=0.5)
+        r_in = float(er.boundary.distance(pl))
+        sc = r_in * np.sqrt(er.area)
+        if sc > best_pcb_score:
+            best_pcb_score = sc
             inner_safe = er
-
+            z_pcb = float(z_try)
     if inner_safe is None:
-        cx, cy = 0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1])
-        av_x = max(24.0, float(outer_mesh.extents[0]) - 2.0 * safe_margin)
-        av_y = max(20.0, float(outer_mesh.extents[1]) - 2.0 * safe_margin)
-        inner_safe = shapely_box(cx - 0.35 * av_x, cy - 0.35 * av_y, cx + 0.35 * av_x, cy + 0.35 * av_y)
+        inner_safe = _eroded_safe_poly_at_z(outer_mesh, zp, safe_margin)
 
-    s_minx, s_miny, s_maxx, s_maxy = inner_safe.bounds
-    cx = float(inner_safe.centroid.x)
-    cy = float(inner_safe.centroid.y)
-    span_x = float(s_maxx - s_minx)
-    span_y = float(s_maxy - s_miny)
+    comps: List[InternalComponent] = []
+    ports: List[PortCutout] = []
+    pcb_w = 0.0
+    pcb_d = 0.0
+    cx = float(0.5 * (bmin[0] + bmax[0]))
+    cy = float(0.5 * (bmin[1] + bmax[1]))
+    pcb: Optional[InternalComponent] = None
 
-    # Size PCB to sit cleanly inside lower cavity without hitting curved walls
-    pcb_w = float(np.clip(0.62 * span_x, 18.0, 62.0))
-    pcb_d = float(np.clip(0.56 * span_y, 14.0, 44.0))
-    while pcb_w > 18.0 and not inner_safe.contains(shapely_box(cx - 0.5 * pcb_w, cy - 0.5 * pcb_d, cx + 0.5 * pcb_w, cy + 0.5 * pcb_d)):
-        pcb_w *= 0.88
-        pcb_d *= 0.88
+    if inner_safe is not None and inner_safe.area > 80.0:
+        pl_pcb = polylabel(inner_safe, tolerance=0.5)
+        cx, cy = float(pl_pcb.x), float(pl_pcb.y)
+        s_minx, s_miny, s_maxx, s_maxy = inner_safe.bounds
+        span_x = float(s_maxx - s_minx)
+        span_y = float(s_maxy - s_miny)
+        pcb_w = float(np.clip(0.62 * span_x, 18.0, 62.0))
+        pcb_d = float(np.clip(0.56 * span_y, 14.0, 44.0))
+        while min(pcb_w, pcb_d) >= 10.0 and not inner_safe.contains(
+            shapely_box(cx - 0.5 * pcb_w - 0.5, cy - 0.5 * pcb_d - 0.5, cx + 0.5 * pcb_w + 0.5, cy + 0.5 * pcb_d + 0.5)
+        ):
+            pcb_w *= 0.86
+            pcb_d *= 0.86
+        if inner_safe.contains(shapely_box(cx - 0.5 * pcb_w, cy - 0.5 * pcb_d, cx + 0.5 * pcb_w, cy + 0.5 * pcb_d)) and pcb_w >= 12.0 and pcb_d >= 10.0:
+            hx, hy = 0.36 * pcb_w, 0.36 * pcb_d
+            pcb = InternalComponent(
+                name="main_pcb",
+                kind="pcb",
+                center_mm=[round(cx, 2), round(cy, 2), round(z_pcb, 2)],
+                size_mm=[round(pcb_w, 2), round(pcb_d, 2), 1.6],
+                clearance_mm=1.0,
+                keepout_top_mm=min(5.0, max(2.0, 0.12 * h)),
+                keepout_bottom_mm=1.2,
+                mount_holes_xy=[
+                    [round(-hx, 2), round(-hy, 2)],
+                    [round(hx, 2), round(-hy, 2)],
+                    [round(hx, 2), round(hy, 2)],
+                    [round(-hx, 2), round(hy, 2)],
+                ],
+                mount_screw_size="M2" if min(pcb_w, pcb_d) < 28.0 else "M2.5",
+                target_shell="lower",
+                retention_cradle=False,
+            )
+            comps.append(pcb)
 
-    hx, hy = 0.36 * pcb_w, 0.36 * pcb_d
-    pcb = InternalComponent(
-        name="main_pcb",
-        kind="pcb",
-        center_mm=[round(cx, 2), round(cy, 2), round(z_pcb, 2)],
-        size_mm=[round(pcb_w, 2), round(pcb_d, 2), 1.6],
-        clearance_mm=1.0,
-        keepout_top_mm=min(5.0, max(2.0, 0.12 * h)),
-        keepout_bottom_mm=1.2,
-        mount_holes_xy=[
-            [round(-hx, 2), round(-hy, 2)],
-            [round(hx, 2), round(-hy, 2)],
-            [round(hx, 2), round(hy, 2)],
-            [round(-hx, 2), round(hy, 2)],
-        ],
-        mount_screw_size="M2" if min(pcb_w, pcb_d) < 28.0 else "M2.5",
-        target_shell="lower",
-        retention_cradle=False,
-    )
-    comps: List[InternalComponent] = [pcb]
+    # Add Battery strictly verified against 3-slice 3D cavity intersection (never protrudes through side walls)
+    z_bat = float(z_pcb + 0.8 + (pcb.keepout_top_mm if pcb is not None else 3.0) + 4.5)
+    z_mid_18650 = z_bat + 9.2
+    placed_bat = False
+    if (bmax[2] - wall_mm - 1.5 - z_bat) >= 19.0:
+        z_probes_bat = [z_mid_18650 - 7.5, z_mid_18650, z_mid_18650 + 7.5]
+        safe_slices = [_eroded_safe_poly_at_z(outer_mesh, z_b, safe_margin) for z_b in z_probes_bat]
+        if all(s is not None and s.area >= 120.0 for s in safe_slices):
+            bat_inter = safe_slices[0].intersection(safe_slices[1]).intersection(safe_slices[2])
+            bat_safe = _largest_valid_polygon(bat_inter)
+            if bat_safe is not None and bat_safe.area >= 400.0:
+                pl_b = polylabel(bat_safe, tolerance=0.5)
+                cen_b = bat_safe.centroid
+                pts_try = [(float(pl_b.x), float(pl_b.y)), (float(cen_b.x), float(cen_b.y))]
+                half_l, half_r = 32.5 + 1.0, 9.2 + 1.0
+                for cand_ax, bx_h, by_h in (([1.0, 0.0, 0.0], half_l, half_r), ([0.0, 1.0, 0.0], half_r, half_l)):
+                    for px_b, py_b in pts_try:
+                        if bat_safe.contains(shapely_box(px_b - bx_h, py_b - by_h, px_b + bx_h, py_b + by_h)):
+                            comps.append(
+                                InternalComponent(
+                                    name="battery_18650",
+                                    kind="battery_cyl",
+                                    center_mm=[round(px_b, 2), round(py_b, 2), round(z_mid_18650, 2)],
+                                    diameter_mm=18.4,
+                                    length_mm=65.0,
+                                    axis=cand_ax,
+                                    clearance_mm=1.0,
+                                    keepout_top_mm=1.0,
+                                    keepout_bottom_mm=1.0,
+                                    target_shell="lower",
+                                    retention_cradle=(z_mid_18650 < zp - 2.0),
+                                )
+                            )
+                            placed_bat = True
+                            break
+                    if placed_bat:
+                        break
 
-    # Add Battery above PCB (inside upper/mid cavity) ONLY if clear upper cavity exists
-    z_bat = float(z_pcb + 0.8 + pcb.keepout_top_mm + 4.5)
-    upper_polys = _slice_polys_2d(outer_mesh, np.array([0.0, 0.0, z_bat + 4.0]), u, v, n)
-    if upper_polys and z_bat + 12.0 < bmax[2] - wall_mm - 2.0:
-        u_safe = upper_polys[0].buffer(-safe_margin)
-        if isinstance(u_safe, MultiPolygon) and u_safe.geoms:
-            u_safe = max(u_safe.geoms, key=lambda g: g.area)
-        if isinstance(u_safe, Polygon) and not u_safe.is_empty and u_safe.area > 120.0:
-            ub0x, ub0y, ub1x, ub1y = u_safe.bounds
-            ucx, ucy = float(u_safe.centroid.x), float(u_safe.centroid.y)
-            usp_x, usp_y = ub1x - ub0x, ub1y - ub0y
-            if usp_x >= 72.0 and usp_y >= 24.0 and (bmax[2] - wall_mm - z_bat) >= 19.5:
-                comps.append(
-                    InternalComponent(
-                        name="battery_18650",
-                        kind="battery_cyl",
-                        center_mm=[round(ucx, 2), round(ucy, 2), round(z_bat + 9.2, 2)],
-                        diameter_mm=18.4,
-                        length_mm=65.0,
-                        axis=[1.0, 0.0, 0.0],
-                        clearance_mm=1.0,
-                        keepout_top_mm=1.0,
-                        keepout_bottom_mm=1.0,
-                        target_shell="lower",
-                        retention_cradle=(z_bat + 9.2 < zp - 2.0),
-                    )
-                )
-            elif usp_x >= 26.0 and usp_y >= 18.0:
-                bw = float(np.clip(0.55 * usp_x, 20.0, 40.0))
-                bd = float(np.clip(0.50 * usp_y, 16.0, 28.0))
-                bh = float(min(6.0, 0.45 * (bmax[2] - wall_mm - z_bat)))
-                if bh >= 3.5:
-                    comps.append(
-                        InternalComponent(
-                            name="battery_pouch",
-                            kind="battery_pouch",
-                            center_mm=[round(ucx, 2), round(ucy, 2), round(z_bat + 0.5 * bh, 2)],
-                            size_mm=[round(bw, 2), round(bd, 2), round(bh, 2)],
-                            clearance_mm=1.0,
-                            keepout_top_mm=1.0,
-                            keepout_bottom_mm=1.0,
-                            target_shell="lower",
-                            retention_cradle=(z_bat + 0.5 * bh < zp - 1.5),
+    if (not placed_bat) and z_bat + 5.0 < float(bmax[2]) - wall_mm - 1.5:
+        bh = float(min(6.0, 0.45 * (float(bmax[2]) - wall_mm - z_bat)))
+        if bh >= 3.5:
+            z_mid_p = z_bat + 0.5 * bh
+            z_probes_p = [z_mid_p - 0.45 * bh, z_mid_p, z_mid_p + 0.45 * bh]
+            p_slices = [_eroded_safe_poly_at_z(outer_mesh, z_p, safe_margin) for z_p in z_probes_p]
+            if all(s is not None and s.area >= 120.0 for s in p_slices):
+                pouch_safe = _largest_valid_polygon(p_slices[0].intersection(p_slices[1]).intersection(p_slices[2]))
+                if pouch_safe is not None and pouch_safe.area >= 200.0:
+                    pl_p = polylabel(pouch_safe, tolerance=0.5)
+                    ucx, ucy = float(pl_p.x), float(pl_p.y)
+                    ub0x, ub0y, ub1x, ub1y = pouch_safe.bounds
+                    usp_x, usp_y = ub1x - ub0x, ub1y - ub0y
+                    bw = float(np.clip(0.55 * usp_x, 16.0, 40.0))
+                    bd = float(np.clip(0.50 * usp_y, 14.0, 28.0))
+                    while min(bw, bd) >= 12.0 and not pouch_safe.contains(
+                        shapely_box(ucx - 0.5 * bw - 0.5, ucy - 0.5 * bd - 0.5, ucx + 0.5 * bw + 0.5, ucy + 0.5 * bd + 0.5)
+                    ):
+                        bw *= 0.86
+                        bd *= 0.86
+                    if pouch_safe.contains(shapely_box(ucx - 0.5 * bw, ucy - 0.5 * bd, ucx + 0.5 * bw, ucy + 0.5 * bd)) and min(bw, bd) >= 12.0:
+                        comps.append(
+                            InternalComponent(
+                                name="battery_pouch",
+                                kind="battery_pouch",
+                                center_mm=[round(ucx, 2), round(ucy, 2), round(z_mid_p, 2)],
+                                size_mm=[round(bw, 2), round(bd, 2), round(bh, 2)],
+                                clearance_mm=1.0,
+                                keepout_top_mm=1.0,
+                                keepout_bottom_mm=1.0,
+                                target_shell="lower",
+                                retention_cradle=(z_mid_p < zp - 1.5),
+                            )
                         )
-                    )
 
     # Locate USB-C port exiting rear -Y shell wall in PCB plane
-    ports: List[PortCutout] = []
-    usb_z = float(z_pcb + 1.8)
-    try:
-        locs, _, _ = outer_mesh.ray.intersects_location(
-            ray_origins=np.array([[cx, float(bmin[1]) - 15.0, usb_z]]),
-            ray_directions=np.array([[0.0, 1.0, 0.0]]),
-            multiple_hits=True,
-        )
-        if len(locs) > 0:
-            y_wall = float(np.min(locs[:, 1]))
+    if pcb is not None:
+        usb_z = float(z_pcb + 1.8)
+        try:
+            locs, _, _ = outer_mesh.ray.intersects_location(
+                ray_origins=np.array([[cx, float(bmin[1]) - 15.0, usb_z]]),
+                ray_directions=np.array([[0.0, 1.0, 0.0]]),
+                multiple_hits=True,
+            )
+            if len(locs) > 0:
+                y_wall = float(np.min(locs[:, 1]))
+                ports.append(
+                    PortCutout(
+                        name="usb_c_port",
+                        shape="stadium",
+                        center_mm=[round(cx, 2), round(y_wall, 2), round(usb_z, 2)],
+                        normal=[0.0, -1.0, 0.0],
+                        width_mm=9.2,
+                        height_mm=3.4,
+                        clearance_mm=0.35,
+                        depth_mm=float(2.5 * wall_mm + 8.0),
+                        bevel_mm=0.5,
+                    )
+                )
+        except Exception:
+            pass
+
+    # Add top acoustic/LED grille only if a solid non-annular upper roof >= 30 mm across exists
+    top_polys = _slice_polys_2d(outer_mesh, np.array([0.0, 0.0, float(bmax[2]) - wall_mm - 2.0]), u, v, n)
+    if top_polys and top_polys[0].area > 450.0 and len(top_polys[0].interiors) == 0:
+        pl_top = polylabel(top_polys[0], tolerance=0.5)
+        if float(top_polys[0].boundary.distance(pl_top)) >= 8.5:
+            gcx, gcy = float(pl_top.x), float(pl_top.y)
             ports.append(
                 PortCutout(
-                    name="usb_c_port",
-                    shape="stadium",
-                    center_mm=[round(cx, 2), round(y_wall, 2), round(usb_z, 2)],
-                    normal=[0.0, -1.0, 0.0],
-                    width_mm=9.2,
-                    height_mm=3.4,
-                    clearance_mm=0.35,
-                    depth_mm=float(2.5 * wall_mm + 8.0),
-                    bevel_mm=0.5,
+                    name="top_acoustic_grille",
+                    shape="grille_array",
+                    center_mm=[round(gcx, 2), round(gcy, 2), round(float(bmax[2]) - 0.5 * wall_mm, 2)],
+                    normal=[0.0, 0.0, 1.0],
+                    grille_holes=[3, 5],
+                    grille_pitch_mm=4.2,
+                    grille_hole_dia_mm=2.0,
+                    depth_mm=float(wall_mm * 3.0 + 4.0),
+                    bevel_mm=0.3,
                 )
             )
-    except Exception:
-        pass
-
-    # Add top acoustic/LED grille if flat-ish upper roof >= 30 mm across exists
-    top_polys = _slice_polys_2d(outer_mesh, np.array([0.0, 0.0, float(bmax[2]) - wall_mm - 2.0]), u, v, n)
-    if top_polys and top_polys[0].area > 450.0:
-        gcx, gcy = float(top_polys[0].centroid.x), float(top_polys[0].centroid.y)
-        ports.append(
-            PortCutout(
-                name="top_acoustic_grille",
-                shape="grille_array",
-                center_mm=[round(gcx, 2), round(gcy, 2), round(float(bmax[2]) - 0.5 * wall_mm, 2)],
-                normal=[0.0, 0.0, 1.0],
-                grille_holes=[3, 5],
-                grille_pitch_mm=4.2,
-                grille_hole_dia_mm=2.0,
-                depth_mm=float(wall_mm * 3.0 + 4.0),
-                bevel_mm=0.3,
-            )
-        )
 
     return PackagingSpec(product_name=product_name, components=comps, ports=ports)
 
@@ -531,8 +593,9 @@ def auto_generate_packaging_spec(
 def audit_packaging(
     shell_parts: Dict[str, m3d.Manifold],
     spec: PackagingSpec,
+    outer_solid_man: Optional[m3d.Manifold] = None,
 ) -> Dict[str, Any]:
-    """Audit component-to-component and component-to-shell hard collisions + min clearances."""
+    """Audit component-to-component, component-to-shell hard collisions, exterior protrusion & min clearances."""
     comp_mans = build_component_manifolds(spec)
     shell_meshes = {name: from_manifold(man) for name, man in shell_parts.items()}
 
@@ -555,6 +618,9 @@ def audit_packaging(
         keepout_ov_by_shell: Dict[str, float] = {}
         min_wall_gap_mm = 1e9
 
+        outside_mm3 = float((nom_m - outer_solid_man).volume()) if outer_solid_man is not None else 0.0
+        max_hard_ov = max(max_hard_ov, outside_mm3)
+
         for sname, sman in shell_parts.items():
             hov = float((nom_m ^ sman).volume())
             kov = float((ko_m ^ sman).volume())
@@ -569,7 +635,7 @@ def audit_packaging(
                     if len(pts) > 250:
                         pts = pts[np.linspace(0, len(pts) - 1, 250, dtype=int)]
                     d_arr = bounded_closest_distances(sm, pts, max_exact_faces=10000)
-                    if hov > 0.05:
+                    if hov > 0.05 or outside_mm3 > 0.05:
                         d_min = -0.1
                     else:
                         d_min = float(np.min(d_arr))
@@ -577,7 +643,7 @@ def audit_packaging(
                 except Exception:
                     pass
 
-        hard_free = max(hard_ov_by_shell.values(), default=0.0) < 0.05
+        hard_free = max(list(hard_ov_by_shell.values()) + [outside_mm3], default=0.0) < 0.05
         # Notice standoffs may touch bottom of PCB cleanly (gap ~ 0.0 mm) without penetrating (hov < 0.05)
         clr_ok = hard_free
         all_clr_pass = all_clr_pass and clr_ok
@@ -587,6 +653,7 @@ def audit_packaging(
                 "kind": comp.kind,
                 "volume_cm3": round(float(nom_m.volume()) / 1000.0, 2),
                 "hard_collision_mm3": hard_ov_by_shell,
+                "protrusion_outside_mm3": round(outside_mm3, 5),
                 "keepout_overlap_mm3": keepout_ov_by_shell,
                 "min_clearance_to_shell_mm": round(min_wall_gap_mm if min_wall_gap_mm < 1e8 else 0.0, 3),
                 "hard_collision_free": hard_free,
@@ -780,10 +847,12 @@ def apply_packaging_features(
                 }
             )
 
-    # 4. Final guarantee: hard nominal component volumes never collide with printed/molded shells
+    # 4. Final guarantee: hard nominal component volumes never collide inside interior shell features (never pierce outer A-wall)
     if all_nom_union is not None:
-        lower_man = lower_man - all_nom_union
-        upper_man = upper_man - all_nom_union
+        int_trim = all_nom_union ^ inner_clip_man
+        if int_trim.volume() > 1e-4:
+            lower_man = lower_man - int_trim
+            upper_man = upper_man - int_trim
 
     # Keep dominant connected shell body
     l_comps = sorted([c for c in lower_man.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())

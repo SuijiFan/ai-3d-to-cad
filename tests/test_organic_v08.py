@@ -241,7 +241,7 @@ def test_2k_soft_touch_tpe_overmold_grip_and_factory_dfm(tmp_path: Path) -> None
         export_parametric=False,
     )
     om = res.report["overmolding"]
-    assert res.report["version"] == "1.0.0"
+    assert res.report["version"] == "1.1.0"
     assert om["overmolding_applied"] is True
     assert om["elastomer"] == "TPE_65A"
     assert om["pads_count"] >= 1

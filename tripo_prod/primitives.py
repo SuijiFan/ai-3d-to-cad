@@ -771,6 +771,44 @@ def _project_point_to_primitive(pt: np.ndarray, patch: PrimitivePatch) -> np.nda
     return pt
 
 
+def _primitive_local_normal(pt: np.ndarray, patch: PrimitivePatch) -> np.ndarray:
+    """Return the signed unit surface normal of an analytical primitive at `pt`."""
+    if patch.ptype == "plane":
+        n = np.asarray(patch.params["normal"], dtype=np.float64)
+        return n / max(float(np.linalg.norm(n)), 1e-15)
+    sgn = 1.0 if patch.params.get("outward", True) else -1.0
+    if patch.ptype == "cylinder":
+        ax = np.asarray(patch.params["axis"], dtype=np.float64)
+        cen = np.asarray(patch.params["center"], dtype=np.float64)
+        diff = pt - cen
+        perp = diff - float(np.dot(diff, ax)) * ax
+        plen = float(np.linalg.norm(perp))
+        if plen < 1e-12:
+            return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return sgn * (perp / plen)
+    if patch.ptype == "sphere":
+        cen = np.asarray(patch.params["center"], dtype=np.float64)
+        diff = pt - cen
+        dlen = float(np.linalg.norm(diff))
+        if dlen < 1e-12:
+            return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return sgn * (diff / dlen)
+    if patch.ptype == "cone":
+        ap = np.asarray(patch.params["apex"], dtype=np.float64)
+        ax = np.asarray(patch.params["axis"], dtype=np.float64)
+        ha = float(patch.params["half_angle"])
+        diff = pt - ap
+        perp = diff - float(np.dot(diff, ax)) * ax
+        plen = float(np.linalg.norm(perp))
+        if plen < 1e-12:
+            return -sgn * ax
+        rad_dir = perp / plen
+        exp_n = rad_dir * np.cos(ha) - ax * np.sin(ha)
+        nlen = float(np.linalg.norm(exp_n))
+        return sgn * (exp_n / max(nlen, 1e-15))
+    return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
 def _intersect_planes_or_alternating(pt: np.ndarray, patch_list: List[PrimitivePatch]) -> Optional[np.ndarray]:
     """Compute exact intersection projection for vertices shared by 2-3 analytical primitives."""
     # Exact 3-plane intersection if linearly independent
@@ -987,13 +1025,15 @@ def fit_and_regularize_primitives(
                     _, comp_lbl = connected_components(g, directed=False, return_labels=True)
                     c_faces = np.where(on_p_mask & (comp_lbl == comp_lbl[sf_i]))[0]
                     c_area = float(np.sum(areas[c_faces]))
-                    if c_area > best_area and c_area >= min_patch_area and len(c_faces) >= 12:
+                    req_sub_area = min_patch_area if eff_mode == "hard-surface" else max(min_patch_area * 1.8, 0.025 * total_area)
+                    if c_area > best_area and c_area >= req_sub_area and len(c_faces) >= 12:
                         c_v = v[np.unique(f[c_faces].ravel())]
                         pn, pd, p_rms, p_p95 = _fit_plane(c_v, face_normals[c_faces], areas[c_faces])
                         if _is_truly_planar(v, f, c_faces, face_normals, pn, pd, p_rms, p_p95, plane_tol, max_p90_normal_deg=max_p90_normal):
-                            best_area = c_area
-                            best_comp = c_faces
-                            best_params = (pn, pd, p_rms)
+                            if eff_mode == "hard-surface" or p_rms <= 0.55 * plane_tol:
+                                best_area = c_area
+                                best_comp = c_faces
+                                best_params = (pn, pd, p_rms)
 
                 if best_comp is None:
                     break
@@ -1192,16 +1232,16 @@ def fit_and_regularize_primitives(
             for vi in f[fi]:
                 v_patches[vi].add(pid)
 
-        # Compute 3-ring smooth-border feathering for vertices near smooth analytical/freeform transitions
-        border_dist = np.full(len(v), 10, dtype=np.int32)
+        # Compute 6-ring smooth-border feathering for vertices near analytical/freeform transitions
+        border_dist = np.full(len(v), 12, dtype=np.int32)
         for vi, pset in enumerate(v_patches):
             has_a = any(patches[pid].ptype != "freeform" for pid in pset)
-            has_f = any(patches[pid].ptype == "freeform" and patches[pid].area >= min_patch_area for pid in pset)
+            has_f = any(patches[pid].ptype == "freeform" for pid in pset)
             if has_a and has_f:
                 border_dist[vi] = 0
         edges_u = np.asarray(mesh.edges_unique, dtype=np.int64)
         if len(edges_u) > 0:
-            for ring in range(1, 4):
+            for ring in range(1, 7):
                 e0, e1 = edges_u[:, 0], edges_u[:, 1]
                 upd0 = border_dist[e1] == (ring - 1)
                 upd1 = border_dist[e0] == (ring - 1)
@@ -1211,6 +1251,8 @@ def fit_and_regularize_primitives(
         max_proj_mm = max(2.8 * cyl_tol, 0.015 * diag)
         strength = float(config.project_strength)
         v_new = v.copy()
+        cos_crease_proj = float(np.cos(np.radians(max(22.0, 0.72 * float(config.crease_angle_deg)))))
+        feather_lut = {0: 0.0, 1: 0.18, 2: 0.38, 3: 0.58, 4: 0.76, 5: 0.90}
 
         for vi, pset in enumerate(v_patches):
             if not pset:
@@ -1220,30 +1262,41 @@ def fit_and_regularize_primitives(
                 for pid in pset
                 if patches[pid].ptype != "freeform" and (not is_organic or patches[pid].ptype == "plane")
             ]
-            has_freeform = any(
-                patches[pid].ptype == "freeform" and patches[pid].area >= min_patch_area
-                for pid in pset
-            )
+            has_freeform = any(patches[pid].ptype == "freeform" for pid in pset)
             if not analyt:
                 continue
-            feather = {0: 0.15, 1: 0.45, 2: 0.78}.get(int(border_dist[vi]), 1.0)
+            feather = feather_lut.get(int(border_dist[vi]), 1.0)
+            if feather <= 1e-6:
+                continue
             if len(analyt) == 1:
                 proj = _project_point_to_primitive(v[vi], analyt[0])
                 w = strength * feather
             else:
-                # Analytical intersection curve / corner!
                 if len(analyt) > 3:
                     analyt = sorted(analyt, key=lambda x: -x.area)[:3]
-                inter = _intersect_planes_or_alternating(v[vi], analyt)
-                if inter is None:
-                    continue
-                proj = inter
-                w = strength * (feather if has_freeform else 1.0)
+                norms_a = [_primitive_local_normal(v[vi], p) for p in analyt]
+                min_dot = min(
+                    float(np.dot(norms_a[ia], norms_a[ib]))
+                    for ia in range(len(norms_a))
+                    for ib in range(ia + 1, len(norms_a))
+                )
+                if min_dot <= cos_crease_proj:
+                    inter = _intersect_planes_or_alternating(v[vi], analyt)
+                    if inter is None:
+                        continue
+                    proj = inter
+                    w = strength * (feather if has_freeform else 1.0)
+                else:
+                    # Nearly tangential adjacent patches: area-weighted smooth blend instead of ill-conditioned intersection
+                    tot_w = max(sum(p.area for p in analyt), 1e-9)
+                    proj = sum(p.area * _project_point_to_primitive(v[vi], p) for p in analyt) / tot_w
+                    w = strength * feather
 
             delta = proj - v[vi]
             dlen = float(np.linalg.norm(delta))
-            if dlen > max_proj_mm:
-                delta = delta * (max_proj_mm / dlen)
+            local_cap = min(max_proj_mm, max(2.4 * max(p.rms_before for p in analyt) + 0.12, 1.6 * cyl_tol))
+            if dlen > local_cap:
+                delta = delta * (local_cap / dlen)
             v_new[vi] = v[vi] + w * delta
 
         # Fold-over guard

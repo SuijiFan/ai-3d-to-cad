@@ -8,9 +8,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import manifold3d as m3d
 import numpy as np
 from scipy.ndimage import distance_transform_edt, gaussian_filter
+from shapely.geometry import Point, Polygon
+from shapely.ops import unary_union
 import trimesh
 
-from .assembly import _local_to_world_4x4
+from .assembly import _local_to_world_4x4, _slice_polys_2d
 from .mold_profiles import InjectionMaterial, SCREW_BOSS_TABLE
 from .parting_line import PartingSurface, build_parting_halfspace_manifold
 from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
@@ -367,6 +369,22 @@ def synthesize_injection_bosses(
     inset_rad = wall_mm + r_od + 0.6
     placed_xy: List[List[float]] = []
 
+    safe_boss_2d = None
+    try:
+        p_secs = _slice_polys_2d(
+            outer_mesh,
+            np.array([0.0, 0.0, float(parting.z_mean)], dtype=np.float64),
+            np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        )
+        if p_secs:
+            er_b = unary_union(p_secs).buffer(-(float(wall_mm) + r_od + 0.75))
+            if not er_b.is_empty and er_b.area > 12.0:
+                safe_boss_2d = er_b
+    except Exception:
+        safe_boss_2d = None
+
     feat_draft = max(1.6, float(material.min_draft_deg) + 0.1)
     tan_d = float(np.tan(np.radians(feat_draft)))
 
@@ -375,23 +393,40 @@ def synthesize_injection_bosses(
             break
         p_out = pts_outer[idx_ang]
         n_out = normals_out[idx_ang]
+
         bx = float(p_out[0] - inset_rad * n_out[0])
         by = float(p_out[1] - inset_rad * n_out[1])
+        if safe_boss_2d is not None:
+            found_in = False
+            for mult in (1.0, 1.35, 1.75, 2.2):
+                tx = float(p_out[0] - (mult * inset_rad) * n_out[0])
+                ty = float(p_out[1] - (mult * inset_rad) * n_out[1])
+                if safe_boss_2d.contains(Point(tx, ty)):
+                    bx, by = tx, ty
+                    found_in = True
+                    break
+            if not found_in:
+                continue
+
         zp = float(parting.z_fn(np.array([bx]), np.array([by]))[0])
 
         if any(np.hypot(bx - px, by - py) < 14.0 for px, py in placed_xy):
             continue
 
         try:
-            locs, _, _ = outer_mesh.ray.intersects_location(
+            locs, _, tri_ids = outer_mesh.ray.intersects_location(
                 ray_origins=np.array([[bx, by, float(outer_mesh.bounds[1, 2]) + 5.0]]),
                 ray_directions=np.array([[0.0, 0.0, -1.0]]),
                 multiple_hits=True,
             )
             if len(locs) < 2:
                 continue
-            z_top_out = float(np.max(locs[:, 2]))
-            z_bot_out = float(np.min(locs[:, 2]))
+            top_i = int(np.argmax(locs[:, 2]))
+            bot_i = int(np.argmin(locs[:, 2]))
+            z_top_out = float(locs[top_i, 2])
+            z_bot_out = float(locs[bot_i, 2])
+            if float(outer_mesh.face_normals[tri_ids[bot_i], 2]) > -0.50:
+                continue
         except Exception:
             continue
 
@@ -405,7 +440,9 @@ def synthesize_injection_bosses(
             continue
         if port_keepout_man is not None and (probe ^ port_keepout_man).volume() > 0.5:
             continue
-        if (probe ^ inner_clip_man).volume() < 0.45 * probe.volume():
+        core_h = max(2.0, (z_top_out - wall_mm) - (z_bot_out + wall_mm))
+        probe_core = m3d.Manifold.cylinder(core_h, r_od + 0.4, r_od + 0.4, 24, False).translate([bx, by, z_bot_out + wall_mm])
+        if (probe_core ^ inner_clip_man).volume() < 0.78 * probe_core.volume():
             continue
 
         # Build Upper blind threaded boss + 4 drafted cruciform gussets + drafted pilot & volcano relief

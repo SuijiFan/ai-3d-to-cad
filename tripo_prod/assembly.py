@@ -1605,8 +1605,6 @@ def detect_localized_branch_splits(
                 if len(br_list) != 1 or not tr_list:
                     continue
                 br_vol = float(br_list[0].volume())
-                if not (0.025 * tot_vol <= br_vol <= 0.36 * tot_vol):
-                    continue
                 br_m = from_manifold(br_list[0])
                 br_proj = np.asarray(br_m.vertices, dtype=np.float64) @ n
                 br_len = float(np.max(br_proj) - off)
@@ -1614,6 +1612,9 @@ def detect_localized_branch_splits(
                     continue
                 tr_m = from_manifold(tr_list[0])
                 ext_red = float(np.sum(np.maximum(mesh.extents - tr_m.extents, 0.0)))
+                min_vol_frac = 0.006 if (br_len >= 28.0 and ext_red >= 20.0) else 0.025
+                if not (min_vol_frac * tot_vol <= br_vol <= 0.36 * tot_vol):
+                    continue
                 score = ext_red * 2.0 + br_len * 0.5 + in_r
                 best_candidates.append((score, sp, cw))
 
@@ -1698,10 +1699,14 @@ def _detect_horizontal_feature_groove_z(mesh: trimesh.Trimesh) -> Optional[float
                 band_q25[k] = float(np.percentile(cnts, 25))
     bg_med = float(np.median(band_counts[5:-5])) if len(band_counts) > 12 else 0.0
 
+    xy_aspect = max(float(ext[0]), float(ext[1])) / max(min(float(ext[0]), float(ext[1])), 1e-6)
+    req_cov = 9 if xy_aspect >= 1.6 else 11
+    req_q25 = 2.0 if xy_aspect >= 1.6 else 6.0
+
     best_score = 0.0
     best_z: Optional[float] = None
     for k in range(5, len(zs) - 5):
-        if int(n_loops[k]) != 1 or int(n_loops[k - 3]) != 1 or int(n_loops[k + 3]) != 1:
+        if int(n_loops[k]) != 1 or int(n_loops[k - 1]) != 1 or int(n_loops[k + 1]) != 1:
             continue
         r_lo = float(np.max(r_eff[k - 5 : k - 1]))
         r_hi = float(np.max(r_eff[k + 2 : k + 6]))
@@ -1714,13 +1719,13 @@ def _detect_horizontal_feature_groove_z(mesh: trimesh.Trimesh) -> Optional[float
         if notch >= max(0.65, 0.0045 * h) and bg_sym <= 0.14:
             score = notch * (1.0 + 0.12 * sec_cov)
         elif (
-            sec_cov >= 11
-            and band_q25[k] >= 6.0
+            sec_cov >= req_cov
+            and band_q25[k] >= req_q25
             and edge_cnt >= max(240.0, 5.0 * max(bg_med, 10.0))
             and max(notch, lin_notch) >= -0.02
             and bg_sym <= 0.18
         ):
-            # Sharp 360-degree circumferential horizontal parting seam line even on sloped outer walls
+            # Sharp circumferential horizontal parting seam line even when upper zone splits into wells
             score = edge_cnt * 0.01 * (1.0 + max(lin_notch, 0.0))
         else:
             continue
@@ -1755,6 +1760,11 @@ def plan_part_splits(
     if len(mesh.faces) == 0:
         return splits
 
+    if strategy == "auto":
+        _, _, o_fit = optimize_print_orientation(mesh, printer)
+        if o_fit.get("fits_bed", False):
+            return splits
+
     bmin, bmax = mesh.bounds
     ext = bmax - bmin
     h = float(ext[2])
@@ -1778,6 +1788,48 @@ def plan_part_splits(
                                     normal=np.array([1.0, 0.0, 0.0]),
                                     offset=0.0,
                                     reason="bilateral_clamshell_symmetry_split",
+                                    joint_type=joint_type,
+                                    curved_valley=False,
+                                    global_curved=False,
+                                )
+                            )
+                            return splits
+        except Exception:
+            pass
+
+    # 0b. Inverted U-arch / wearable headband crown-first X=0 split (two lower hanging pillars joining in upper arch)
+    if (
+        strategy in ("auto", "functional")
+        and abs(float(bmin[0] + bmax[0])) <= 0.15 * max(ext)
+        and float(ext[0]) >= 1.4 * max(float(ext[1]), 1e-6)
+        and h >= 1.4 * max(float(ext[1]), 1e-6)
+    ):
+        try:
+            ux_a = np.array([1.0, 0.0, 0.0])
+            uy_a = np.array([0.0, 1.0, 0.0])
+            uz_a = np.array([0.0, 0.0, 1.0])
+            low_2loop = 0
+            for frac_l in (0.14, 0.25, 0.36, 0.48):
+                pls_l = _slice_polys_2d(mesh, np.array([0.0, 0.0, float(bmin[2]) + frac_l * h]), ux_a, uy_a, uz_a)
+                if len(pls_l) >= 2 and any(g.centroid.x < -0.1 * ext[0] for g in pls_l) and any(g.centroid.x > 0.1 * ext[0] for g in pls_l):
+                    low_2loop += 1
+            up_bridge = 0
+            for frac_u in (0.75, 0.85, 0.93, 0.95):
+                pls_u = _slice_polys_2d(mesh, np.array([0.0, 0.0, float(bmin[2]) + frac_u * h]), ux_a, uy_a, uz_a)
+                if len(pls_u) == 1 and (pls_u[0].bounds[2] - pls_u[0].bounds[0]) >= 0.38 * ext[0]:
+                    up_bridge += 1
+            if low_2loop >= 2 and up_bridge >= 1:
+                man_ua = to_manifold(mesh)
+                if man_ua is not None:
+                    pos_u, neg_u = split_solid_cleanly(man_ua, np.array([1.0, 0.0, 0.0]), 0.0)
+                    if len(pos_u) == 1 and len(neg_u) == 1:
+                        vp_u, vn_u = float(pos_u[0].volume()), float(neg_u[0].volume())
+                        if vn_u > 1e-6 and 0.35 <= (vp_u / vn_u) <= 2.85:
+                            splits.append(
+                                SplitPlane(
+                                    normal=np.array([1.0, 0.0, 0.0]),
+                                    offset=0.0,
+                                    reason="u_arch_crown_symmetry_split",
                                     joint_type=joint_type,
                                     curved_valley=False,
                                     global_curved=False,
@@ -1815,6 +1867,7 @@ def plan_part_splits(
                     break
 
         # If no loop merge found, look for neck / pedestal-base / top-cap area step (ignoring <5% tiny lugs/knobs and top rim openings)
+        max_sec_area = max(areas) if areas else 1.0
         if best_z is None:
             for k in range(max(1, int(0.06 * len(zs))), int(0.86 * len(zs))):
                 a_prev, a_cur = max(areas[k - 1], 1.0), max(areas[k], 1.0)
@@ -1823,10 +1876,13 @@ def plan_part_splits(
                     if float(zs[k]) - float(bmin[2]) <= max(26.0, 0.20 * h):
                         # Low pedestal base transitions into rising stem: cut slightly above base deck so stem seats cleanly
                         z_cand = float(zs[k]) + min(2.0, 0.015 * h)
+                    elif areas[k] < 0.20 * max_sec_area and float(zs[k]) > float(bmin[2]) + 0.68 * h:
+                        # Small top knob/finial neck: cut just beneath neck instead of deep into sloped deck
+                        z_cand = float(zs[k]) - 0.8
                     else:
                         # High shoulder transitions into top cap: step slightly below shoulder so lower body houses joint
                         z_cand = max(float(bmin[2]) + 14.0, float(zs[k]) - min(9.0, 0.06 * h))
-                    if float(bmin[2]) + 9.0 < z_cand < min(float(bmax[2]) - 12.0, float(bmin[2]) + 0.80 * h):
+                    if float(bmin[2]) + 9.0 < z_cand < min(float(bmax[2]) - 10.0, float(bmin[2]) + 0.88 * h):
                         best_z = z_cand
                         best_reason = f"cover_shoulder_transition (area ratio {ratio:.2f})"
                         break
@@ -1956,8 +2012,9 @@ def plan_part_splits(
             if branch_sp:
                 splits.extend(branch_sp)
             elif strategy == "functional" and not xy_overflows_z_fits:
-                # Force clean curved organic or planar mid-plane split along longest axis
-                ax_i = int(np.argmax(ext))
+                # Prefer clean horizontal Lower Base + Upper Cover split for bed-fitting compact enclosures
+                fits_single_bed = bool(max(float(ext[0]), float(ext[1])) <= bed_xy_max and h <= bed_z_max)
+                ax_i = 2 if (fits_single_bed and h >= 0.42 * max(float(ext[0]), float(ext[1]))) else int(np.argmax(ext))
                 norm = np.zeros(3); norm[ax_i] = 1.0
                 off = 0.5 * float(bmin[ax_i] + bmax[ax_i])
                 mc_u, mc_v, mc_n = _orthonormal_frame(norm)
@@ -2039,7 +2096,8 @@ def plan_part_splits(
                         new_span = max(
                             float(x.bounding_box()[3 + ax_i] - x.bounding_box()[ax_i]) for x in (p_l + n_l)
                         )
-                        if min(vp, vn) >= 0.04 * t_vol and new_span <= 0.88 * span:
+                        min_frac_pass2 = 0.006 if new_span <= 0.85 * span else 0.04
+                        if min(vp, vn) >= min_frac_pass2 * t_vol and new_span <= 0.88 * span:
                             splits.append(cand_sp)
                             cur_parts.pop(idx_b)
                             cur_parts.extend(p_l + n_l)
@@ -2294,111 +2352,110 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) 
         if sol_a is not None:
             return sol_a
 
-    # High-face / failed Fast Path A VTK voxel proxy fallback (never run BRepBuilderAPI_Sewing on >3000 faces)
-    if over_hard_cap or len(work.faces) > 3000:
-        bmin, bmax = work.bounds
-        ext = np.maximum(bmax - bmin, 1e-6)
-        min_vox_floor = 900 if low_budget else 1600
-        tgt_vox = min(max(int(max_tris), min_vox_floor), 4800)
-        vox_tiers = (
-            ((76, 0, 7), (96, 1, 5), (64, 1, 7))
-            if low_budget
-            else ((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7))
-        )
-        for grid_n, dil_iters, agg_v in vox_tiers:
-            try:
-                pitch = float(np.max(ext) / float(grid_n))
-                if pitch <= 1e-5:
+    # Path B: Tolerance sewing when face count is modest (<= 3000 triangles)
+    if (not over_hard_cap) and len(work.faces) <= 3000:
+        verts_b = np.asarray(work.vertices, dtype=np.float64)
+        faces_b = np.asarray(work.faces, dtype=np.int64)
+        for sew_tol in (0.08, 0.20):
+            sewer = BRepBuilderAPI_Sewing(sew_tol)
+            for tri in faces_b:
+                p0, p1, p2 = verts_b[tri[0]], verts_b[tri[1]], verts_b[tri[2]]
+                if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
                     continue
-                pad_mult = 3.0 if dil_iters > 0 else 2.0
-                origin = np.asarray(bmin, dtype=np.float64) - pad_mult * pitch
-                grid_max = np.asarray(bmax, dtype=np.float64) + pad_mult * pitch
-                shape = tuple(int(x) for x in (np.ceil((grid_max - origin) / pitch).astype(int) + 1))
-                occ = vtk_voxelize_solid(work, origin=origin, spacing=pitch, shape=shape)
-                if not np.any(occ):
-                    continue
-                if dil_iters > 0:
-                    occ = binary_dilation(occ, iterations=dil_iters)
-                vox_mesh = vtk_isosurface(occ.astype(np.float32), origin=origin, spacing=pitch, level=0.5)
-                mv_raw = to_manifold(vox_mesh)
-                if mv_raw is not None and mv_raw.volume() > 1e-2:
-                    mv_comps = sorted([c for c in mv_raw.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
-                    vm_main = from_manifold(mv_comps[0]) if mv_comps else vox_mesh
-                else:
-                    vm_main = vox_mesh
-                if len(vm_main.faces) > tgt_vox:
-                    vs_v, fs_v = fast_simplification.simplify(
-                        np.asarray(vm_main.vertices, dtype=np.float64),
-                        np.asarray(vm_main.faces, dtype=np.int64),
-                        target_count=int(tgt_vox),
-                        agg=int(agg_v),
-                    )
-                    vm_main = trimesh.Trimesh(vertices=vs_v, faces=fs_v, process=False)
-                    vm_main.update_faces(vm_main.nondegenerate_faces())
-                    vm_main.remove_unreferenced_vertices()
-                    vm_main.merge_vertices()
-                    trimesh.repair.fix_winding(vm_main)
-                    trimesh.repair.fix_normals(vm_main)
-                man_v = to_manifold(vm_main)
-                if man_v is not None and man_v.volume() > 1e-2:
-                    comps_v = sorted([c for c in man_v.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
-                    if comps_v:
-                        vox_proxy = from_manifold(comps_v[0])
-                        vox_proxy.merge_vertices()
-                        sol_v = _build_shared_topology_solid(vox_proxy)
-                        if sol_v is not None:
-                            return sol_v
-            except Exception:
-                continue
-        return None
+                pb = BRepBuilderAPI_MakePolygon()
+                pb.Add(gp_Pnt(float(p0[0]), float(p0[1]), float(p0[2])))
+                pb.Add(gp_Pnt(float(p1[0]), float(p1[1]), float(p1[2])))
+                pb.Add(gp_Pnt(float(p2[0]), float(p2[1]), float(p2[2])))
+                pb.Close()
+                if pb.IsDone():
+                    fb = BRepBuilderAPI_MakeFace(pb.Wire(), True)
+                    if fb.IsDone():
+                        sewer.Add(fb.Face())
+            sewer.Perform()
+            sewed = sewer.SewedShape()
 
-    # Path B: Tolerance sewing fallback strictly capped at <=3000 triangles
-    verts = np.asarray(work.vertices, dtype=np.float64)
-    faces = np.asarray(work.faces, dtype=np.int64)
-    for sew_tol in (0.08, 0.20):
-        sewer = BRepBuilderAPI_Sewing(sew_tol)
-        for tri in faces:
-            p0, p1, p2 = verts[tri[0]], verts[tri[1]], verts[tri[2]]
-            if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-8:
-                continue
-            pb = BRepBuilderAPI_MakePolygon()
-            pb.Add(gp_Pnt(float(p0[0]), float(p0[1]), float(p0[2])))
-            pb.Add(gp_Pnt(float(p1[0]), float(p1[1]), float(p1[2])))
-            pb.Add(gp_Pnt(float(p2[0]), float(p2[1]), float(p2[2])))
-            pb.Close()
-            if pb.IsDone():
-                fb = BRepBuilderAPI_MakeFace(pb.Wire(), True)
-                if fb.IsDone():
-                    sewer.Add(fb.Face())
-        sewer.Perform()
-        sewed = sewer.SewedShape()
+            best_sol = None
+            best_nfaces = 0
+            sh_exp = TopExp_Explorer(sewed, TopAbs_SHELL)
+            while sh_exp.More():
+                sh_i = TopoDS.Shell_s(sh_exp.Current())
+                sf_s = ShapeFix_Shell(sh_i)
+                sf_s.Perform()
+                fixed_shell = sf_s.Shell()
+                if BRep_Tool.IsClosed_s(fixed_shell):
+                    sm = BRepBuilderAPI_MakeSolid(fixed_shell)
+                    if sm.IsDone():
+                        sf_sol = ShapeFix_Solid(sm.Solid())
+                        sf_sol.Perform()
+                        sol = sf_sol.Solid()
+                        if BRepCheck_Analyzer(sol).IsValid():
+                            nf = 0
+                            fe = TopExp_Explorer(sol, TopAbs_FACE)
+                            while fe.More():
+                                nf += 1
+                                fe.Next()
+                            if nf > best_nfaces:
+                                best_nfaces = nf
+                                best_sol = sol
+                sh_exp.Next()
+            if best_sol is not None:
+                return best_sol
 
-        best_sol = None
-        best_nfaces = 0
-        sh_exp = TopExp_Explorer(sewed, TopAbs_SHELL)
-        while sh_exp.More():
-            sh_i = TopoDS.Shell_s(sh_exp.Current())
-            sf_s = ShapeFix_Shell(sh_i)
-            sf_s.Perform()
-            fixed_shell = sf_s.Shell()
-            if BRep_Tool.IsClosed_s(fixed_shell):
-                sm = BRepBuilderAPI_MakeSolid(fixed_shell)
-                if sm.IsDone():
-                    sf_sol = ShapeFix_Solid(sm.Solid())
-                    sf_sol.Perform()
-                    sol = sf_sol.Solid()
-                    if BRepCheck_Analyzer(sol).IsValid():
-                        nf = 0
-                        fe = TopExp_Explorer(sol, TopAbs_FACE)
-                        while fe.More():
-                            nf += 1
-                            fe.Next()
-                        if nf > best_nfaces:
-                            best_nfaces = nf
-                            best_sol = sol
-            sh_exp.Next()
-        if best_sol is not None:
-            return best_sol
+    # Unconditional VTK voxel proxy fallback whenever Fast Path A & Path B fail (including <= 3000 face meshes)
+    bmin, bmax = work.bounds
+    ext = np.maximum(bmax - bmin, 1e-6)
+    min_vox_floor = 900 if low_budget else 1600
+    tgt_vox = min(max(int(max_tris), min_vox_floor), 4800)
+    vox_tiers = (
+        ((76, 0, 7), (96, 1, 5), (64, 1, 7))
+        if low_budget
+        else ((112, 1, 5), (96, 1, 5), (76, 0, 7), (64, 1, 7))
+    )
+    for grid_n, dil_iters, agg_v in vox_tiers:
+        try:
+            pitch = float(np.max(ext) / float(grid_n))
+            if pitch <= 1e-5:
+                continue
+            pad_mult = 3.0 if dil_iters > 0 else 2.0
+            origin = np.asarray(bmin, dtype=np.float64) - pad_mult * pitch
+            grid_max = np.asarray(bmax, dtype=np.float64) + pad_mult * pitch
+            shape = tuple(int(x) for x in (np.ceil((grid_max - origin) / pitch).astype(int) + 1))
+            occ = vtk_voxelize_solid(work, origin=origin, spacing=pitch, shape=shape)
+            if not np.any(occ):
+                continue
+            if dil_iters > 0:
+                occ = binary_dilation(occ, iterations=dil_iters)
+            vox_mesh = vtk_isosurface(occ.astype(np.float32), origin=origin, spacing=pitch, level=0.5)
+            mv_raw = to_manifold(vox_mesh)
+            if mv_raw is not None and mv_raw.volume() > 1e-2:
+                mv_comps = sorted([c for c in mv_raw.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+                vm_main = from_manifold(mv_comps[0]) if mv_comps else vox_mesh
+            else:
+                vm_main = vox_mesh
+            if len(vm_main.faces) > tgt_vox:
+                vs_v, fs_v = fast_simplification.simplify(
+                    np.asarray(vm_main.vertices, dtype=np.float64),
+                    np.asarray(vm_main.faces, dtype=np.int64),
+                    target_count=int(tgt_vox),
+                    agg=int(agg_v),
+                )
+                vm_main = trimesh.Trimesh(vertices=vs_v, faces=fs_v, process=False)
+                vm_main.update_faces(vm_main.nondegenerate_faces())
+                vm_main.remove_unreferenced_vertices()
+                vm_main.merge_vertices()
+                trimesh.repair.fix_winding(vm_main)
+                trimesh.repair.fix_normals(vm_main)
+            man_v = to_manifold(vm_main)
+            if man_v is not None and man_v.volume() > 1e-2:
+                comps_v = sorted([c for c in man_v.decompose() if c.volume() > 1e-2], key=lambda c: -c.volume())
+                if comps_v:
+                    vox_proxy = from_manifold(comps_v[0])
+                    vox_proxy.merge_vertices()
+                    sol_v = _build_shared_topology_solid(vox_proxy)
+                    if sol_v is not None:
+                        return sol_v
+        except Exception:
+            continue
     return None
 
 
@@ -3427,13 +3484,21 @@ def design_and_verify_assembly(
             bad_cands: List[Tuple[int, float, int]] = []
             for idx_n, nd in enumerate(nodes):
                 m_nd = from_manifold(nd.man)
-                _, _, o_aud = optimize_print_orientation(m_nd, printer, preferred_down_normal=nd.pref_down)
+                _, T_pr_nd, o_aud = optimize_print_orientation(m_nd, printer, preferred_down_normal=nd.pref_down)
                 pin_Allowance = 14.0 if nd.parent_idx is not None else 0.0
-                ext_pr = o_aud.get("extents_mm", list(m_nd.extents))
+                ext_pr = np.asarray(o_aud.get("extents_mm", list(m_nd.extents)), dtype=np.float64)
+                if nd.ins_axis is not None and float(np.linalg.norm(nd.ins_axis)) > 1e-6:
+                    ins_u = np.asarray(nd.ins_axis, dtype=np.float64)
+                    ins_u /= float(np.linalg.norm(ins_u))
+                    ax_pr = np.abs(T_pr_nd[:3, :3] @ ins_u)
+                else:
+                    ax_pr = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                ext_with_pin = ext_pr + pin_Allowance * ax_pr
                 bed_xy_lim_p = min(printer.bed_x_mm, printer.bed_y_mm) - 4.0
                 will_overflow_with_pin = (
                     (not o_aud.get("fits_bed", True))
-                    or (float(max(ext_pr)) + pin_Allowance > max(bed_xy_lim_p, float(bed_lim_z)))
+                    or float(max(ext_with_pin[0], ext_with_pin[1])) > float(bed_xy_lim_p)
+                    or float(ext_with_pin[2]) > float(bed_lim_z)
                 )
                 if will_overflow_with_pin:
                     ext_w = np.asarray(m_nd.extents, dtype=np.float64)
@@ -3455,7 +3520,8 @@ def design_and_verify_assembly(
                     vp = sum(float(x.volume()) for x in p_chk)
                     vn = sum(float(x.volume()) for x in n_chk)
                     new_span = max(float(x.bounding_box()[3 + ax_i] - x.bounding_box()[ax_i]) for x in (p_chk + n_chk))
-                    if min(vp, vn) >= 0.04 * max(t_vol_b, 1e-6) and new_span <= 0.88 * span:
+                    min_frac_br = 0.006 if new_span <= 0.85 * span else 0.04
+                    if min(vp, vn) >= min_frac_br * max(t_vol_b, 1e-6) and new_span <= 0.88 * span:
                         if _apply_split_to_node(idx_b, loc_sp.normal, loc_sp.offset, loc_sp.joint_type, f"br{bv_step}", split_spec=loc_sp):
                             applied_loc = True
                             break

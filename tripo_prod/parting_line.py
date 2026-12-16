@@ -553,6 +553,10 @@ def extract_parting_surface(
                     z_raw[k] = float(sub_z[int(np.argmin(score))])
 
         z_eq, coeffs = _fit_periodic_fourier(s_angles, z_raw, harmonics=fourier_harmonics)
+        z_mean_raw = float(np.mean(z_eq))
+        z_amp_raw = float(0.5 * (np.max(z_eq) - np.min(z_eq)))
+        if z_amp_raw > 0.20 * h:
+            z_eq = z_mean_raw + (z_eq - z_mean_raw) * ((0.20 * h) / max(z_amp_raw, 1e-9))
         z_eq = np.clip(z_eq, z_lo + 0.18 * h, z_hi - 0.18 * h)
 
     z_mean = float(np.mean(z_eq))

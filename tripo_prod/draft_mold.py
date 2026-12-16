@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import fast_simplification
 import manifold3d as m3d
 import numpy as np
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, gaussian_filter
 from scipy.spatial import cKDTree
 import trimesh
 
@@ -664,9 +664,19 @@ def evaluate_pull_direction_and_tonnage(
         float(ext_e[0]) <= 0.65 * float(ext_e[1])
         and float(ext_e[2]) >= 1.15 * float(ext_e[0])
     )
+    is_front_back_thin_clamshell = bool(
+        (not is_bilateral_thin_tool)
+        and float(ext_e[1]) <= 0.65 * float(ext_e[0])
+        and max(float(ext_e[0]), float(ext_e[2])) >= 1.55 * float(ext_e[1])
+        and base_flat_ratio < 0.12
+    )
     xy_round = 0.72 <= (float(ext_e[0]) / max(float(ext_e[1]), 1e-6)) <= 1.38
+    is_strong_standing_vessel = bool(
+        xy_round and base_flat_ratio >= 0.18 and float(ext_e[2]) >= 0.65 * max(float(ext_e[0]), float(ext_e[1]))
+    )
     is_upright_standing = bool(
         (not is_bilateral_thin_tool)
+        and (not is_front_back_thin_clamshell)
         and (base_flat_ratio >= 0.035 or (xy_round and float(ext_e[2]) >= 0.65 * max(float(ext_e[0]), float(ext_e[1]))))
     )
 
@@ -678,6 +688,10 @@ def evaluate_pull_direction_and_tonnage(
         sel_score = score
         if is_bilateral_thin_tool and abs(ax[0]) > 0.9:
             sel_score -= 22.0
+        elif is_front_back_thin_clamshell and abs(ax[1]) > 0.9:
+            sel_score -= 22.0
+        elif is_strong_standing_vessel and abs(ax[2]) < 0.9:
+            sel_score += 220.0
         elif is_upright_standing and abs(ax[2]) < 0.9:
             sel_score += 65.0
         return {
@@ -850,6 +864,17 @@ def reconstruct_drafted_solid(
     # Exact cone dilation guarantees |grad H| <= cot(alpha) everywhere -> |n.z| >= sin(alpha)
     U_d = _cone_dilate_2d(H_top_2d, slope_per_mm=slope, pitch=pitch, total_radius_mm=max_spread, maximize=True)
     L_d = _cone_dilate_2d(H_bot_2d, slope_per_mm=slope, pitch=pitch, total_radius_mm=max_spread, maximize=False)
+
+    valid_u_2d = U_d > -1e6
+    if np.any(valid_u_2d):
+        w_u = gaussian_filter(valid_u_2d.astype(np.float64), sigma=0.65)
+        num_u = gaussian_filter(np.where(valid_u_2d, U_d, 0.0), sigma=0.65)
+        U_d = np.where(valid_u_2d & (w_u > 1e-4), num_u / np.maximum(w_u, 1e-6), U_d)
+    valid_l_2d = L_d < 1e6
+    if np.any(valid_l_2d):
+        w_l = gaussian_filter(valid_l_2d.astype(np.float64), sigma=0.65)
+        num_l = gaussian_filter(np.where(valid_l_2d, L_d, 0.0), sigma=0.65)
+        L_d = np.where(valid_l_2d & (w_l > 1e-4), num_l / np.maximum(w_l, 1e-6), L_d)
 
     U_d = np.minimum(U_d, float(bmax[2]))
     L_d = np.maximum(L_d, float(bmin[2]))

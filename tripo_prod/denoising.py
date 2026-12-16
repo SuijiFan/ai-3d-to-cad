@@ -432,18 +432,63 @@ def denoise_hybrid(
             v_taubin[bad_verts] = v[bad_verts]
         v = v_taubin
 
-    # 4. Dual-band high-frequency micro-detail re-injection (optional sculpt skin/scales preservation)
+    # Guard against cross-strut NNI degradation on thin high-genus geometry before micro-detail re-injection
+    nni_mid = compute_normal_noise_index(
+        trimesh.Trimesh(vertices=v, faces=f, process=False),
+        crease_angle_deg=config.crease_angle_deg,
+    )
+    if nni_mid["nni_deg_rms"] > nni_before["nni_deg_rms"] * 0.995 and len(edges) > 0:
+        _, n_orig_w, a_orig_w = _compute_face_geometry(v0, f)
+        fb_iters = max(6, min(max(taubin_iters, 6), 14))
+        org_w_fb, rp_fb = _compute_organic_vertex_weights(
+            len(v0),
+            f,
+            adj,
+            n_orig_w,
+            crease_angle_deg=config.crease_angle_deg,
+            mode=resolved_mode,
+            areas=a_orig_w,
+            preserve_fading_ridges=preserve_ridges,
+        )
+        if resolved_mode == "hard-surface":
+            org_w_fb = np.full(len(v0), 0.35, dtype=np.float64)
+        if mob is not None:
+            org_w_fb = org_w_fb * mob
+        v_fb = _taubin_selective(v0, edges, org_w_fb, iters=fb_iters, lam=0.45, mu=-0.47)
+        _, n_fb, a_fb = _compute_face_geometry(v_fb, f)
+        bad_fb = (np.einsum("ij,ij->i", n_fb, orig_normals) < 0.05) | (a_fb <= 1e-14)
+        if np.any(bad_fb):
+            v_fb[np.unique(f[bad_fb].ravel())] = v0[np.unique(f[bad_fb].ravel())]
+        nni_fb = compute_normal_noise_index(
+            trimesh.Trimesh(vertices=v_fb, faces=f, process=False),
+            crease_angle_deg=config.crease_angle_deg,
+        )
+        if nni_fb["nni_deg_rms"] < nni_mid["nni_deg_rms"]:
+            v = v_fb
+            ridge_prot = rp_fb
+            nni_mid = nni_fb
+
+    # 4. Dual-band high-frequency micro-detail re-injection with strict NNI non-degradation gate
     if hf_scalar is not None and micro_strength > 1e-6:
         _, n_sm, a_sm = _compute_face_geometry(v, f)
         vn_sm = _compute_vertex_normals(len(v), f, n_sm, a_sm)
         eff_mob = mob if mob is not None else np.ones(len(v), dtype=np.float64)
-        v_det = v + (micro_strength * eff_mob * hf_scalar)[:, None] * vn_sm
-        _, n_det, a_det = _compute_face_geometry(v_det, f)
-        bad_d = (np.einsum("ij,ij->i", n_det, orig_normals) < 0.05) | (a_det <= 1e-14)
-        if np.any(bad_d):
-            bad_vd = np.unique(f[bad_d].ravel())
-            v_det[bad_vd] = v[bad_vd]
-        v = v_det
+        for scale_try in (1.0, 0.25):
+            v_det = v + (scale_try * micro_strength * eff_mob * hf_scalar)[:, None] * vn_sm
+            _, n_det, a_det = _compute_face_geometry(v_det, f)
+            bad_d = (np.einsum("ij,ij->i", n_det, orig_normals) < 0.05) | (a_det <= 1e-14)
+            if np.any(bad_d):
+                bad_vd = np.unique(f[bad_d].ravel())
+                v_det[bad_vd] = v[bad_vd]
+            nni_det = compute_normal_noise_index(
+                trimesh.Trimesh(vertices=v_det, faces=f, process=False),
+                crease_angle_deg=config.crease_angle_deg,
+            )
+            if nni_det["nni_deg_rms"] <= min(nni_before["nni_deg_rms"] * 0.96, nni_before["nni_deg_rms"]) or (
+                scale_try < 0.5 and nni_det["nni_deg_rms"] <= nni_before["nni_deg_rms"]
+            ):
+                v = v_det
+                break
 
     out = trimesh.Trimesh(vertices=v, faces=f, process=False)
     out.fix_normals()

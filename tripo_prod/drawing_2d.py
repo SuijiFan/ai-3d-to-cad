@@ -224,36 +224,38 @@ def _hatch_lines_in_polygons(polys: List[Polygon], pitch_mm: float = 2.2) -> Lis
 
 
 def _find_wall_probe_segment(polys: List[Polygon], wall_mm: float) -> Optional[Tuple[float, float, float]]:
-    """Find a clean solid wall interval (u_left, u_right, v_probe) on Section A-A near nominal wall thickness."""
+    """Find a clean solid exterior wall interval (u_left, u_right, v_probe) on Section A-A near nominal wall thickness."""
     if not polys:
         return None
     main_p = max(polys, key=lambda p: p.area)
+    all_minx = min(p.bounds[0] for p in polys)
+    all_maxx = max(p.bounds[2] for p in polys)
+    span_u = max(all_maxx - all_minx, 1e-6)
     minx, miny, maxx, maxy = main_p.bounds
     h = maxy - miny
+    best = None
+    best_score = 1e9
     for frac in (0.45, 0.55, 0.35, 0.65, 0.25, 0.75):
         vy = miny + frac * h
-        scan = LineString([(minx - 2.0, vy), (maxx + 2.0, vy)])
+        scan = LineString([(all_minx - 2.0, vy), (all_maxx + 2.0, vy)])
         inter = main_p.intersection(scan)
         segs: List[LineString] = []
         if isinstance(inter, LineString):
             segs = [inter]
         elif hasattr(inter, "geoms"):
             segs = [g for g in inter.geoms if isinstance(g, LineString)]
-        # Pick rightmost solid wall span near nominal wall thickness
-        best = None
-        best_err = 1e9
         for sg in segs:
             xs = [float(sg.coords[0][0]), float(sg.coords[-1][0])]
             xa, xb = min(xs), max(xs)
             w = xb - xa
             if 0.45 * wall_mm <= w <= 2.4 * wall_mm:
-                err = abs(w - wall_mm)
-                if err < best_err:
-                    best_err = err
+                # Strongly prefer rightmost exterior wall so leader exits cleanly outside Section A-A
+                inward_pen = 0.0 if xb >= (all_maxx - 0.22 * span_u) else 5.0 + 0.1 * (all_maxx - xb)
+                score = abs(w - wall_mm) + inward_pen
+                if score < best_score:
+                    best_score = score
                     best = (xa, xb, float(vy))
-        if best is not None:
-            return best
-    return None
+    return best
 
 
 def _choose_standard_scale(ext_x: float, ext_y: float, ext_z: float, max_box_w: float = 82.0, max_box_h: float = 68.0) -> float:
@@ -747,14 +749,15 @@ def generate_engineering_drawing(
             xw0 = 216.0 + (wu0 - suc) * scale
             xw1 = 216.0 + (wu1 - suc) * scale
             yw = 213.0 + (wv - svc) * scale
-            # Opposing wall thickness arrows + leader out to right side
+            # Opposing wall thickness arrows + leader extending cleanly past Section A-A right edge
+            x_lead_r = max(xw1 + 11.0, sx1_v + 6.5)
             sheet.add_line("DIMENSIONS", xw0 - 3.5, yw, xw0, yw)
             sheet.add_line("DIMENSIONS", xw0, yw, xw0 - 1.6, yw + 0.5)
             sheet.add_line("DIMENSIONS", xw0, yw, xw0 - 1.6, yw - 0.5)
-            sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 12.0, yw)
+            sheet.add_line("DIMENSIONS", xw1, yw, x_lead_r, yw)
             sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 1.6, yw + 0.5)
             sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 1.6, yw - 0.5)
-            sheet.add_text("DIMENSIONS", xw1 + 12.5, yw + 0.8, f"WALL t={wall_mm:.2f} ±0.10", size_mm=2.2, ha="left", va="bottom", bold=True)
+            sheet.add_text("DIMENSIONS", x_lead_r + 1.0, yw + 0.8, f"WALL t={wall_mm:.2f} ±0.10", size_mm=2.2, ha="left", va="bottom", bold=True)
         else:
             sheet.add_text("DIMENSIONS", 216.0, sy0_v - 13.0, f"NOMINAL WALL t={wall_mm:.2f} ±0.10 mm", size_mm=2.3, bold=True)
 
@@ -824,7 +827,7 @@ def generate_engineering_drawing(
     proj_lbl = "PROJECTION: THIRD ANGLE (JIS/ASME)" if third_angle else "PROJECTION: ISO FIRST ANGLE"
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 5.5, proj_lbl, size_mm=1.95, ha="left")
     sheet.add_projection_symbol(tbx + 71.0, tby + 10.0, third_angle=third_angle)
-    sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 13.5, "SYSTEM: ai-3d-to-cad v1.0.0", size_mm=2.15, ha="left")
+    sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 13.5, "SYSTEM: ai-3d-to-cad v1.1.0", size_mm=2.15, ha="left")
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 5.5, "SHEET: 1 OF 1 (A3)", size_mm=2.15, ha="left")
 
     # 9. Export DXF via ezdxf

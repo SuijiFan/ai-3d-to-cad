@@ -153,13 +153,26 @@ def synthesize_2k_overmold_grip(
     if n_f < 24:
         return upper_man, lower_man, [], {"overmolding_applied": False, "reason": "insufficient_faces"}
 
-    # Transform centroids to parting local frame for exact parting-seam standoff
+    # Transform centroids AND face normals to parting/mold local frame so side grips work under rotated pull axes
     T_to = parting.T_to_local if parting.T_to_local is not None else np.eye(4, dtype=np.float64)
-    fc_loc = fc if np.allclose(T_to, np.eye(4)) else ((T_to[:3, :3] @ fc.T).T + T_to[:3, 3])
+    is_eye_om = bool(np.allclose(T_to, np.eye(4)))
+    fc_loc = fc if is_eye_om else ((T_to[:3, :3] @ fc.T).T + T_to[:3, 3])
+    fn_loc = fn if is_eye_om else ((T_to[:3, :3] @ fn.T).T)
     z_part = np.asarray(parting.z_fn(fc_loc[:, 0], fc_loc[:, 1]), dtype=np.float64)
-    bmin, bmax = outer_skin_mesh.bounds
+    bmin_loc = np.min(fc_loc, axis=0)
+    bmax_loc = np.max(fc_loc, axis=0)
+    ext_loc = np.maximum(bmax_loc - bmin_loc, 1e-6)
     z_standoff = max(2.8, 1.25 * w)
     dist_to_part = np.abs(fc_loc[:, 2] - z_part)
+
+    # On wide dual-grip handhelds/consoles, restrict ergonomic grip pads to outer left/right wings (never cover central screen!)
+    wing_mask = np.ones(n_f, dtype=bool)
+    if max(float(ext_loc[0]), float(ext_loc[1])) >= 1.65 * min(float(ext_loc[0]), float(ext_loc[1])):
+        maj = 0 if ext_loc[0] >= ext_loc[1] else 1
+        c_maj = 0.5 * float(bmin_loc[maj] + bmax_loc[maj])
+        wing_cand = np.abs(fc_loc[:, maj] - c_maj) >= 0.27 * float(ext_loc[maj])
+        if int(np.sum(wing_cand)) >= 24:
+            wing_mask = wing_cand
 
     port_far = np.ones(n_f, dtype=bool)
     if port_keepout_man is not None and port_keepout_man.volume() > 1e-2:
@@ -172,20 +185,22 @@ def synthesize_2k_overmold_grip(
             pass
 
     grip_f = (
-        (np.abs(fn[:, 2]) <= 0.88)
-        & (np.abs(fn[:, 2]) >= 0.04)
-        & (fc[:, 2] >= float(bmin[2]) + 3.2)
-        & (fc[:, 2] <= float(bmax[2]) - 2.0)
+        (np.abs(fn_loc[:, 2]) <= 0.80)
+        & (np.abs(fn_loc[:, 2]) >= 0.05)
+        & (fc_loc[:, 2] >= float(bmin_loc[2]) + 3.2)
+        & (fc_loc[:, 2] <= float(bmax_loc[2]) - 2.0)
         & (dist_to_part >= z_standoff)
+        & wing_mask
         & port_far
     )
     if int(np.sum(grip_f)) < 12:
-        # Relax slightly for compact housings
+        # Relax slightly for compact housings while keeping wing guard
         z_standoff = max(2.0, 0.90 * w)
         grip_f = (
-            (np.abs(fn[:, 2]) <= 0.92)
-            & (fc[:, 2] >= float(bmin[2]) + 2.2)
+            (np.abs(fn_loc[:, 2]) <= 0.86)
+            & (fc_loc[:, 2] >= float(bmin_loc[2]) + 2.2)
             & (dist_to_part >= z_standoff)
+            & wing_mask
             & port_far
         )
     if int(np.sum(grip_f)) < 12:

@@ -261,14 +261,30 @@ def _apply_symmetry_frame_with_matrix(mesh: trimesh.Trimesh, sym_info: Dict[str,
     out.apply_translation([-sym_info["x_shift"], 0.0, 0.0])
     T = T_xs @ T
 
-    # Orient Y consistently: place center-of-mass on +Y side and center Y bbox at 0
+    # Orient Y consistently: prefer functional control/display front at -Y for flat slabs, else +Y center-of-mass
     b = out.bounds
     y_mid = 0.5 * (b[0, 1] + b[1, 1])
     T_ym = _translation_matrix(0.0, -y_mid, 0.0)
     out.apply_translation([0.0, -y_mid, 0.0])
     T = T_ym @ T
 
-    if out.center_mass[1] < -1e-4:
+    ext_o = np.asarray(out.extents, dtype=np.float64)
+    flip_y_180 = bool(out.center_mass[1] < -1e-4)
+    if float(ext_o[1]) <= 0.65 * max(float(ext_o[0]), 1e-6) and abs(float(out.center_mass[1])) <= 0.10 * max(float(ext_o[1]), 1e-6):
+        fc_o = np.asarray(out.triangles_center, dtype=np.float64)
+        fn_o = np.asarray(out.face_normals, dtype=np.float64)
+        fa_o = np.asarray(out.area_faces, dtype=np.float64)
+        if len(fc_o) > 0 and len(fa_o) == len(fc_o):
+            neg_y_flat = float(np.sum(fa_o[(fc_o[:, 1] < 0.0) & (fn_o[:, 1] < -0.94)]))
+            pos_y_flat = float(np.sum(fa_o[(fc_o[:, 1] > 0.0) & (fn_o[:, 1] > 0.94)]))
+            if pos_y_flat > 2.2 * max(neg_y_flat, 25.0):
+                # Large flat back faces +Y, so functional screen/controls already face -Y: keep as-is
+                flip_y_180 = False
+            elif neg_y_flat > 2.2 * max(pos_y_flat, 25.0):
+                # Large flat back sits on -Y -> rotate 180 deg so screen/controls face -Y
+                flip_y_180 = True
+
+    if flip_y_180:
         Rz_pi = trimesh.transformations.rotation_matrix(np.pi, [0.0, 0.0, 1.0])
         out.apply_transform(Rz_pi)
         T = Rz_pi @ T
@@ -407,20 +423,30 @@ def align_and_symmetrize(
         p99_lim = 0.0340
         p998_lim = 0.0420
 
+    p95_r = max(float(sym_info["p95_ratio"]), 1e-6)
+    p99_r = float(sym_info["p99_ratio"])
+    p998_r = float(sym_info["p998_ratio"])
+    # Preserve genuine localized asymmetric functional clusters (<5% area such as D-pad vs ABXY/thumbstick)
+    localized_feature_spike = bool(
+        p998_r >= 0.0225 and ((p998_r / p95_r) >= 2.35 or (p99_r / p95_r) >= 1.75)
+    )
+
     auto_tail_pass = (
         sym_info["mean_ratio"] <= mean_lim
         and sym_info["p90_ratio"] <= p90_lim
         and sym_info["p95_ratio"] <= p95_lim
         and sym_info["p99_ratio"] <= p99_lim
         and sym_info["p998_ratio"] <= p998_lim
+        and (not localized_feature_spike)
     )
     should_sym = (config.symmetry == "force") or (config.symmetry == "auto" and auto_tail_pass)
     skip_reason = None
     if config.symmetry == "off":
         skip_reason = "symmetry_off"
     elif not should_sym:
+        prefix = "localized_control_asymmetry_preserved" if localized_feature_spike else "asymmetric_tail_preserved"
         skip_reason = (
-            f"asymmetric_tail_preserved(mode={eff_mode},mean={sym_info['mean_ratio']:.4f},"
+            f"{prefix}(mode={eff_mode},mean={sym_info['mean_ratio']:.4f},"
             f"p95={sym_info['p95_ratio']:.4f},p99={sym_info['p99_ratio']:.4f},p998={sym_info['p998_ratio']:.4f})"
         )
 
