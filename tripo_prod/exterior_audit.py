@@ -22,7 +22,7 @@ def _locator(mesh):
     return tree
 
 
-def _depth(tree, axis, grid, start, end):
+def _depth(tree, axis, grid, start, end, *, cells=None):
     """Identical parallel rays for each mesh. Keep only the first triangle."""
     u, v = [i for i in range(3) if i != axis]
     a, b = [0.]*3, [0.]*3
@@ -37,6 +37,8 @@ def _depth(tree, axis, grid, start, end):
             a[v] = b[v] = y
             if hit(a, b, 1e-8, t, point, uvw, sub, cell, obj):
                 depth[i, j] = point[axis]
+                if cells is not None:
+                    cells[i,j] = int(cell)
     return depth
 
 

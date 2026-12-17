@@ -73,9 +73,11 @@ def _align(points, tri, locked):
                 points[c,:2] += (target-signed)*side
 
 
-def _displacements(points, faces, size, raw, coeff, ku, kv, budget):
+def _displacements(points, faces, size, raw, coeff, ku, kv, budget, *, protected=None):
     uv = points[:, :2]/size + .5
     inside = ((uv > 0) & (uv < 1)).all(axis=1)
+    if protected is not None:
+        inside &= ~protected
     ids = np.flatnonzero(inside)
     # Select only the first visible layer. A nearby return or a partly hidden
     # triangle requires a different chart, not a through-wall deformation.
@@ -110,7 +112,12 @@ def _displacements(points, faces, size, raw, coeff, ku, kv, budget):
         raise ValueError("insufficient_interior")
     for batch in np.array_split(np.arange(len(ids)), 1+len(ids)//32768):
         x, y = pair[batch].T
-        heights = np.sum((basis(x, ku) @ coeff)*basis(y, kv), axis=1)
+        if ku is not None:
+            heights = np.sum((basis(x, ku) @ coeff)*basis(y, kv), axis=1)
+        else:
+            # A discontinuous feature field has no shared spline knot vector.
+            heights = map_coordinates(coeff, (pair[batch]*(np.array(raw.shape)-1)).T,
+                                      order=1, mode="nearest")
         diff = heights-points[ids[batch], 2]
         if np.abs(diff).max() > budget:
             raise ValueError("vertex_displacement_budget")
@@ -179,7 +186,7 @@ def _check_export(path, mesh, moved, rotation, editable, normal, radial_center=N
         if not np.array_equal(original, tri[~movable]):
             raise ValueError("export_changed_protected_vertex")
         a,b,c = tri[movable.any(axis=1)].astype(float).transpose(1,0,2)
-        direction = normal
+        direction = normal if normal.ndim == 1 else normal[i:i+len(f)][movable.any(axis=1)]
         if radial_center is not None:
             offset = (a+b+c)/3 - radial_center
             direction = offset - (offset @ normal)[:, None]*normal
@@ -202,12 +209,13 @@ def _fit_panel(mesh, center, frame, size, budget):
     return delta, editable, (poles, ku, kv), dict(fit=fitting, motion=motion)
 
 
-def _export_product(source, mesh, frame, delta, editable, work, topology, *, radial_center=None):
+def _export_product(source, mesh, frame, delta, editable, work, topology, *,
+                    radial_center=None, face_directions=None):
     # Work in the same physical frame for the patch, the coupon and the product.
     rotation = np.eye(3)
     if source.suffix.lower() in (".glb", ".gltf"):
         rotation = np.array([[1.,0.,0.],[0.,0.,-1.],[0.,1.,0.]])
-    normal = rotation @ frame[:,2]
+    normal = rotation @ frame[:,2] if face_directions is None else face_directions @ rotation.T
     moved = (mesh.vertices + delta @ frame.T) @ rotation.T
     product = trimesh.Trimesh(moved, mesh.faces, process=False)
     path = work/"product.stl"

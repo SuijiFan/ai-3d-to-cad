@@ -2,17 +2,37 @@
 
 ## 从 GitHub 检出后快速验证
 
-在仓库根目录安装后执行以下命令。三组测试在本地生成解析曲面，读取随代码提交的冻结清单，无需账号、原始 GLB 或切片软件。请保留脚本的 LF 行尾，以便校验文件散列。
+在仓库根目录安装后执行以下命令。前三组测试在本地生成解析曲面，读取随代码提交的冻结清单。第四组在本地生成带夹层的机械壳体。无需账号、原始 GLB 或切片软件。请保留脚本的 LF 行尾，以便校验文件散列。
 
 ```powershell
 python -m pip install -e ".[design]"
 python -m benchmarks.panel_challenge
 python -m benchmarks.band_challenge
 python -m benchmarks.feature_challenge
+python -m benchmarks.multiview_challenge
+python -m unittest tests.test_multiview_tool tests.test_multiview_challenge
 python -m unittest tests.test_feature_challenge tests.test_feature_tool tests.test_feature_proof
 ```
 
 原始模型、制造文件和交互复核页留在本地。下文中以 `benchmark_out` 开头的模型路径指向项目归档。换用自己的文件时，先按下文设置标定尺寸、轴向、范围和散列。上面的 `design` 依赖用于 AI 分件工具及校样切片测试。
+
+## 一次修复多个方向的外壁
+
+适用于闭合 GLB 或 STL 上能从各自正面看到的独立外壁。设计者或 AI 给出选区与装配禁改区，程序从同一份源网格计算每处位移，最后合并并回读整件 STL。若两个选区要修改同一三角形，或一处修改另一处的保护面，整组拒绝。需要联合重建的转角、贯穿多层的切缝和整件参数化 STEP 不在此命令的能力范围内。
+
+公开样例 `python -m benchmarks.multiview_challenge` 在 `benchmark_out/multiview/challenge/<时间>/` 写入 `source.stl`、`plan.json`、`result/` 和 `report.json`。顶面有贯通孔、套筒和弯曲凸筋，前面有盲口和曲线槽。独立评测读取导出的三角面，要求保护区和外域坐标逐面不变，两个预设平缓区相对已知平面的三维 RMS 误差各下降至少 50%。测试还故意移动盲口底面 0.02 mm，验证外观误差和拓扑不变时也能发现改动。
+
+本地归档的三方向扩展坞可用以下命令复跑。换用自己的文件时，复制 [计划样例](../benchmarks/panel_plans/station_multiview.json) 并重新标定全部坐标，或参考上面自动生成的双向计划。输出目录必须尚不存在。
+
+```powershell
+python -m tripo_prod.multiview_tool benchmark_out/real_stress_v09/tripo_inputs/05_real_docking_station.glb benchmarks/panel_plans/station_multiview.json runs/station
+```
+
+- `source_sha256` 绑定原文件。用 `(Get-FileHash -Algorithm SHA256 source.glb).Hash.ToLower()` 取值。`size_mm` 为包围盒最长边的真实长度。所有位置先按源文件轴向把包围盒中心归零，再等比标定到毫米。`max_move_mm` 限制位移和错位采样的可见深度变化。
+- 每个 `panels` 项单独指定外向 `normal`、横向 `u_axis`、中心 `center_mm`、宽高 `width_mm` 与 `height_mm`。高度方向为外法线叉乘横向。选框短边至少 12 mm。先从整件外侧取第一交点，再锁定距中心平面超过短边四分之一的区域。空射线仅作临时滤波补值，保留实际孔洞。
+- 可选 `protected_boxes_mm` 在所有视向生效。每项为源坐标下的 `[[xmin,ymin,zmin],[xmax,ymax,zmax]]`。三角形包围盒与禁改框相交就固定三个顶点，可能额外保留邻面。示例给底部台阶留出装配余量。未命中任何三角形包围盒时拒绝执行。
+- 各视向独立识别陡变、闭合凹槽和筋纹。深槽附近缩小滤波范围。回读后检查保护顶点、投影方向、拓扑，另错开半个网格复测轮廓、锁定区深度和可见区波纹。每个方向的 `core_fraction` 是实际参与 1.2 mm 尺度波纹比较的网格占比，不能将局部结果外推至整个模型。
+- 成功输出 `product.stl`、`audit.json` 和 `view_*.npz`。GLB 输出轴为 `(x,-z,y)`，STL 轴向保持不变。几何检查未通过时只留审计报告。采样可能漏掉亚网格细节，装配面应显式保护。结果保留 `ready_for_production=false`，壁厚、自交、配合、承载及实物试制仍需另验。
 
 ## 保留弯曲纹路、孔槽和台阶
 
