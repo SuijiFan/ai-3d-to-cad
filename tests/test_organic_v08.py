@@ -11,6 +11,7 @@ import manifold3d as m3d
 import numpy as np
 import trimesh
 
+from tripo_prod import __version__
 from tripo_prod.assembly import design_and_verify_assembly, detect_localized_branch_splits
 from tripo_prod.cad_exporter import (
     _compute_catmull_clark_subd_bezier_nets,
@@ -241,7 +242,7 @@ def test_2k_soft_touch_tpe_overmold_grip_and_factory_dfm(tmp_path: Path) -> None
         export_parametric=False,
     )
     om = res.report["overmolding"]
-    assert res.report["version"] == "1.1.0"
+    assert res.report["version"] == __version__
     assert om["overmolding_applied"] is True
     assert om["elastomer"] == "TPE_65A"
     assert om["pads_count"] >= 1

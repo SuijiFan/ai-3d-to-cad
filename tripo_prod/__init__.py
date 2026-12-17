@@ -1,5 +1,7 @@
 """tripo_prod: Production-grade Tripo 3D product model, 3D printing, DFA assembly & factory DFM engine."""
 
+__version__ = "1.2.0"
+
 from .blender_backend import run_blender_workbench_4views
 from .cad_exporter import audit_bezier_patch_continuity
 from .assembly import (
@@ -123,4 +125,3 @@ __all__ = [
     "denoise_parts_seam_locked",
     "vtk_voxelize_solid",
 ]
-__version__ = "1.1.0"

@@ -24,6 +24,7 @@ from OCP.TopoDS import TopoDS
 from shapely.geometry import LineString, MultiLineString, Polygon
 import trimesh
 
+from . import __version__
 from .assembly import _slice_polys_2d
 from .draft_mold import DraftAudit
 from .mold_profiles import InjectionMaterial
@@ -844,7 +845,7 @@ def generate_engineering_drawing(
     proj_lbl = "PROJECTION: THIRD ANGLE (JIS/ASME)" if third_angle else "PROJECTION: ISO FIRST ANGLE"
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 5.5, proj_lbl, size_mm=1.95, ha="left")
     sheet.add_projection_symbol(tbx + 71.0, tby + 10.0, third_angle=third_angle)
-    sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 13.5, "SYSTEM: ai-3d-to-cad v1.1.0", size_mm=2.15, ha="left")
+    sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 13.5, f"SYSTEM: ai-3d-to-cad v{__version__}", size_mm=2.15, ha="left")
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 5.5, "SHEET: 1 OF 1 (A3)", size_mm=2.15, ha="left")
 
     # 9. Export DXF via ezdxf

@@ -1,73 +1,53 @@
 # Contributing | 贡献指南
 
-[English](README.md) | [简体中文](README_CN.md)
+[English guide](README.md) · [简体中文指南](README_CN.md) · [CI](.github/workflows/ci.yml)
 
-We welcome bug reports, DFM/3D-printing enhancements, CAD backend adapters, and test coverage improvements!
+## Development setup | 开发环境
 
----
+Use a fresh virtual environment. CI runs on Ubuntu 24.04 with Python 3.12. Install the design extra for plan validation and the local MCP server. For editable development, replace the install command with `python -m pip install -e ".[design]"`.
 
-## English
-
-### 1. Development Setup
+在全新虚拟环境中执行下列命令。CI 使用 Ubuntu 24.04 和 Python 3.12。`design` 包含计划校验和本地 MCP 服务依赖。开发时可改用 `python -m pip install -e ".[design]"`。
 
 ```bash
 git clone https://github.com/SuijiFan/ai-3d-to-cad.git
 cd ai-3d-to-cad
-pip install -e .
+python -m pip install ".[design]"
+python -m pip check
 ```
 
-Optional local tools & environment overrides:
-- **Blender (4.2–5.3+)**: auto-discovered on Windows/macOS/Linux, or set `TRIPO_BLENDER_EXE` / `BLENDER_EXE`.
-- **Bambu Studio CLI**: auto-discovered or set `TRIPO_BAMBU_EXE` / `BAMBU_STUDIO_EXE` and `TRIPO_BBL_PROFILE_DIR`.
-- **Tripo v3 API CLI**: bundled at `tripo_prod/tripo_v35.py` (override via `TRIPO_V35_CLI`). Pass `TRIPO_API_KEY` via environment variable when running live cloud tasks.
+## Offline checks | 离线验证
 
-### 2. Running the Offline Regression Suite
+Run these commands from the repository root after installation. CI also checks the installed commands from outside the checkout. Tests create their own geometry and use a local MCP subprocess. They need no credentials, private models, Blender, or Bambu Studio.
 
-All 5 test suites run offline (`--dry-run` / mocks for Tripo v3 endpoints; real local OpenCascade, manifold3d, Blender & Bambu Studio when installed):
+安装后从仓库根目录运行。CI 会在仓库外核对安装后的命令入口。测试自行生成几何模型，通过本地子进程验证 MCP，无需密钥、私有样件、Blender 或拓竹切片软件。
 
 ```bash
-python -u tests/test_tripo_v35_cli.py
-python -u tests/test_tripo_v35_adaptation.py
-python -u tests/test_pipeline_stages.py
-python -u tests/test_print_and_assembly.py
-python -u tests/test_factory_dfm.py
+ai-3d-to-cad --version
+python -c "import importlib.metadata, tripo_prod; assert importlib.metadata.version('ai-3d-to-cad') == tripo_prod.__version__"
+ai-3d-to-cad --help
+tripo-design --help
+python -m unittest -v tests.test_skin_fit tests.test_band_challenge tests.test_feature_challenge tests.test_feature_tool
+python -m unittest -v tests.test_multiview_tool tests.test_multiview_challenge
+python -m unittest -v tests.test_design_studio tests.test_design_repair tests.test_mechanism
+python -m tests.test_design_mcp
+python -m benchmarks.panel_challenge
+python -m benchmarks.band_challenge
+python -m benchmarks.feature_challenge
+python -m benchmarks.multiview_challenge
 ```
 
-### 3. Security & Contribution Rules
-- **Never commit secrets or private artifacts**: Do not commit `.env`, `api_key.enc`, plaintext `tsk_*` tokens, `*.task.json`, or large user `.glb`/`.stl`/`.gcode.3mf` binaries. Keep cloud tests strictly offline (`--dry-run` or `unittest.mock`).
-- **Keep paths portable**: Use `pathlib.Path`, env vars, or auto-discovery helpers instead of personal drive or username paths.
-- **Verify geometry honestly**: Include deterministic checks (`is_watertight`, `max_collision_mm3`, B-Rep `BRepCheck_Analyzer`, or Cycles bake verification) for new geometry features.
+The first three benchmarks compare their code and inputs against tracked manifests. Preserve LF line endings for `benchmarks/*_challenge.py`. Investigate checksum failures before changing fixtures. The fourth benchmark generates a hollow enclosure, then checks its exported STL against known geometry. See [surface repair](docs/SURFACE_REPAIR.md) and [AI-assisted part design](docs/AI_DESIGN.md) for scope and limitations.
 
----
+前三组基准会核对脚本和输入的冻结清单。请保留 `benchmarks/*_challenge.py` 的 LF 行尾，散列异常时先查明原因。第四组基准生成带内腔的壳体，用已知几何复核导出的 STL。适用范围见[表面修复](docs/SURFACE_REPAIR.md)和 [AI 分件](docs/AI_DESIGN.md)。
 
-## 简体中文
+## Optional integrations | 可选集成
 
-### 1. 本地开发环境搭建
+- Blender uses `TRIPO_BLENDER_EXE` or `BLENDER_EXE`. 可设置 Blender 可执行文件路径。
+- Bambu Studio uses `TRIPO_BAMBU_EXE` or `BAMBU_STUDIO_EXE` and `TRIPO_BBL_PROFILE_DIR`. 可指定拓竹切片程序和配置目录。
+- The bundled Tripo CLI supports `TRIPO_V35_CLI` as an override. Only supply `TRIPO_API_KEY` for live cloud tasks. 内置 Tripo 命令行可替换，仅在实际调用云服务时提供密钥。
 
-```bash
-git clone https://github.com/SuijiFan/ai-3d-to-cad.git
-cd ai-3d-to-cad
-pip install -e .
-```
+## Pull requests | 提交规范
 
-可选外部工具与环境变量覆盖：
-- **Blender（4.2–5.3+）**：支持 Windows/macOS/Linux 自动探测，也可通过 `TRIPO_BLENDER_EXE` / `BLENDER_EXE` 指定路径。
-- **拓竹切片命令行（Bambu Studio）**：支持自动探测，也可设置 `TRIPO_BAMBU_EXE` / `BAMBU_STUDIO_EXE` 与 `TRIPO_BBL_PROFILE_DIR`。
-- **Tripo v3 无头 CLI**：已内置为 `tripo_prod/tripo_v35.py`（可用 `TRIPO_V35_CLI` 覆盖）。仅在真实提交云端任务时通过环境变量传入 `TRIPO_API_KEY`。
-
-### 2. 运行离线回归测试套件
-
-全部 5 个测试套件均可离线执行（云端接口使用 `--dry-run` 与本地 mock，几何/STEP/烘焙与切片使用本地 OpenCascade、manifold3d、Blender 与 Bambu Studio）：
-
-```bash
-python -u tests/test_tripo_v35_cli.py
-python -u tests/test_tripo_v35_adaptation.py
-python -u tests/test_pipeline_stages.py
-python -u tests/test_print_and_assembly.py
-python -u tests/test_factory_dfm.py
-```
-
-### 3. 安全与 PR 规范
-- **严禁提交密钥与私有资产**：禁止提交 `.env`、`api_key.enc`、明文 `tsk_*` 密钥、`*.task.json` 账本及大体积用户模型/G-code 文件；云端测试必须保持离线 mock 或 `--dry-run`。
-- **保持跨平台路径通用性**：新增工具路径发现统一使用环境变量或 `pathlib.Path` 自动探测，禁止硬编码本机盘符或个人用户名目录。
-- **附上几何定量验证**：任何网格、CAD、装配或注塑特性改动，请同步补充可复现的单测断言（水密性、`0.0 mm³` 零干涉、`BRepCheck_Analyzer` 或 Cycles 烘焙校验）。
+- Include a reproducible case, expected behavior and measured results. Add a failing case for invalid geometry or unsafe plans. 附上复现步骤、预期和实测结果，覆盖无效几何或不合格计划。
+- Keep paths portable. Use `pathlib.Path`, environment variables or tool discovery. 避免写入个人路径。
+- Keep cloud tests offline with mocks or `--dry-run`. Exclude secrets, task ledgers, private meshes and manufacturing files. 云端测试仅用模拟或预演，禁止提交密钥、任务账本、私有模型和制造文件。

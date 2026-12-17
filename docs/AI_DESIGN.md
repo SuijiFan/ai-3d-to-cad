@@ -31,7 +31,7 @@
 
 触发条件可用 `assembly`、`removal`、`protected`、`pivot`、`motion`、`support`、`packing`、`loads`、`gauge`。只允许在已有零件上增加或切去局部盒体、圆柱，插入位置在定位、按键和轴孔操作之前。不能改载荷、材料、关节动作、保护区、尺寸门槛和验收公差。按广度优先搜索，重复计划不重算，同一提议每条分支只用一次，含原方案最多 16 次。切换思路时外部 AI 可根据失败原因重新提交受限的提议。没有内置远程模型，也不自动执行 AI 提供的代码。
 
-七舵机底座和前后双弧的自动改型另由 `benchmarks/iris_repair.py` 与 `benchmarks/skate_repair.py` 实现。两者使用相应机构特有的变量、装配检查和工况，不能直接应用到任意新网格。复核四组结果用 `python -m benchmarks.repair_suite benchmark_out/repair`。
+七舵机底座和前后双弧的自动改型另由 `benchmarks/iris_repair.py` 与 `benchmarks/skate_repair.py` 实现。两者使用相应机构特有的变量、装配检查和工况，不能直接应用到任意新网格。`python -m benchmarks.repair_suite benchmark_out/repair` 复核已有的四组结果，依赖本地 `benchmark_out/design_v2` 与 `benchmark_out/repair` 下的检查、改型、切片和有限元记录。全新检出请先运行下文的[公开机构样例](#复现复杂任务)。
 
 ## 在选型前核对驱动和机构
 

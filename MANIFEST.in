@@ -1,0 +1,9 @@
+include README_CN.md CHANGELOG.md CONTRIBUTING.md
+include docs/*.md
+include docs/assets/*.png
+include .github/workflows/ci.yml
+include tests/__init__.py
+include benchmark_out/band/challenge/fixtures.json
+include benchmark_out/feature/challenge/fixtures.json
+include benchmark_out/panel/challenge/fixtures.json
+include benchmark_out/feature/regions.json

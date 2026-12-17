@@ -6,10 +6,21 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
-## Unreleased · v1.2 | 开发中
+## v1.2.0 (2026-12-18) – Feature-preserving mesh repair and AI-assisted part design | 保留特征的网格修复与 AI 分件
+
+[Quickstart](docs/QUICKSTART.md) · [修复指南](docs/SURFACE_REPAIR.md) · [分件与机构](docs/AI_DESIGN.md) · [Release](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.2.0)
+
+### Mesh repair and design | 网格与设计
+
+- Repair several independently oriented walls of a closed mesh in one pass. Protect holes, recesses, raised details and explicit mounting boxes. Overlapping edits or a failed read-back withhold the entire group.
+- 多向外壁共用同一份原网格。自动保护孔口、盲槽及凸纹，可额外指定装配禁改框。选区冲突或回读不合格时整组拒绝导出。
+- The generated enclosure benchmark checks known planes and unchanged triangles independently. The mechanism suite exercises a nine-part arm, a thirteen-part folding frame and a collision between waypoints. Both run without private meshes.
+- 新增两个可独立复跑的样例。夹层壳体对照真值平面并逐面检查保护区，九件机械臂和十三件折叠机架验证运动、锁销及路点之间的碰撞。
 
 - Added AI-assisted part planning, local mechanism and assembly checks, and offline tests for mesh repair, periodic STEP surfaces and feature-preserving fairing. The test inputs are generated locally from frozen definitions.
 - 新增按用途规划分件、机构及装配核验、网格修复、整圈曲面 STEP 导出与凸纹和孔槽保护。三组解析试验可在无原始 GLB 的环境下复跑。
+
+### Splitting and manufacturing review | 分件与工艺评估
 
 - Added batch `split`, class-independent assembly proposals, optional target counts and per-part factory analysis. Existing nodes and closed solids take precedence over inferred seams. Split reports record the basis for each cut and the preprocessing applied.
 - 新增跨类别批量分件、按目标件数补切和逐件工厂分析。保留原生节点及独立实体，扣除交叠材料，输出切面依据与预处理记录。自动切面仍需核对产品功能。
@@ -18,6 +29,15 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 - Added `python -m benchmarks.production_split_suite` to audit both tracks against 16 local Track A manufacturing meshes. The fixtures are excluded from Git. Failed checks and incomplete shard merges return a nonzero exit status.
 - 新增 15 类产品拆件规则，区分生产分件与热床补切，检查接头生成前的体积守恒、封闭内腔和 STL 回读结果。外购件、独立零件及外壳组分别处理。
 - 双轨基准复用本机 16 款 Track A 制造网格。输入文件未随仓库分发。检查失败或分批合并缺件时返回非零退出码。
+
+### Upgrade notes | 升级须知
+
+- `assemble` now defaults to `--product-type auto`. Pass `generic` to keep the previous planner. Manufacturing parts stay intact by default. Use `--split-intent print` to allow additional bed cuts. `factory-dfm` retains its enclosure default.
+- `assemble` 默认自动分件，旧流程可指定 `--product-type generic`。需要按热床补切时设置 `--split-intent print`。`factory-dfm` 的默认外壳流程保持不变。
+- The wheel includes benchmark modules and example plans. The source archive also contains tests, guides and frozen manifests. Use the `design` extra for `tripo-design` and MCP. Manifold 4 removed a keyword used by the geometry tools, so this release requires a version below 4.
+- wheel 随附基准模块和样例计划，源码包另含测试、文档和冻结清单。分件设计与 MCP 需安装 `design` 扩展。Manifold 4 移除了几何工具依赖的参数，本版将兼容范围限制在 4 以下。
+- The [CI workflow](.github/workflows/ci.yml) exercises package installation, command entry points, offline tests and four public benchmarks. Production qualification still requires physical trials.
+- 持续集成检查安装、命令入口、离线测试和四组公开基准。生产验收仍需实物试验。
 
 ## v1.1.0 (2026-12-17) — Wave-2 Ultra-Dense 5M-Face Tripo 3.5 Stress Hardening Across CAD, DFA & DFM
 

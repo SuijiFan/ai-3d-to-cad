@@ -12,6 +12,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 import trimesh
 
+from . import __version__
 from .alignment import align_and_symmetrize
 from .assembly import design_and_verify_assembly
 from .blender_backend import run_blender_workbench_4views
@@ -205,6 +206,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Docs / 文档: https://github.com/SuijiFan/ai-3d-to-cad"
         ),
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # diagnose

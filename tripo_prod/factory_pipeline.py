@@ -25,6 +25,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 import trimesh
 
+from . import __version__
 from .assembly import _mesh_to_ocp_solid, _slice_polys_2d
 from .config import OptimizationConfig
 from .draft_mold import (
@@ -292,10 +293,10 @@ def _render_factory_qa(
             else ""
         ),
         f"[#6 Deliver] STEP Solids={v.get('step_solids')} (Valid={v.get('step_valid')}) | HLR={report['drawings_2d'].get('upper_housing', {}).get('projection_method', 'mesh')}",
-        f"[GATE PASS v1.1.0] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
+        f"[GATE PASS v{__version__}] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title("6. Factory DFM Verification Scorecard (v1.1.0)", fontsize=10.5, fontweight="bold")
+    ax6.set_title(f"6. Factory DFM Verification Scorecard (v{__version__})", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -985,7 +986,7 @@ def _run_product_semantic_factory(
         largest_rec = next((r for r in single_checks if r["name"] == max_sp.name), {})
         merged_report = {
             "product": stem,
-            "version": "1.1.0",
+            "version": __version__,
             "product_type": product_type,
             "factory_mode": factory_mode,
             "enclosure_groups": [],
@@ -1750,7 +1751,7 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
-        "version": "1.1.0",
+        "version": __version__,
         "material": {
             "name": material.name,
             "display_name": material.display_name,
@@ -1796,7 +1797,7 @@ def run_factory_dfm_pipeline(
     files["report_json"] = str(rep_json)
 
     md_lines = [
-        f"# Factory DFM Engineering Report (`{stem}` — v1.1.0)",
+        f"# Factory DFM Engineering Report (`{stem}` — v{__version__})",
         "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",

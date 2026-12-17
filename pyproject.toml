@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-3d-to-cad"
-version = "1.1.0"
-description = "Convert AI 3D meshes (Tripo 3.5, Hunyuan3D, Meshy, Trellis, GLB/STL) to STEP/B-Rep CAD, multi-part 3D prints, Bambu G-code & injection-molding DFM | AI 3D 模型转 STEP 实体、3D打印拆件切片与注塑 DFM 工程图引擎"
+version = "1.2.0"
+description = "Repair AI-generated meshes, design and verify multi-part assemblies, and export STEP, 3D prints and injection-molding DFM reports"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "SuijiFan" }]
 requires-python = ">=3.11"
 keywords = [
@@ -31,7 +31,6 @@ classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Manufacturing",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -42,18 +41,22 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
     "trimesh>=4.4",
-    "manifold3d>=2.5",
+    "rtree>=1.2",
+    "lxml>=5",
+    "manifold3d>=2.5,<4",
     "fast-simplification>=0.1.7",
     "cadquery>=2.4",
+    "cadquery-ocp>=7.7,<8",
+    "ezdxf>=1.3",
+    "vtk>=9.2",
     "shapely>=2.0",
     "networkx>=3.2",
     "matplotlib>=3.8",
     "pillow>=10.0",
-    "scikit-learn>=1.4",
 ]
 
 [project.optional-dependencies]
-design = ["pydantic>=2.9,<3", "mcp>=2.2,<3", "manifold3d>=3.5"]
+design = ["pydantic>=2.9,<3", "mcp>=2.2,<3", "manifold3d>=3.5,<4"]
 fea = ["tetgen==0.8.4"]
 
 [project.urls]
@@ -68,9 +71,16 @@ tripo-prod = "tripo_prod.cli:main"
 tripo-v35 = "tripo_prod.tripo_v35:main"
 tripo-design = "tripo_prod.design_studio:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["tripo_prod*"]
+include = ["tripo_prod", "benchmarks"]
+namespaces = false
+
+[tool.setuptools.package-data]
+benchmarks = ["band_plans/*.json", "panel_plans/*.json", "diffuser_ports.json", "feature_review.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
