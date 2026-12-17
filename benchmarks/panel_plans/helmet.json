@@ -1,0 +1,23 @@
+{
+  "source_sha256": "3735cd627d8b08258d9ba38bb4b4d544a293f4843b5b15b36de538b3d9ba40de",
+  "size_mm": 225,
+  "center_mm": [
+    0,
+    70,
+    0
+  ],
+  "normal": [
+    0.0,
+    1.0,
+    0.0
+  ],
+  "u_axis": [
+    1.0,
+    0.0,
+    0.0
+  ],
+  "width_mm": 134,
+  "height_mm": 102,
+  "max_move_mm": 0.35,
+  "thickness_mm": 2.4
+}

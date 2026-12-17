@@ -4,6 +4,10 @@
 
 **English** | [简体中文](README_CN.md)
 
+[Experimental AI-assisted part design and local geometry checks (Chinese guide)](docs/AI_DESIGN.md)
+
+[Mesh repair, feature protection and STEP reconstruction (Chinese guide)](docs/SURFACE_REPAIR.md)
+
 [![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
@@ -175,6 +179,45 @@ ai-3d-to-cad benchmark --suite organic
 ai-3d-to-cad benchmark --suite real-stress --input-dir path/to/tripo_inputs
 ```
 
+### Surface repair and offline checks
+
+Run these checks from a source checkout after installation. The tests generate their own surfaces and verify them against the committed manifests. No Tripo credentials, sample GLBs or printer are required.
+
+```bash
+python -m benchmarks.panel_challenge
+python -m benchmarks.band_challenge
+python -m benchmarks.feature_challenge
+```
+
+Use `python -m tripo_prod.feature_tool INPUT PLAN OUT` to fair a reviewed radial band while preserving relief. Bind the plan to the input SHA-256 and specify the scale, axis and height intervals. The result is a complete STL with an audit. For smooth bands, `tripo_prod.band_tool` also exports a local STEP shell and a separate sample solid. Check the [scope and validation procedure](docs/SURFACE_REPAIR.md) before manufacturing.
+
+### Product-based splitting (v1.2 development)
+
+For unlabelled models, run a batch without joining hardware. Each file gets its own folder containing millimetre STLs in assembly position, a coloured `assembled.glb` and `split.json`. Check `batch_report.json` for individual failures. Repeated runs keep the earlier folders.
+
+```bash
+ai-3d-to-cad split case.stl tool.glb lamp.obj -o out/parts
+ai-3d-to-cad split case.stl -o out/pair --input-units mm --target-parts 2
+ai-3d-to-cad assemble tool.glb -o out/assembly --target-parts 3 --no-slice
+ai-3d-to-cad factory-dfm tool.glb -o out/review --product-type auto
+```
+
+- Auto preserves native nodes and independent solids. Overlap belongs to the first node, or to the larger solid for unnamed shells. On fused bodies it searches mass axes, dominant face normals and world axes for grooves, necks and shoulders. It can return a single intact part.
+- Use `--target-parts` to request a count. Supplementary cuts balance interface area and part volume. The default `--max-parts 8` limits new cuts. Existing solids survive even when they exceed the budget. Unmet targets retain the outputs and return a nonzero status. Print mode may subsequently add bed cuts.
+- Inspect `auto_plan.source` and `cuts`. Planes use `normal · point = offset_mm` in the working frame. A `requested` cut serves the count constraint. `volume_delta_mm3` compares against preprocessed solids after overlap removal. See `auto_plan.preprocess` for scaling and cleanup. Check small detached items and integral shoulders. Geometry alone cannot establish function or protect a screen or a load-bearing feature.
+
+`assemble` defaults to auto. Use `--product-type generic` for the legacy geometric planner. `factory-dfm` keeps the enclosure workflow by default and accepts `auto` for individual part analysis. The 15 explicit recipes expect millimetres, centred XY and +Z up after preprocessing. See `assemble --help` for the list.
+
+```bash
+ai-3d-to-cad assemble headphones.glb -o out/bom --product-type over_ear_headphones --target-max-dim-mm 195 --no-slice
+ai-3d-to-cad assemble headphones.glb -o out/print --product-type over_ear_headphones --target-max-dim-mm 195 --split-intent print --printer bambu_a1_mini
+ai-3d-to-cad factory-dfm headphones.glb -o out/tooling --product-type over_ear_headphones --target-max-dim-mm 195
+```
+
+- `production` keeps the manufacturing parts intact. For headphones this gives a continuous headband, two shells and two pads. `print` allows extra cuts after checking oriented size and bed margins. `--no-build-volume-split` disables those cuts. Check `all_fit_bed` if `--max-parts` limits further subdivision. The slicer determines plate count.
+- Inspect `assembly_bom.json` for `semantic_fallback`, `semantic_notes` and `split_volume_delta_mm3`. The volume comparison precedes joints and print clearance. STL files are checked again after coordinate rounding and vertex welding. A closed STEP may use a simplified surface.
+- `factory_dfm_report.json` identifies enclosure groups, individually analysed parts and purchased cushions. Each enclosure has its own collision check. Material recommendations and draft estimates require engineering review. A null check was not run.
+
 ### Python API Example
 
 ```python
@@ -298,9 +341,12 @@ python -u tests/test_high_complexity_v07.py
 python -u tests/test_organic_v08.py
 python -u tests/test_real_stress_v09.py
 python -u tests/test_real_stress_v11.py
+python -m tests.test_product_split_v12
+python -m tests.test_product_print_intent
+python -m tests.test_product_dfm_flags
 ```
 
-Covers **73/73 passing offline tests** (`7 + 14 + 9 + 6 + 9 + 6 + 6 + 11 + 5`): Tripo v3 CLI guardrails & secret redaction, Tripo 3.5 `.task.json` SHA-256 discovery & expiry, `auto_size` m→mm scaling, C++ multi-part union & air-gap bridging pins, localized Collar-Disconnect & U-arch crown / compact horizontal / global 3D curved organic saddle & visor-arch seams (`--seam-mode auto`), `360°` horizontal equator groove detection & concentric hollow-vessel `rabbet_lip`, bilateral `X=0` clamshell opening (`16/16` zero deadlock), `p99.8` localized button/port asymmetry protection & thin-slab `-Y` display preference, non-axisymmetric `SURFACE_OF_REVOLUTION` rejection, standing-base upright / `±Y` clamshell pull-axis scoring & pre-hollowed open-cavity single-wall DFM normalization, eroded parting-polygon interior boss placement & 3-Z `polylabel` zero-protrusion curved-shell packaging, pedestal ring stability band & topological Tier B closed-solid STEP export, closed-loop 4-part DBG sequence verification, `genus >= 1` inner shut-off lip-grooves, high-undercut sculpted A-surface preservation (`organic_slider_mold_a_surface_preserved`), `prune_trapped_internal_cavities`, C++ VTK stencil solid voxelization (`vtk_voxelize_solid`), multi-body DFM & multi-resolution OCCT STEP fallback preservation, localized functional Z-cuts protecting overhanging shades, span-reducing bed splits with deferred collision trees, macro genus filtering & tall-tool lateral bed orientation, medial-radius adaptive variable wall & connected Gyroid TPMS lattice, 2K TPE/TPU/TPV overmolding grips (lateral console wing pads + blind interlocks), Step `2a-cyl` cylindrical bore extraction, Catmull-Clark $G^2/G^1$ SubD Bezier STEP continuity & seam-locked/fading-ridge/NNI-guarded denoising, Blender 5.3 4-map PBR + `COLOR_0` vertex-color Cycles baking, `.3mf` Workbench 4-view preview, `25k`/`40k` bounded proximity speedups, exact `T_full` print orientation + `45°`/`58°` slender-neck Z-fracture guards, `@BBL A1M` slicing & hardware-material compatibility blocking, thin-wall blind-joint pierce protection, XY PCB basis preservation, non-Z `pull_axis` `PackagingSpec` sync, and non-overlapping exterior `"WALL t="` engineering drawing leaders.
+The v1.1.0 baseline covers **73 offline tests** (`7 + 14 + 9 + 6 + 9 + 6 + 6 + 11 + 5`): Tripo v3 CLI guardrails & secret redaction, Tripo 3.5 `.task.json` SHA-256 discovery & expiry, `auto_size` m→mm scaling, C++ multi-part union & air-gap bridging pins, localized Collar-Disconnect & U-arch crown / compact horizontal / global 3D curved organic saddle & visor-arch seams (`--seam-mode auto`), `360°` horizontal equator groove detection & concentric hollow-vessel `rabbet_lip`, bilateral `X=0` clamshell opening (`16/16` zero deadlock), `p99.8` localized button/port asymmetry protection & thin-slab `-Y` display preference, non-axisymmetric `SURFACE_OF_REVOLUTION` rejection, standing-base upright / `±Y` clamshell pull-axis scoring & pre-hollowed open-cavity single-wall DFM normalization, eroded parting-polygon interior boss placement & 3-Z `polylabel` zero-protrusion curved-shell packaging, pedestal ring stability band & topological Tier B closed-solid STEP export, closed-loop 4-part DBG sequence verification, `genus >= 1` inner shut-off lip-grooves, high-undercut sculpted A-surface preservation (`organic_slider_mold_a_surface_preserved`), `prune_trapped_internal_cavities`, C++ VTK stencil solid voxelization (`vtk_voxelize_solid`), multi-body DFM & multi-resolution OCCT STEP fallback preservation, localized functional Z-cuts protecting overhanging shades, span-reducing bed splits with deferred collision trees, macro genus filtering & tall-tool lateral bed orientation, medial-radius adaptive variable wall & connected Gyroid TPMS lattice, 2K TPE/TPU/TPV overmolding grips (lateral console wing pads + blind interlocks), Step `2a-cyl` cylindrical bore extraction, Catmull-Clark $G^2/G^1$ SubD Bezier STEP continuity & seam-locked/fading-ridge/NNI-guarded denoising, Blender 5.3 4-map PBR + `COLOR_0` vertex-color Cycles baking, `.3mf` Workbench 4-view preview, `25k`/`40k` bounded proximity speedups, exact `T_full` print orientation + `45°`/`58°` slender-neck Z-fracture guards, `@BBL A1M` slicing & hardware-material compatibility blocking, thin-wall blind-joint pierce protection, XY PCB basis preservation, non-Z `pull_axis` `PackagingSpec` sync, and non-overlapping exterior `"WALL t="` engineering drawing leaders.
 
 ---
 

@@ -13,7 +13,7 @@ import trimesh
 from .alignment import align_and_symmetrize
 from .config import OptimizationConfig, get_preset_config
 from .denoising import denoise_hybrid
-from .diagnostics import diagnose_mesh
+from .diagnostics import compute_normal_noise_index, diagnose_mesh
 from .engineering import condition_for_manufacturing
 from .exporters import export_all_tracks
 from .parts import map_native_part_labels, segment_semantic_parts
@@ -144,7 +144,8 @@ def optimize_tripo_model(
     else:
         T_blender_src_to_render_m = S_m @ T_raw_to_render_mm
 
-    nni_final = diagnose_mesh(mesh_render, crease_angle_deg=cfg.crease_angle_deg, include_probes=False)
+    # Match Stage 3. diagnose_mesh decimates dense models, changing the measured edges.
+    nni_final = compute_normal_noise_index(mesh_render, crease_angle_deg=cfg.crease_angle_deg)
     nni_b_val = max(float(stage3_meta.get("nni_deg_rms_before", 0.0)), 1e-9)
     final_nni_drop = float(100.0 * (nni_b_val - nni_final["nni_deg_rms"]) / nni_b_val)
     stage4_meta["final_nni_deg_rms"] = float(nni_final["nni_deg_rms"])

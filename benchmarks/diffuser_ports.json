@@ -1,0 +1,9 @@
+{
+  "source_sha256": "547cd52e3f5a38948e5dca2889b130abf2f15979e0d17f25f4ddc782f8199680",
+  "height_mm": 155.0,
+  "ports": [
+    {"index": 0, "diameter_mm": 32.1, "treatment": "roundover", "min_land_mm": 2.0, "max_p95_mm": 0.5},
+    {"index": 1, "diameter_mm": 19.3, "treatment": "keep", "min_land_mm": 0.75, "max_p95_mm": 0.75},
+    {"index": 2, "diameter_mm": 8.0, "treatment": "contour", "min_land_mm": 1.0, "max_p95_mm": 0.5}
+  ]
+}

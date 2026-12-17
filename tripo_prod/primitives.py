@@ -9,6 +9,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 import trimesh
 
 from .config import OptimizationConfig
@@ -863,6 +864,90 @@ def _patch_rms(pts: np.ndarray, patch: PrimitivePatch) -> float:
     return 0.0
 
 
+def _supports_quadric(patch, centers, normals, areas, diag):
+    """A small residual relative to the whole model can hide a badly fitted small feature."""
+    if patch.ptype not in ("cylinder", "sphere", "cone"):
+        return True
+    if patch.ptype == "cone":
+        offset = centers[patch.face_indices] - patch.params["apex"]
+        axis = patch.params["axis"]
+        radius = np.median(np.linalg.norm(offset - (offset @ axis)[:, None] * axis, axis=1))
+    else:
+        radius = patch.params["radius"]
+    if patch.rms_before > min(0.0012 * diag, 0.02 * radius):
+        return False
+    # Sample by area so dense bevels and sparse flat caps both have a vote.
+    ids = patch.face_indices
+    weights = np.cumsum(areas[ids])
+    idx = ids[np.searchsorted(weights, (np.arange(512) + 0.5) * weights[-1] / 512)]
+    predicted = np.array([_primitive_local_normal(pt, patch) for pt in centers[idx]])
+    cosines = np.einsum("ij,ij->i", predicted, normals[idx])
+    return np.mean(cosines < np.cos(np.radians(15))) <= 0.10
+
+
+def _guard_projection(mesh, proposal, patches, labels, vertex_ids, original, crease_deg):
+    """Test the same smooth edges before/after, including any that became sharp.
+
+    Revert whole patches, not isolated vertices. Re-check shared boundaries after
+    each rollback, since a move that was safe with both neighbours may now fold.
+    """
+    v, f = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+    adj, normals = mesh.face_adjacency, np.asarray(mesh.face_normals)
+    smooth = adj[mesh.face_adjacency_angles < np.radians(crease_deg)]
+    # Local folds cannot detect collisions between disconnected shells. Retain
+    # their original geometry if swept component bounds cannot prove separation.
+    edges = mesh.edges_unique
+    graph = csr_matrix((np.ones(len(edges), dtype=np.int8), edges.T), shape=(len(v), len(v)))
+    count, component = connected_components(graph, directed=False)
+    unsafe = set()
+    if count > 1:
+        lo, hi = np.full((count, 3), np.inf), np.full((count, 3), -np.inf)
+        np.minimum.at(lo, component, np.minimum(v, proposal))
+        np.maximum.at(hi, component, np.maximum(v, proposal))
+        for i in np.unique(component[np.any(v != proposal, axis=1)]):
+            overlaps = np.all((lo <= hi[i]) & (hi >= lo[i]), axis=1)
+            if np.count_nonzero(overlaps) > 1:
+                unsafe.add(i)
+
+    def energy(n):
+        diff = n[smooth[:, 0]] - n[smooth[:, 1]]
+        squared = np.einsum("ij,ij->i", diff, diff)
+        return np.bincount(labels[smooth].ravel(), np.repeat(squared, 2), minlength=max(patches) + 1)
+
+    baseline = energy(normals)
+    reverted = set()
+    for _ in range(4):
+        a, b, c = proposal[f[:, 0]], proposal[f[:, 1]], proposal[f[:, 2]]
+        cross = np.cross(b - a, c - a)
+        lengths = np.linalg.norm(cross, axis=1)
+        new_n = cross / np.maximum(lengths[:, None], 1e-15)
+        flipped = (np.einsum("ij,ij->i", normals, new_n) < 0.05) | (lengths < 2e-14)
+        bad = set(labels[flipped])
+        if unsafe:
+            bad.update(pid for pid, ids in vertex_ids.items() if component[ids[0]] in unsafe)
+            unsafe.clear()
+        # A boundary edge contributes to both incident patches. Its freeform
+        # side is fixed and cannot be rolled back independently.
+        bad.update(set(np.flatnonzero(energy(new_n) > baseline + 1e-10)).intersection(vertex_ids))
+        for pid, ids in vertex_ids.items():
+            if _patch_rms(proposal[ids], patches[pid]) > patches[pid].rms_before + 1e-8:
+                bad.add(pid)
+        if not bad:
+            return proposal, len(reverted)
+        # Every freeform boundary is locked, so an unresolvable conflict is rare.
+        failed = bad.intersection(vertex_ids).difference(reverted)
+        if not failed:
+            break
+        for pid in failed:
+            ids = vertex_ids[pid]
+            proposal[ids] = v[ids]
+            patches[pid].params = original[pid]
+        reverted.update(failed)
+    for pid in vertex_ids:
+        patches[pid].params = original[pid]
+    return v.copy(), len(vertex_ids)
+
+
 def fit_and_regularize_primitives(
     mesh: trimesh.Trimesh,
     config: OptimizationConfig,
@@ -1214,14 +1299,29 @@ def fit_and_regularize_primitives(
                 p.params["normal"] = pn
                 p.params["offset"] = pd
 
-    # Record before-GlobFit RMS
+    # Preserve local measured geometry before proposing global constraints.
+    vertex_ids, original = {}, {}
+    guard = {"unsupported_quadrics": 0, "rejected_snaps": 0, "reverted_projections": 0}
     for p in patches.values():
         if p.ptype != "freeform":
-            p_v = v[np.unique(f[p.face_indices].ravel())]
-            p.rms_before = _patch_rms(p_v, p)
+            ids = np.unique(f[p.face_indices].ravel())
+            p.rms_before = _patch_rms(v[ids], p)
+            if not _supports_quadric(p, face_centers, face_normals, areas, diag):
+                p.ptype, p.params = "freeform", {}
+                guard["unsupported_quadrics"] += 1
+                continue
+            vertex_ids[p.patch_id] = ids
+            original[p.patch_id] = p.params.copy()
 
     # 3. GlobFit Regularization
     globfit_stats = _apply_globfit(patches, mesh, config, has_x_sym=has_x_sym) if config.enable_primitives else {}
+    for pid, ids in vertex_ids.items():
+        p = patches[pid]
+        # Protect intentional draft angles and stepped levels, including very
+        # flat panels where even a sub-degree snap introduces visible rippling.
+        if _patch_rms(v[ids], p) > 1.15 * p.rms_before + 1e-8:
+            p.params = original[pid]
+            guard["rejected_snaps"] += 1
 
     # 4. Guided projection & exact analytical intersection edge refitting
     if config.enable_primitives and any(p.ptype != "freeform" for p in patches.values()):
@@ -1232,27 +1332,25 @@ def fit_and_regularize_primitives(
             for vi in f[fi]:
                 v_patches[vi].add(pid)
 
-        # Compute 6-ring smooth-border feathering for vertices near analytical/freeform transitions
-        border_dist = np.full(len(v), 12, dtype=np.int32)
-        for vi, pset in enumerate(v_patches):
-            has_a = any(patches[pid].ptype != "freeform" for pid in pset)
-            has_f = any(patches[pid].ptype == "freeform" for pid in pset)
-            if has_a and has_f:
-                border_dist[vi] = 0
-        edges_u = np.asarray(mesh.edges_unique, dtype=np.int64)
-        if len(edges_u) > 0:
-            for ring in range(1, 7):
-                e0, e1 = edges_u[:, 0], edges_u[:, 1]
-                upd0 = border_dist[e1] == (ring - 1)
-                upd1 = border_dist[e0] == (ring - 1)
-                border_dist[e0[upd0]] = np.minimum(border_dist[e0[upd0]], ring)
-                border_dist[e1[upd1]] = np.minimum(border_dist[e1[upd1]], ring)
+        # Ring counts cause discontinuous displacements on irregularly simplified
+        # meshes. Blend over a physical distance and lock smooth patch seams.
+        seam = labels[adj[:, 0]] != labels[adj[:, 1]]
+        free_faces = np.isin(labels, [pid for pid, p in patches.items() if p.ptype == "freeform"])
+        sharp = mesh.face_adjacency_angles >= np.radians(config.crease_angle_deg)
+        # A short ridge can be reached around its ends and stay inside one
+        # segment. Keep its crest even when both faces share a plane label.
+        plane = np.isin(labels[adj[:, 0]], [pid for pid, p in patches.items() if p.ptype == "plane"])
+        lock = (seam & (free_faces[adj].any(axis=1) | ~sharp)) | (~seam & sharp & plane)
+        boundary = np.unique(mesh.face_adjacency_edges[lock])
+        weights = np.ones(len(v))
+        if len(boundary):
+            t = np.minimum(cKDTree(v[boundary]).query(v)[0] / (0.02 * diag), 1.0)
+            weights = t * t * (3.0 - 2.0 * t)
 
         max_proj_mm = max(2.8 * cyl_tol, 0.015 * diag)
         strength = float(config.project_strength)
         v_new = v.copy()
         cos_crease_proj = float(np.cos(np.radians(max(22.0, 0.72 * float(config.crease_angle_deg)))))
-        feather_lut = {0: 0.0, 1: 0.18, 2: 0.38, 3: 0.58, 4: 0.76, 5: 0.90}
 
         for vi, pset in enumerate(v_patches):
             if not pset:
@@ -1265,8 +1363,8 @@ def fit_and_regularize_primitives(
             has_freeform = any(patches[pid].ptype == "freeform" for pid in pset)
             if not analyt:
                 continue
-            feather = feather_lut.get(int(border_dist[vi]), 1.0)
-            if feather <= 1e-6:
+            feather = weights[vi]
+            if has_freeform or feather <= 1e-6:
                 continue
             if len(analyt) == 1:
                 proj = _project_point_to_primitive(v[vi], analyt[0])
@@ -1285,7 +1383,7 @@ def fit_and_regularize_primitives(
                     if inter is None:
                         continue
                     proj = inter
-                    w = strength * (feather if has_freeform else 1.0)
+                    w = strength * feather
                 else:
                     # Nearly tangential adjacent patches: area-weighted smooth blend instead of ill-conditioned intersection
                     tot_w = max(sum(p.area for p in analyt), 1e-9)
@@ -1299,16 +1397,8 @@ def fit_and_regularize_primitives(
                 delta = delta * (local_cap / dlen)
             v_new[vi] = v[vi] + w * delta
 
-        # Fold-over guard
-        p0, p1, p2 = v_new[f[:, 0]], v_new[f[:, 1]], v_new[f[:, 2]]
-        cross = np.cross(p1 - p0, p2 - p0)
-        a_new = 0.5 * np.linalg.norm(cross, axis=1)
-        n_new = np.divide(cross, np.maximum(2.0 * a_new[:, None], 1e-15))
-        bad = (np.einsum("ij,ij->i", n_new, face_normals) < 0.05) | (a_new <= 1e-14)
-        if np.any(bad):
-            bad_v = np.unique(f[bad].ravel())
-            v_new[bad_v] = v[bad_v]
-        v = v_new
+        v, guard["reverted_projections"] = _guard_projection(
+            mesh, v_new, patches, labels, vertex_ids, original, config.crease_angle_deg)
 
     out = trimesh.Trimesh(vertices=v, faces=f, process=False)
     out.fix_normals()
@@ -1341,5 +1431,6 @@ def fit_and_regularize_primitives(
         "cyl_rms_before_mm": float(np.mean(cyl_rms_b)) if cyl_rms_b else 0.0,
         "cyl_rms_after_mm": float(np.mean(cyl_rms_a)) if cyl_rms_a else 0.0,
         "globfit": globfit_stats,
+        "surface_guard": guard,
     }
     return out, prim_model, meta

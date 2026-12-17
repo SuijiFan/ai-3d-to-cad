@@ -1,0 +1,22 @@
+{
+  "script_sha256": "dbcc9e4325b1f497933621397a97d671072ecf7bc6b69aeaa1bcda085fa9f41a",
+  "limits": {
+    "max_move_mm": 0.45,
+    "min_rms_drop": 0.6,
+    "damaged_peak_mm": 0.16,
+    "intact_peak_mm": 0.05
+  },
+  "input_hash_units": "signed int64 le, nm",
+  "inputs": {
+    "双曲率穹顶 / 整面受损": "49af7d7c43648663137e5c5877b694b65bcbbfbdad7c8adea3978f3bf0e13d16",
+    "双曲率穹顶 / 无损对照": "e7446a6d2a6aa5aa189fc48d088a9fd3d396a1eab44d840f004c653803080e4e",
+    "鞍形握持面 / 整面受损": "6584fb2682cd42a675ab2344762f37bc1159b3f9cc2c5beaae0f68738fa1832a",
+    "鞍形握持面 / 无损对照": "21797451d62c3c63103915997d444843c069d8f2838308a815df14274421d502",
+    "非对称肩部 / 整面受损": "c23537740dd918bba5fbfb3cf250a9b5e6e72cdb7fb3f4007c3148afd9a657d4",
+    "非对称肩部 / 无损对照": "e8a621ef86584daa6dcc84fda7d315e615385129bb266f72fbbe2e3ef81c1b66",
+    "缓弧起伏 / 整面受损": "e44d7227483c6d82eac2be2d9562b6e01ac59b87e1458b6ffbf44e5d4ff3c255",
+    "缓弧起伏 / 无损对照": "53f7d3e5c93d799a9f041f4986b55311244b793778a092020303bf0989acaf48",
+    "弯曲窄槽 / 特征保护": "5af5f21d5323484548b5c41951cfa57ed695ece83d9f154d87f5d9e6325d7a4a",
+    "斜向台阶 / 特征保护": "b889eca30c76d0142deebbc84ff45d0a1ad5c4625680dabf3b9cf13777b38077"
+  }
+}

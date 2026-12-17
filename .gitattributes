@@ -1,0 +1,2 @@
+# The frozen challenge manifests include SHA-256 of the script bytes.
+benchmarks/*_challenge.py text eol=lf

@@ -1,0 +1,235 @@
+"""Compare AI proposals against a common brief, using local FDM evidence only."""
+from hashlib import sha256
+from itertools import combinations
+import json
+import math
+from pathlib import Path
+from typing import Annotated, Literal
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
+
+import numpy as np
+from pydantic import Field, PositiveFloat, model_validator
+import trimesh
+
+from .design_plan import DesignPlan, Spec, SupportCase
+from .design_slice import verify_plate
+from .drives import QuadDuty, ServoDuty, review_drive
+from .mechanism import _packing, _tool
+from .mechanism_motion import transforms
+from .preprocess import to_manifold
+from .print_profiles import get_material_profile, get_printer_profile
+from .support import audit_support
+
+
+Dimensions = Annotated[list[PositiveFloat], Field(min_length=3, max_length=3)]
+
+
+class ReservedSpace(Spec):
+    active: Literal["path", "target"]
+    count: int = Field(gt=0)
+    radius_mm: PositiveFloat
+    depth_mm: PositiveFloat
+    center_strip_mm: float = Field(default=0, ge=0)
+
+
+class SelectionBrief(Spec):
+    """Hard constraints apply before pricing. Dimensions are keyed XYZ, without reorientation."""
+    printer: str
+    material: str
+    clearance_mm: PositiveFloat
+    home_max_mm: Dimensions
+    target_max_mm: Dimensions
+    reserved: ReservedSpace
+    min_locks: int = Field(default=0, ge=0)
+    drive: ServoDuty | QuadDuty | None = None
+    support: SupportCase | None = None
+    short_joints: int = Field(default=0, ge=0, le=3)
+    shortfall_deg: PositiveFloat = 1.
+    material_per_kg: PositiveFloat
+    machine_per_hour: PositiveFloat
+    objective: Literal["cost", "target_volume", "support_margin"] = "cost"
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if (self.short_joints or self.objective == "support_margin") and self.support is None:
+            raise ValueError("Specify the common support case")
+        if self.reserved.center_strip_mm and self.reserved.active != "path":
+            raise ValueError("A center strip is measured between carried envelopes at home")
+        return self
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _support_trials(parts, joints, target, brief):
+    """Every subset of revolute joints up to the requested order, at rest."""
+    names = sorted(j["name"] for j in joints if j["kind"] == "revolute")
+    count = brief.short_joints
+    if count:
+        _require(count <= len(names) <= 12 and all(abs(target[n]) >= brief.shortfall_deg for n in names),
+                 "Inapplicable shortfall test")
+    trials = []
+    for size in range(count+1):
+        for short in combinations(names, size):
+            pose = target.copy()
+            for n in short:
+                pose[n] -= math.copysign(brief.shortfall_deg, pose[n])
+            row = audit_support(parts, transforms(joints, pose), brief.support.model_dump())
+            trials.append(dict(short=list(short), margin_mm=row["margin_mm"], passed=row["passed"]))
+    worst = min(trials, key=lambda t: -math.inf if t["margin_mm"] is None else t["margin_mm"])
+    return dict(nominal_mm=trials[0]["margin_mm"], worst_mm=worst["margin_mm"], worst_joints=worst["short"],
+                tested=len(trials), failed=sum(not t["passed"] for t in trials), trials=trials)
+
+
+def _plates(folder, audit, plan):
+    printer = get_printer_profile(plan.printer)
+    material = get_material_profile(plan.material)
+    grams, seconds = 0., 0
+    profile = None
+    names = set(audit["print_orientations"])
+    _require(names and names == {p.stem for p in (folder/"print").glob("*.stl")}, "Incomplete print set")
+    for name in sorted(names):
+        filename = name+".stl"
+        digest = sha256((folder/"print"/filename).read_bytes()).hexdigest()
+        dest = folder/"offline_slice"
+        record = json.loads((dest/(name+".json")).read_bytes())
+        plate = dest/(name+".gcode.3mf")
+        _require(record["slice_ok"] and record["layer_count"] > 0 and record["gcode_3mf"] == plate.name
+                 and digest == audit["sha256"]["print/"+filename] == record["input_sha256"]
+                 and sha256(plate.read_bytes()).hexdigest() == record["sha256"], f"{name}: changed part or plate")
+        data = verify_plate(plate, filename, printer, material)
+        g, sec = data["plate_weight_g"], data["plate_seconds"]
+        _require(0 < g < math.inf and sec > 0 and g == record["estimated_filament_g"]
+                 and sec == record["estimated_print_time_s"], f"{name}: inconsistent plate estimate")
+        settings = data["plate_settings"]
+        _require(all(settings.values()) and profile in (None, settings), "Mixed or missing print settings")
+        profile = settings
+        grams += g
+        seconds += sec
+    return dict(plates=len(names), grams=round(grams, 3), seconds=seconds, settings=profile)
+
+
+def inspect_candidate(folder: Path):
+    """Read artifacts generated by execute_plan and slice_design, without accepting plan-supplied paths."""
+    raw = (folder/"design_plan.json").read_bytes()
+    plan = DesignPlan.model_validate_json(raw)
+    audit = json.loads((folder/"audit.json").read_bytes())
+    mech = plan.mechanism
+    _require(plan.process == "fdm" and mech and audit["passed"] and audit["stage"] == "digital_review"
+             and audit["stl_readback"]["passed"] and audit["motion"]["passed"]
+             and audit["plan_sha256"] == sha256(raw).hexdigest() and audit["mesh_sha256"] == plan.mesh_sha256,
+             "Expected a previously accepted FDM mechanism with a matching plan")
+    links = {j.child for j in mech.joints} | {j.parent for j in mech.joints}
+    locks = {p.name for p in plan.operations if p.op == "pivot" and p.lock_test_deg is not None}
+    _require(locks == set(audit["removed_before_motion"]) and links | locks == set(audit["solids"]["parts"])
+             and links | locks == {p.stem for p in (folder/"parts").glob("*.stl")}, "Inconsistent part list")
+    _require(locks == {p["name"] for p in audit["pivots"] if p["passed"] and p.get("blocked_mm3",0) > 0},
+             "Missing lock verification")
+    print_names = links | locks
+    for section in plan.print_sections:
+        print_names.remove(section.part)
+        print_names.update(f"{section.part}_{i+1}" for i in range(len(section.cuts_x_mm)+1))
+    _require(print_names == set(audit["print_orientations"]), "Print list does not cover assembly")
+    parts = {}
+    for name in sorted(links | locks):
+        rel = "parts/"+name+".stl"
+        file = folder/rel
+        _require(sha256(file.read_bytes()).hexdigest() == audit["sha256"][rel], f"Changed link: {name}")
+        if name in links:
+            solid = to_manifold(trimesh.load_mesh(file))
+            _require(solid is not None and solid.volume() > 0, f"Invalid link: {name}")
+            parts[name] = solid
+    joints = [j.model_dump() for j in mech.joints]
+    packed, graph = parts.copy(), joints.copy()
+    for zone in mech.envelopes:
+        if zone.active == "path":
+            packed[zone.name] = _tool(zone, envelope=True)
+            graph.append(dict(kind="fixed", name=zone.name, child=zone.name, parent=zone.parent))
+    size = _packing(packed, graph, mech.waypoints, None)
+    for field in ("home_mm", "target_mm"):
+        _require(np.allclose(size[field], audit["packing"][field], rtol=0, atol=1e-5), "Inconsistent packing audit")
+    gap = float(audit["motion"]["certified_min_gap_mm"])
+    _require(mech.clearance_mm <= gap < math.inf, "Unproven motion clearance")
+    return dict(folder=folder, plan=plan, parts=parts, joints=joints, profile=_plates(folder, audit, plan),
+                metrics=dict(plan_sha256=audit["plan_sha256"], part_count=len(links | locks), locks=len(locks),
+                             clearance_bound_mm=gap, home_mm=size["home_mm"], target_mm=size["target_mm"],
+                             target_volume_ml=float(np.prod(size["target_mm"])/1000)))
+
+def evaluate(candidate, brief):
+    plan = candidate["plan"]
+    mech = plan.mechanism
+    m = {**candidate["metrics"], **candidate["profile"]}
+    errors = []
+    if (plan.printer, plan.material) != (brief.printer, brief.material):
+        errors.append("process")
+    if mech.clearance_mm < brief.clearance_mm:
+        errors.append("clearance")
+    if m["locks"] < brief.min_locks:
+        errors.append("locks")
+    if brief.drive:
+        drive = review_drive(candidate["folder"], brief.drive)
+        _require(drive["plan_sha256"] == m["plan_sha256"], "Drive and geometry revisions differ")
+        m["drive"] = drive
+        errors.extend("drive/"+reason for reason in drive["failures"])
+    zone = brief.reserved
+    valid = [z for z in mech.envelopes if z.active == zone.active and z.radius_mm >= zone.radius_mm and
+             np.linalg.norm(np.subtract(z.start_mm, z.end_mm)) >= zone.depth_mm - 1e-9]
+    if len(valid) < zone.count:
+        errors.append("reserved_space")
+    if zone.active == "path":
+        # Conservative rotor-free width about X=0 at home. Solid links are not part of this measure.
+        distances = []
+        for z in mech.envelopes:
+            if z.active == "path":
+                left, right = sorted((z.start_mm[0], z.end_mm[0]))
+                distances.append(max(0., max(left, -right) - z.radius_mm))
+        m["center_strip_mm"] = 2*min(distances, default=0.)
+        if m["center_strip_mm"] < zone.center_strip_mm:
+            errors.append("center_strip")
+    for phase in ("home", "target"):
+        limits = getattr(brief, phase+"_max_mm")
+        for axis, extent, bound in zip("xyz", m[phase+"_mm"], limits):
+            if extent > bound:
+                errors.append(f"{phase}_{axis}")
+    if brief.support:
+        support = _support_trials(candidate["parts"], candidate["joints"], mech.waypoints[-1], brief)
+        m["support"] = support
+        if support["failed"]:
+            errors.append("support")
+    m["cost"] = round(m["grams"]*brief.material_per_kg/1000 + m["seconds"]*brief.machine_per_hour/3600, 4)
+    return dict(metrics=m, rejected=errors)
+
+
+def rank(rows, brief):
+    """Feasible first. Show non-dominated alternatives and use no implicit weights."""
+    eligible = {name:r["metrics"] for name,r in rows.items() if not r["rejected"]}
+    _require(len({json.dumps(m["settings"], sort_keys=True) for m in eligible.values()}) <= 1,
+             "Re-slice with the same layer height, wall count and infill")
+    options = {}
+    for name, m in eligible.items():
+        scores = dict(cost=m["cost"], target_volume=m["target_volume_ml"])
+        if brief.support:
+            scores["support_margin"] = -m["support"]["worst_mm"]
+        options[name] = scores
+
+    def dominates(a, b):
+        return all(a[k] <= b[k] for k in a) and any(a[k] < b[k] for k in a)
+
+    frontier = sorted(n for n, s in options.items() if not any(dominates(t, s) for t in options.values()))
+    order = [brief.objective] + [k for k in ("cost","target_volume","support_margin") if k != brief.objective]
+    key = lambda name: tuple(options[name].get(k, 0) for k in order) + (name,)
+    return dict(brief=brief.model_dump(), recommended=min(frontier,key=key,default=None),
+                frontier=frontier, candidates=rows, ready_for_production=False)
+
+
+def compare_designs(folders: dict[str, Path], brief: SelectionBrief):
+    rows = {}
+    for name, folder in folders.items():
+        try:
+            rows[name] = evaluate(inspect_candidate(folder), brief)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, BadZipFile, RuntimeError, ParseError) as e:
+            rows[name] = dict(rejected=["evidence"], detail=str(e) if isinstance(e, ValueError) else type(e).__name__)
+    return rank(rows, brief)

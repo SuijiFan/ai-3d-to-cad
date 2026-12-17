@@ -412,6 +412,13 @@ def load_tripo_scene(
         all_scene_parts.append(np_obj)
         if np_obj.raw_faces >= min_sig_faces:
             sig_parts.append(np_obj)
+        elif np_obj.raw_faces >= 4:
+            # A named primitive can have very few triangles next to a dense
+            # sculpt. Weld a disposable copy so UV seams don't hide solids.
+            probe = _geometry_for_concat(part_m)
+            probe.merge_vertices()
+            if probe.is_volume:
+                sig_parts.append(np_obj)
 
     if not sig_parts:
         largest_idx = max(range(len(all_scene_parts)), key=lambda i: all_scene_parts[i].raw_faces)

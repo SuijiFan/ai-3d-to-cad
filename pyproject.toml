@@ -52,6 +52,10 @@ dependencies = [
     "scikit-learn>=1.4",
 ]
 
+[project.optional-dependencies]
+design = ["pydantic>=2.9,<3", "mcp>=2.2,<3", "manifold3d>=3.5"]
+fea = ["tetgen==0.8.4"]
+
 [project.urls]
 Homepage = "https://github.com/SuijiFan/ai-3d-to-cad"
 Repository = "https://github.com/SuijiFan/ai-3d-to-cad"
@@ -62,6 +66,7 @@ Changelog = "https://github.com/SuijiFan/ai-3d-to-cad/blob/main/CHANGELOG.md"
 ai-3d-to-cad = "tripo_prod.cli:main"
 tripo-prod = "tripo_prod.cli:main"
 tripo-v35 = "tripo_prod.tripo_v35:main"
+tripo-design = "tripo_prod.design_studio:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

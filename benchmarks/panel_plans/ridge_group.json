@@ -1,0 +1,13 @@
+{
+  "source_sha256": "702961400ab098f52e430720debe573fcd3995b9d6eac8162b9cad7a93e5a0a3",
+  "size_mm": 108,
+  "normal": [0, 0, 1],
+  "u_axis": [1, 0, 0],
+  "max_move_mm": 0.35,
+  "panels": [
+    {"center_mm": [0, 17, 38.4], "width_mm": 50, "height_mm": 28},
+    {"center_mm": [-14.5, -13.5, 40.8], "width_mm": 15, "height_mm": 19},
+    {"center_mm": [14.5, -13.5, 40.9], "width_mm": 15, "height_mm": 19},
+    {"center_mm": [0, -19.5, 43.2], "width_mm": 14, "height_mm": 7}
+  ]
+}

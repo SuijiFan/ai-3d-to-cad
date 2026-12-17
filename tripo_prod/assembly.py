@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from io import BytesIO
 import json
 import math
 from pathlib import Path
@@ -14,7 +15,6 @@ import manifold3d as m3d
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 from OCP.BRep import BRep_Builder, BRep_Tool
@@ -2459,14 +2459,33 @@ def _single_component_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 4600) 
     return None
 
 
-def _mesh_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400) -> Optional[Any]:
+def _mesh_to_ocp_solid(mesh: trimesh.Trimesh, max_tris: int = 2400, *, preserve_voids: bool = False) -> Optional[Any]:
     """Convert a watertight Manifold triangle mesh (single or multi-body) into valid OCCT Solid/Compound."""
     if len(mesh.faces) < 4:
         return None
     sig_parts: List[trimesh.Trimesh] = []
     man_all = to_manifold(mesh)
     if man_all is not None and man_all.volume() > 1e-1:
-        comps_m = sorted([c for c in man_all.decompose() if c.volume() > 1e-1], key=lambda c: -c.volume())
+        shells = man_all.decompose()
+        if preserve_voids and any(c.volume() < 0 for c in shells):
+            # Each semantic part has one exterior. Include closed cavities in that same STEP solid.
+            builder = BRepBuilderAPI_MakeSolid()
+            for shell in sorted(shells, key=lambda c: -c.volume()):
+                inner = shell.volume() < 0
+                surface = from_manifold(shell)
+                if inner:
+                    surface.invert()
+                solid = _single_component_to_ocp_solid(surface, max_tris=max_tris)
+                if solid is None:
+                    return None
+                faces = cq.Shape.cast(solid).Shells()
+                if len(faces) != 1:
+                    return None
+                shape = faces[0].wrapped
+                builder.Add(TopoDS.Shell_s(shape.Reversed()) if inner else shape)
+            result = builder.Solid()
+            return result if BRepCheck_Analyzer(result).IsValid() else None
+        comps_m = sorted([c for c in shells if c.volume() > 1e-1], key=lambda c: -c.volume())
         if comps_m:
             sig_thresh = max(15.0, 0.025 * float(comps_m[0].volume()))
             sig_m = [c for c in comps_m if float(c.volume()) >= sig_thresh] or [comps_m[0]]
@@ -2607,7 +2626,8 @@ def verify_assembly(
 ) -> AssemblyVerification:
     """Run formal verification gates: watertight, single-island, AABB-pruned collision, bed fit & DBG sequence."""
     all_wt = all(bool(p.mesh_assembled.is_watertight and p.volume_mm3 > 1e-2) for p in parts)
-    all_single = all(len(p.manifold_assembled.decompose()) == 1 for p in parts)
+    # A negatively wound shell describes a sealed void, not a separate part.
+    all_single = all(sum(c.volume() > 0 for c in p.manifold_assembled.decompose()) == 1 for p in parts)
 
     bounds = [(np.asarray(p.mesh_assembled.bounds[0], dtype=np.float64), np.asarray(p.mesh_assembled.bounds[1], dtype=np.float64)) for p in parts]
     max_col = 0.0
@@ -2650,7 +2670,7 @@ def _render_assembly_qa(
     out_png: Path,
     assembly_stages: Optional[Dict[int, int]] = None,
 ) -> Path:
-    """Render 4-panel visual QA sheet: Assembled, Exploded, Joint Clearance Section, & Print Bed Packing."""
+    """Render 4-panel visual QA sheet: Assembled, Exploded, Joint Clearance Section, & Individual Bed Fit."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig = plt.figure(figsize=(14.0, 11.5), dpi=135, facecolor="#F4F6F9")
 
@@ -2763,37 +2783,31 @@ def _render_assembly_qa(
     else:
         ax3.text(0.5, 0.5, "Single-part print (no joints)", ha="center", va="center")
 
-    # Panel 4: X1C / Printer Bed Layout Simulation
-    ax4 = fig.add_subplot(224, facecolor="#FFFFFF")
-    bw, bd = printer.bed_x_mm, printer.bed_y_mm
-    ax4.add_patch(Rectangle((0, 0), bw, bd, facecolor="#F8FAFC", edgecolor="#334155", linewidth=1.8))
-    if printer.exclusion_xy_mm:
-        ex0, ey0, ex1, ey1 = printer.exclusion_xy_mm
-        ax4.add_patch(Rectangle((ex0, ey0), ex1 - ex0, ey1 - ey0, facecolor="#FEE2E2", edgecolor="#DC2626", hatch="//", label="Bed Keep-Out"))
-
-    # Greedy row packing preview outside keep-out
-    cur_x = (printer.exclusion_xy_mm[2] + 8.0) if printer.exclusion_xy_mm else 10.0
-    cur_y = 10.0
-    row_h = 0.0
-    for idx, p in enumerate(parts):
-        pe = p.mesh_print.extents
-        pw, pd = float(pe[0]), float(pe[1])
-        if cur_x + pw > bw - 8.0:
-            cur_x = 10.0
-            cur_y += row_h + 10.0
-            row_h = 0.0
-        col = PART_PALETTE_RGBA[idx % len(PART_PALETTE_RGBA)]
-        ax4.add_patch(Rectangle((cur_x, cur_y), pw, pd, facecolor=(col[0], col[1], col[2], 0.35), edgecolor=col[:3], linewidth=1.5))
-        ax4.text(cur_x + 0.5 * pw, cur_y + 0.5 * pd, f"P{idx:02d}\n{pw:.0f}×{pd:.0f}", ha="center", va="center", fontsize=8.0, fontweight="bold")
-        cur_x += pw + 10.0
-        row_h = max(row_h, pd)
-
-    ax4.set_xlim(-10, bw + 10)
-    ax4.set_ylim(-10, max(bd + 10, cur_y + row_h + 15))
-    ax4.set_aspect("equal", adjustable="box")
-    ax4.set_xlabel("Bed X (mm)")
-    ax4.set_ylabel("Bed Y (mm)")
-    ax4.set_title(f"4. {printer.display_name} Bed Layout", fontsize=11.0, fontweight="bold")
+    # The orientation checks apply to individual parts. Only the slicer arranges plates.
+    ax4 = fig.add_subplot(224)
+    ax4.axis("off")
+    ax4.set_title(f"4. {printer.display_name} · Individual part fit", fontsize=11, fontweight="bold")
+    rows = [
+        [f"P{p.part_id:02d}   {p.role}", *(f"{d:.1f}" for d in p.extents_print_mm),
+         "Fits" if p.orientation_audit.get("fits_bed") else "Oversize"]
+        for p in parts
+    ]
+    table = ax4.table(cellText=rows, colLabels=["Part", "X (mm)", "Y (mm)", "Z (mm)", "Bed"],
+                      colWidths=[0.46, 0.13, 0.13, 0.13, 0.15], cellLoc="center", loc="center")
+    table.scale(1, min(2.4, 24 / (len(parts) + 1)))
+    for (row, col), cell in table.get_celld().items():
+        cell.set_edgecolor("#E2E8F0")
+        if row == 0:
+            cell.set_facecolor("#334155")
+            cell.set_text_props(color="white", weight="bold")
+        elif col == 0:
+            color = PART_PALETTE_RGBA[(row - 1) % len(PART_PALETTE_RGBA)]
+            cell.set_facecolor((*color[:3], 0.16))
+            cell.set_text_props(ha="left")
+        elif col == 4:
+            cell.set_text_props(color="#047857" if rows[row - 1][-1] == "Fits" else "#BE123C", weight="bold")
+    ax4.text(0.5, 0.035, "Each part checked separately. Plate layout requires slicing.",
+             ha="center", fontsize=9, color="#475569")
 
     plt.tight_layout(pad=1.1)
     fig.savefig(str(out_png), dpi=140)
@@ -2910,6 +2924,76 @@ def _estimate_native_contact_plane(
     return n, offset, seam_gap_mm
 
 
+def _export_production_stl(mesh: trimesh.Trimesh, path: Path) -> None:
+    """Check the actual float32 triangle soup, including vertex welding on reload."""
+    data = mesh.export(file_type="stl")
+    restored = trimesh.load_mesh(BytesIO(data), file_type="stl")
+    # A weld at a single vertex may leave every edge paired while changing topology.
+    if not restored.is_volume or restored.euler_number != mesh.euler_number:
+        man = to_manifold(mesh)
+        if man is None:
+            raise ValueError(f"Invalid solid for {path.name}")
+        clean = from_manifold(man.simplify(0.0))
+        # STL has no vertex indices. Separate coincident branches of a pinched
+        # edge towards their own neighbours by at most 0.0001 mm.
+        _, inverse, counts = np.unique(clean.vertices, axis=0, return_inverse=True, return_counts=True)
+        vertices = clean.vertices.copy()
+        for i in np.flatnonzero(counts[inverse.ravel()] > 1):
+            delta = clean.vertices[clean.vertex_neighbors[i]].mean(axis=0) - clean.vertices[i]
+            vertices[i] += delta * min(0.01, 1e-4 / max(np.linalg.norm(delta), 1e-12))
+        clean.vertices = vertices
+        data = clean.export(file_type="stl")
+        restored = trimesh.load_mesh(BytesIO(data), file_type="stl")
+    if (not restored.is_volume or restored.euler_number % 2
+            or not np.isclose(restored.volume, mesh.volume, rtol=1e-6, atol=0.01)):
+        raise ValueError(f"STL round-trip failed for {path.name}")
+    path.write_bytes(data)
+
+
+def _fits_print_bed(mesh: trimesh.Trimesh, printer: PrinterProfile, down: Optional[np.ndarray] = None) -> bool:
+    """Use the same orientations, margins and seating tolerance as the STL export."""
+    _, _, audit = optimize_print_orientation(mesh, printer, preferred_down_normal=down, seat_flat_tol_mm=0.20)
+    return bool(audit["fits_bed"])
+
+
+def _print_sections(
+    mesh: trimesh.Trimesh,
+    seams: List[Dict[str, Any]],
+    printer: PrinterProfile,
+    limit: int,
+) -> List[trimesh.Trimesh]:
+    """Try the product's preferred cuts first, then bisect remaining oversized sections."""
+    from .product_split import _solid_components
+
+    pending = [(mesh, seams)]
+    done: List[trimesh.Trimesh] = []
+    while pending:
+        part, hints = pending.pop()
+        if len(done) + len(pending) + 1 >= limit or _fits_print_bed(part, printer):
+            done.append(part)
+            continue
+        man = to_manifold(part)
+        if man is None:
+            raise ValueError("Invalid production part while splitting for print")
+        axis = int(np.argmax(part.extents))
+        mid = float(np.mean(part.bounds[:, axis]))
+        for i, seam in enumerate([*hints, {"axis": "XYZ"[axis], "offset": mid}]):
+            normal = np.eye(3)["XYZ".index(seam["axis"])]
+            halves = man.split_by_plane(normal, float(seam["offset"]))
+            if any(h.volume() <= 1e-2 for h in halves):
+                continue
+            pieces = [c for half in halves for c in _solid_components(half)]
+            if not 2 <= len(pieces) <= limit - len(done) - len(pending):
+                continue
+            if not math.isclose(sum(c.volume() for c in pieces), man.volume(), rel_tol=1e-6):
+                continue
+            pending.extend((from_manifold(c), hints[i + 1:]) for c in reversed(pieces))
+            break
+        else:
+            done.append(part)
+    return done
+
+
 def design_and_verify_assembly(
     mesh: trimesh.Trimesh,
     out_dir: Path,
@@ -2927,6 +3011,9 @@ def design_and_verify_assembly(
     generate_coupon: bool = True,
     native_parts: Optional[List[Tuple[str, trimesh.Trimesh]]] = None,
     seam_mode: str = "auto",
+    product_type: Optional[str] = None,
+    split_intent: str = "production",
+    target_parts: Optional[int] = None,
 ) -> AssemblyResult:
     """Decompose mesh into interlocking printable components, verify zero collision/sweep, and export all deliverables."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2945,18 +3032,82 @@ def design_and_verify_assembly(
     joints: List[JointRecord] = []
     assembly_mode = "geometric_split"
 
+    # Pass 0: Product-Semantic BOM Splitting (v1.2+)
+    norm_ptype = (product_type or "").strip().lower() or None
+    norm_intent = (split_intent or "production").strip().lower()
+    split_for_print = norm_intent == "print" and enforce_build_volume
+    sem_meta_by_name: Dict[str, Any] = {}
+    sem_notes: List[str] = []
+    sem_fallback: bool = False
+    sem_active: bool = False
+    sem_single_part: Optional[Tuple[str, m3d.Manifold]] = None
+
+    use_native = strategy == "native_parts" and bool(native_parts)
+    auto_split = norm_ptype == "auto" and (strategy == "auto" or use_native)
+    if target_parts is not None and (not auto_split or manual_splits):
+        raise ValueError("target_parts requires auto split without manual planes")
+    if (auto_split or norm_ptype not in (None, "auto", "generic")) and not manual_splits:
+        from .product_split import segment_production_parts
+
+        sem_res = segment_production_parts(
+            mesh, norm_ptype, max_parts=max_parts, native_parts=native_parts if auto_split else None,
+            target_parts=target_parts,
+        )
+        sem_notes.extend(sem_res.notes)
+        sem_fallback = bool(sem_res.fallback)
+        if auto_split and sem_fallback:
+            raise ValueError("Automatic split failed: " + " ".join(sem_notes))
+        if not sem_res.fallback and sem_res.parts:
+            expanded_parts: List[Tuple[str, trimesh.Trimesh]] = []
+            # Reserve one slot per BOM item, even if the production BOM exceeds max_parts.
+            extra = max(0, int(max_parts) - len(sem_res.parts))
+            for sp in sem_res.parts:
+                pieces = _print_sections(sp.mesh, sp.print_only_seams, printer, extra + 1) if split_for_print else [sp.mesh]
+                extra -= len(pieces) - 1
+                if len(pieces) > 1:
+                    sem_notes.append(f"{sp.name}: split into {len(pieces)} sections for printing")
+                for k, piece in enumerate(pieces, start=1):
+                    name = f"{sp.name}_print_{k}" if len(pieces) > 1 else sp.name
+                    expanded_parts.append((name, piece))
+                    sem_meta_by_name[name] = sp
+
+            if len(expanded_parts) >= 2:
+                native_parts = expanded_parts
+                strategy = "native_parts"
+                max_parts = max(int(max_parts), len(expanded_parts))
+                enforce_build_volume = False
+                sem_active = True
+            elif len(expanded_parts) == 1:
+                p_name0, p_mesh0 = expanded_parts[0]
+                man0 = to_manifold(p_mesh0)
+                if man0 is None:
+                    raise ValueError(f"Invalid production part: {p_name0}")
+                native_parts = None
+                sem_single_part = (p_name0, man0)
+                enforce_build_volume = False
+                sem_active = True
+    elif norm_ptype == "generic":
+        sem_fallback = True
+        sem_notes.append(f"product_type={norm_ptype!r}: using generic geometric assembly planner")
+
     # Pass 1A: Tripo 3.5 Native Multi-Part DFA Path (when >=2 valid native parts are present)
     want_native = (strategy in ("auto", "native_parts")) and (not manual_splits) and (native_parts is not None) and (len(native_parts) >= 2)
     if want_native and native_parts is not None:
         prepared: List[Tuple[str, m3d.Manifold, trimesh.Trimesh]] = []
-        for raw_name, p_mesh in native_parts[: max(2, int(max_parts))]:
-            pm_man = _prepare_native_part_manifold(p_mesh)
+        for raw_name, p_mesh in native_parts:
+            pm_man = to_manifold(p_mesh) if sem_active else _prepare_native_part_manifold(p_mesh)
+            if sem_active and pm_man is None:
+                raise ValueError(f"Invalid production part: {raw_name}")
             if pm_man is not None:
                 prepared.append((raw_name, pm_man, from_manifold(pm_man)))
 
         if len(prepared) >= 2:
             # Order bottom-up so the lowest base part becomes root 0
-            prepared.sort(key=lambda t: (round(float(t[2].bounds[0, 2]), 2), -float(t[1].volume())))
+            prepared.sort(key=lambda t: (
+                sem_active and sem_meta_by_name[t[0]].process == "purchased_cushion",
+                round(float(t[2].bounds[0, 2]), 2),
+                -float(t[1].volume()),
+            ))
             k_n = len(prepared)
             p_names = [t[0] for t in prepared]
             p_mans = [t[1] for t in prepared]
@@ -3029,7 +3180,7 @@ def design_and_verify_assembly(
                     bb0, bb1 = np.asarray(p_meshes[b].bounds[0]), np.asarray(p_meshes[b].bounds[1])
                     if not _aabbs_overlap(ba0, ba1, bb0, bb1, pad=0.2):
                         continue
-                    if float((p_mans[a] ^ p_mans[b]).volume()) > 1e-3:
+                    if not sem_active and float((p_mans[a] ^ p_mans[b]).volume()) > 1e-3:
                         diff = p_mans[b] - p_mans[a]
                         comps_d = [c for c in diff.decompose() if c.volume() > 1e-2]
                         if comps_d:
@@ -3040,6 +3191,20 @@ def design_and_verify_assembly(
             parent_map: Dict[int, Optional[int]] = {0: None}
             ins_map: Dict[int, Optional[np.ndarray]] = {0: None}
             primary_pairs = set()
+
+            def _joint_preserves_parts(a, b, parent, child, axis):
+                if not sem_active:
+                    return True
+                if any(sem_meta_by_name[p_names[i]].process == "purchased_cushion" for i in (a, b)):
+                    return False
+                # The connector cleanup keeps only the largest shell, which would fill enclosed voids.
+                if len(p_mans[a].decompose()) > 1 or len(p_mans[b].decompose()) > 1:
+                    return False
+                parent_axis = ins_map.get(a)
+                return not split_for_print or (
+                    _fits_print_bed(from_manifold(parent), printer, -parent_axis if parent_axis is not None else None)
+                    and _fits_print_bed(from_manifold(child), printer, -axis)
+                )
 
             for pid_u, cid_v, _, d_raw in tree_edges:
                 parent_map[cid_v] = pid_u
@@ -3071,7 +3236,8 @@ def design_and_verify_assembly(
                     post_ov = float((p_cand ^ c_cand).volume())
                     ok_single = len(p_cand.decompose()) == 1 and len(c_cand.decompose()) == 1
                     ok_vol = p_cand.volume() >= 0.85 * p_orig.volume() and c_cand.volume() >= 0.85 * c_orig.volume()
-                    if post_ov < 0.05 and jrec.sweep_pass and ok_single and ok_vol:
+                    if (post_ov < 0.05 and jrec.sweep_pass and ok_single and ok_vol
+                            and _joint_preserves_parts(pid_u, cid_v, p_cand, c_cand, jrec.insertion_axis)):
                         p_mans[pid_u] = p_cand
                         p_mans[cid_v] = c_cand
                         p_meshes[pid_u] = from_manifold(p_cand)
@@ -3080,8 +3246,7 @@ def design_and_verify_assembly(
                         ins_map[cid_v] = jrec.insertion_axis
                     elif (
                         float((p_orig ^ c_orig).volume()) < 0.05
-                        and len(p_orig.decompose()) == 1
-                        and len(c_orig.decompose()) == 1
+                        and (sem_active or (len(p_orig.decompose()) == 1 and len(c_orig.decompose()) == 1))
                     ):
                         # Clean flush seam fallback if curved geometry prevents protruding pin
                         joints.append(
@@ -3177,7 +3342,8 @@ def design_and_verify_assembly(
                         post_ov = float((p_cand ^ c_cand).volume())
                         ok_single = len(p_cand.decompose()) == 1 and len(c_cand.decompose()) == 1
                         ok_vol = p_cand.volume() >= 0.85 * p_orig.volume() and c_cand.volume() >= 0.85 * c_orig.volume()
-                        if post_ov < 0.05 and jrec2.sweep_pass and ok_single and ok_vol and jrec2.joint_type != "flush_seam":
+                        if (post_ov < 0.05 and jrec2.sweep_pass and ok_single and ok_vol and jrec2.joint_type != "flush_seam"
+                                and _joint_preserves_parts(p_sec, c_sec, p_cand, c_cand, prim_ax)):
                             p_mans[p_sec] = p_cand
                             p_mans[c_sec] = c_cand
                             p_meshes[p_sec] = from_manifold(p_cand)
@@ -3207,6 +3373,33 @@ def design_and_verify_assembly(
                         )
                         dag_adj.setdefault(p_sec, set()).add(c_sec)
 
+            if sem_active:
+                # Opposing pads cannot both travel through the centre of the headset.
+                # Test a shallow lateral slide away from each flush seating plane.
+                for joint in joints:
+                    child = joint.child_part_id
+                    if sem_meta_by_name[p_names[child]].process != "purchased_cushion":
+                        continue
+                    axis = joint.plane_normal.copy()
+                    axis[1] += 6.0 if axis[1] > 0 else -6.0
+                    axis /= np.linalg.norm(axis)
+                    b0, b1 = p_meshes[child].bounds
+                    peak = 0.0
+                    for other, obstacle in enumerate(p_mans):
+                        if other == child:
+                            continue
+                        lo, hi = p_meshes[other].bounds
+                        travel = ((hi[1] - b0[1]) if axis[1] > 0 else (b1[1] - lo[1])) / abs(axis[1])
+                        for dist in np.arange(0.5, travel, 2.0):
+                            shift = axis * dist
+                            if _aabbs_overlap(b0 + shift, b1 + shift, lo, hi):
+                                ov = (p_mans[child].translate(shift.tolist()) ^ obstacle).volume()
+                                peak = max(peak, float(ov))
+                    joint.insertion_axis = ins_map[child] = axis
+                    joint.sweep_max_overlap_mm3 = peak
+                    joint.sweep_pass = peak < 0.05
+                    joint.hardware_notes = f"Purchased cushion, slide out along {axis.round(3).tolist()}"
+
             nodes = [
                 _WorkNode(
                     man=p_mans[i],
@@ -3217,7 +3410,20 @@ def design_and_verify_assembly(
                 )
                 for i in range(k_n)
             ]
-            assembly_mode = "tripo_native_parts"
+            assembly_mode = "product_semantic_bom" if sem_active and not (auto_split and use_native) else "tripo_native_parts"
+
+    if not nodes and sem_single_part is not None:
+        s_name0, s_man0 = sem_single_part
+        nodes = [
+            _WorkNode(
+                man=s_man0,
+                role=s_name0,
+                pref_down=np.array([0.0, 0.0, -1.0]),
+                parent_idx=None,
+                ins_axis=None,
+            )
+        ]
+        assembly_mode = "product_semantic_single_part"
 
     use_curved_v = seam_mode.strip().lower() in ("curved_valley", "auto")
     use_global_curved = False
@@ -3674,11 +3880,21 @@ def design_and_verify_assembly(
             preferred_down_normal=node.pref_down,
             seat_flat_tol_mm=0.20,
         )
+        if sem_active and m_print.euler_number != m_assm.euler_number:
+            # A ground trim may open a thin wall or sever a bridge.
+            m_print, T_pr, o_audit = optimize_print_orientation(
+                m_assm, printer, preferred_down_normal=node.pref_down, seat_flat_tol_mm=0.0,
+            )
+            sem_notes.append(f"{node.role}: skipped ground trim to preserve part topology")
         pname = f"Part_{pid:02d}_{node.role}"
         p_stl = parts_dir / f"{pname}_print.stl"
         a_stl = parts_dir / f"{pname}_assembled.stl"
-        m_print.export(str(p_stl))
-        m_assm.export(str(a_stl))
+        if sem_active:
+            _export_production_stl(m_print, p_stl)
+            _export_production_stl(m_assm, a_stl)
+        else:
+            m_print.export(str(p_stl))
+            m_assm.export(str(a_stl))
         print_stls.append(p_stl)
 
         parts.append(
@@ -3699,6 +3915,8 @@ def design_and_verify_assembly(
         )
 
     verif = verify_assembly(parts, joints, printer)
+    if sem_active and split_for_print and not verif.all_fit_bed:
+        sem_notes.append(f"Parts still exceed the print bed after permitted cuts (max_parts={max_parts}).")
 
     # Export color-coded assembled & exploded GLBs (in meters, Z->Y not forced so viewers match CAD up)
     files: Dict[str, str] = {}
@@ -3737,7 +3955,11 @@ def design_and_verify_assembly(
         asm = cq.Assembly(name=stem)
         for idx, p in enumerate(parts):
             inc_joints = sum(1 for j in joints if j.parent_part_id == p.part_id or j.child_part_id == p.part_id)
-            sol = _mesh_to_ocp_solid(p.mesh_assembled, max_tris=min(5500, 2200 + 500 * inc_joints))
+            sol = _mesh_to_ocp_solid(
+                p.mesh_assembled, max_tris=min(5500, 2200 + 500 * inc_joints), preserve_voids=sem_active
+            )
+            if sem_active and sol is None:
+                raise ValueError(f"Could not export production part {p.name} as a valid STEP solid")
             if sol is not None:
                 c = PART_PALETTE_RGBA[idx % len(PART_PALETTE_RGBA)]
                 asm.add(cq.Shape(sol), name=p.name, color=cq.Color(c[0], c[1], c[2], 1.0))
@@ -3757,13 +3979,15 @@ def design_and_verify_assembly(
                     s_cnt += 1
                     e.Next()
                 verif.step_solids = s_cnt
+                if sem_active and s_cnt != len(parts):
+                    verif.step_valid = False
         else:
             verif.step_valid = False
             verif.step_solids = 0
 
     # Tolerance Coupon matching primary joint
     if generate_coupon and joints:
-        j0 = joints[0]
+        j0 = max(joints, key=lambda j: j.insertion_depth_mm)
         coup_meta = generate_tolerance_coupon(
             out_dir / "tolerance_coupon.stl",
             joint_type=j0.joint_type,
@@ -3792,19 +4016,42 @@ def design_and_verify_assembly(
     qa_png = _render_assembly_qa(parts, joints, printer, out_dir / "assembly_qa.png", assembly_stages=verif.assembly_stages)
     files["assembly_qa_png"] = str(qa_png)
 
+    # Recommend smallest compatible Bambu printer that fits all parts cleanly without forced bed chopping
+    recommended_printer = "split_for_print_required"
+    for cand_name in ("bambu_a1_mini", "bambu_x1c"):
+        prof_c = get_printer_profile(cand_name)
+        fits = verif.all_fit_bed if cand_name == printer.name else all(
+            _fits_print_bed(p.mesh_assembled, prof_c, nodes[p.part_id].pref_down) for p in parts
+        )
+        if fits:
+            recommended_printer = cand_name
+            break
+
     # BOM & Assembly Guide
-    bom = {
-        "product": stem,
-        "assembly_mode": assembly_mode,
-        "printer": printer.display_name,
-        "material": material.name,
-        "parts_count": len(parts),
-        "joints_count": len(joints),
-        "parts": [
+    def _sem_part_lookup(p_role: str, p_full: str) -> Any:
+        if p_role in sem_meta_by_name:
+            return sem_meta_by_name[p_role]
+        stripped = p_full
+        if stripped.startswith("Part_") and len(stripped) > 8 and stripped[7] == "_":
+            stripped = stripped[8:]
+        return sem_meta_by_name.get(stripped)
+
+    processes_map: Dict[str, str] = {}
+    bom_parts: List[Dict[str, Any]] = []
+    for p in parts:
+        sp_meta = _sem_part_lookup(p.role, p.name)
+        proc_str = sp_meta.process if sp_meta is not None else "additive_or_generic"
+        mat_str = sp_meta.material if sp_meta is not None else material.name
+        td_elig = bool(sp_meta.track_d_eligible) if sp_meta is not None else True
+        processes_map[p.role] = proc_str
+        bom_parts.append(
             {
                 "part_id": p.part_id,
                 "name": p.name,
                 "role": p.role,
+                "process": proc_str,
+                "material_spec": mat_str,
+                "track_d_eligible": td_elig,
                 "parent_id": p.parent_id,
                 "install_stage": int(verif.assembly_stages.get(p.part_id, 0)),
                 "volume_cm3": round(p.volume_mm3 / 1000.0, 2),
@@ -3813,8 +4060,24 @@ def design_and_verify_assembly(
                 "fits_bed": bool(p.orientation_audit.get("fits_bed", False)),
                 "overhang_pct": round(float(p.orientation_audit.get("after_overhang_pct", 0.0)), 1),
             }
-            for p in parts
-        ],
+        )
+
+    bom = {
+        "product": stem,
+        "product_type": norm_ptype or "generic",
+        "split_intent": norm_intent,
+        "semantic_fallback": sem_fallback,
+        **({"auto_plan": sem_res.auto_plan} if sem_active and auto_split else {}),
+        "semantic_notes": sem_notes,
+        "split_volume_delta_mm3": sem_res.volume_delta_mm3 if sem_active else None,
+        "processes": processes_map,
+        "recommended_printer": recommended_printer,
+        "assembly_mode": assembly_mode,
+        "printer": printer.display_name,
+        "material": material.name,
+        "parts_count": len(parts),
+        "joints_count": len(joints),
+        "parts": bom_parts,
         "joints": [
             {
                 "joint_id": j.joint_id,
@@ -3852,6 +4115,7 @@ def design_and_verify_assembly(
     guide_lines = [
         f"# Assembly & Manufacturing Guide (`{stem}`)",
         "",
+        f"- **Product Type / Split Intent**: `{bom['product_type']}` / `{bom['split_intent']}` (**Recommended Printer**: `{recommended_printer}`)",
         f"- **Assembly Mode**: `{assembly_mode}`",
         f"- **Target Hardware / Material**: `{printer.display_name}` / `{material.name}`",
         f"- **Parts**: `{len(parts)}` | **Mechanical Joints**: `{len(joints)}`",
@@ -3873,7 +4137,7 @@ def design_and_verify_assembly(
         )
     if slicer_audit.get("slice_ok"):
         guide_lines.append(
-            f"\n- **Verified Bambu X1C G-code**: `{slicer_audit['n_plates']}` plate(s), `{slicer_audit['layer_count']}` layers, `{slicer_audit['estimated_print_time_s']/60.0:.1f} min`, `{slicer_audit['estimated_filament_g']:.2f} g`, outside_bed=`{slicer_audit['outside_bed']}`."
+            f"\n- **{printer.display_name} G-code**: `{slicer_audit['n_plates']}` plate(s), `{slicer_audit['layer_count']}` layers, `{slicer_audit['estimated_print_time_s']/60.0:.1f} min`, `{slicer_audit['estimated_filament_g']:.2f} g`, outside_bed=`{slicer_audit['outside_bed']}`."
         )
     guide_p = out_dir / "assembly_guide.md"
     guide_p.write_text("\n".join(guide_lines) + "\n", encoding="utf-8")

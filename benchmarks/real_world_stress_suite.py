@@ -27,6 +27,7 @@ from tripo_prod.tripo_v35_adapter import load_tripo_scene
 DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "01_cordless_ergo_drill": {
         "archetype": "Hybrid D-Handle Tool (Genus>=1 + Cylinders + TPE Grip)",
+        "product_type": "power_tool",
         "target_height_mm": 215.0,
         "target_max_dim_mm": None,
         "preset": "hybrid",
@@ -37,6 +38,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "02_cantilever_gooseneck_lamp": {
         "archetype": "Slender Gooseneck Lamp (Cantilever + Bell Shade)",
+        "product_type": "cantilever_lamp",
         "target_height_mm": 240.0,
         "target_max_dim_mm": None,
         "preset": "organic",
@@ -47,6 +49,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "03_class_a_aroma_diffuser": {
         "archetype": "Asymmetric Ceramic Diffuser (Fading S-Ridge + Top Port)",
+        "product_type": "bottle_diffuser",
         "target_height_mm": 155.0,
         "target_max_dim_mm": None,
         "preset": "organic",
@@ -57,6 +60,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "04_real_shared_helmet": {
         "archetype": "Thin Concave Safety Helmet Shell",
+        "product_type": "safety_helmet",
         "target_height_mm": None,
         "target_max_dim_mm": 225.0,
         "preset": "organic",
@@ -67,6 +71,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "05_real_docking_station": {
         "archetype": "Twin-Column Docking Kiosk (Hard-Surface + Loop Bracket)",
+        "product_type": "docking_station",
         "target_height_mm": 230.0,
         "target_max_dim_mm": None,
         "preset": "hard-surface",
@@ -77,6 +82,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "06_real_jade_frog": {
         "archetype": "Organic Animal Sculpture (Deep Limb Creases)",
+        "product_type": "figurine",
         "target_height_mm": None,
         "target_max_dim_mm": 180.0,
         "preset": "organic",
@@ -87,6 +93,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "07_real_floating_baby": {
         "archetype": "Disconnected Multi-Island Sculpture",
+        "product_type": "figurine",
         "target_height_mm": None,
         "target_max_dim_mm": 200.0,
         "preset": "organic",
@@ -97,6 +104,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "08_real_cat_tumbler": {
         "archetype": "Consumer Interactive Toy (Round Tumbler + Ear Features)",
+        "product_type": "toy_tumbler",
         "target_height_mm": 150.0,
         "target_max_dim_mm": None,
         "preset": "organic",
@@ -107,6 +115,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "09_over_ear_headphones": {
         "archetype": "Wearable Headband Arch + Twin Earcups",
+        "product_type": "over_ear_headphones",
         "target_height_mm": None,
         "target_max_dim_mm": 195.0,
         "preset": "hybrid",
@@ -117,6 +126,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "10_desktop_dac_controller": {
         "archetype": "Sloped Hard-Surface DAC + Oblique Knob",
+        "product_type": "desktop_enclosure",
         "target_height_mm": None,
         "target_max_dim_mm": 165.0,
         "preset": "hard-surface",
@@ -127,6 +137,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "11_finned_espresso_maker": {
         "archetype": "Pleated Fin Countertop Espresso Appliance",
+        "product_type": "espresso_machine",
         "target_height_mm": 235.0,
         "target_max_dim_mm": None,
         "preset": "hybrid",
@@ -137,6 +148,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "12_hollow_ring_hair_dryer": {
         "archetype": "Orthogonal Through-Bore Ring Hair Dryer",
+        "product_type": "hair_dryer",
         "target_height_mm": 225.0,
         "target_max_dim_mm": None,
         "preset": "hybrid",
@@ -147,6 +159,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "13_handheld_gaming_console": {
         "archetype": "Wide Dual-Grip Handheld Console (235 mm)",
+        "product_type": "handheld_console",
         "target_height_mm": None,
         "target_max_dim_mm": 235.0,
         "preset": "hybrid",
@@ -157,6 +170,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "14_perforated_lattice_lamp": {
         "archetype": "High-Genus Voronoi Perforated Ceramic Lamp",
+        "product_type": "perforated_lamp",
         "target_height_mm": 185.0,
         "target_max_dim_mm": None,
         "preset": "organic",
@@ -167,6 +181,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "15_gooseneck_electric_kettle": {
         "archetype": "Gooseneck Spout + Closed D-Handle Kettle",
+        "product_type": "electric_kettle",
         "target_height_mm": 195.0,
         "target_max_dim_mm": None,
         "preset": "hybrid",
@@ -177,6 +192,7 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "16_tws_charging_case_open": {
         "archetype": "Compact 72 mm Twin-Well TWS Cradle",
+        "product_type": "tws_cradle",
         "target_height_mm": None,
         "target_max_dim_mm": 72.0,
         "preset": "hybrid",
@@ -428,6 +444,7 @@ def run_stress_audit(
                 export_step=True,
                 generate_coupon=False,
                 prim_model=prim_model,
+                product_type=spec.get("product_type"),
             )
             dt_c = time.perf_counter() - t0
             vc = res_c.verification
@@ -482,6 +499,7 @@ def run_stress_audit(
                 export_parametric=True,
                 prim_model=prim_model,
                 pull_axis="auto",
+                product_type=spec.get("product_type"),
             )
             dt_d = time.perf_counter() - t0
             rd = res_d.report

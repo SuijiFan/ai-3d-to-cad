@@ -84,6 +84,7 @@ def optimize_print_orientation(
     prim_model: Optional[PrimitiveModel] = None,
     preferred_down_normal: Optional[np.ndarray] = None,
     seat_flat_tol_mm: float = 0.30,
+    require_stable: bool = False,
 ) -> Tuple[trimesh.Trimesh, np.ndarray, Dict[str, Any]]:
     """Select optimal build-plate orientation minimizing overhangs/supports while maximizing bed contact & fit."""
     if len(mesh.faces) == 0:
@@ -201,7 +202,8 @@ def optimize_print_orientation(
 
         # Composite DFM + printer cost + Z-layer tensile/bending fracture guard
         pref_bonus = 0.0
-        if fits_bed and pref_norm is not None and float(np.dot(down_vec, pref_norm)) > 0.985 and bed_area >= 35.0:
+        if (fits_bed and pref_norm is not None and float(np.dot(down_vec, pref_norm)) > 0.985
+                and (bed_area >= 35.0 or (require_stable and is_stable and bed_area > 0))):
             pref_bonus = -50000.0
         norm_sup = (sup_proxy / max(total_area * diag, 1e-6)) * 3200.0
         contact_bonus = min(bed_area / total_area, 0.28) * 3800.0
@@ -268,6 +270,10 @@ def optimize_print_orientation(
 
     baseline = eval_candidate(np.array([0.0, 0.0, -1.0]), keep_raw=True)
     evals = [eval_candidate(c, keep_raw=False) for c in cands]
+    if require_stable:
+        evals = [e for e in evals if e["standing_stable"] and e["bed_contact_mm2"] > 0]
+        if not evals:
+            raise ValueError("No tested print orientation has stable bed contact")
     best = min(evals, key=lambda d: d["score"])
 
     # Compute full 4x4 transform placing oriented mesh centered at XY=(0,0), z_min=0
@@ -572,11 +578,20 @@ def slice_with_bambu_studio(
             "--export-3mf", rel_name,
         ] + [str(Path(p).resolve()) for p in stl_paths]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=360, cwd=str(td))
-        produced = td / rel_name
+        # Two observed intermittent Windows failures. Never accept a partial
+        # archive from the previous process or retry profile/geometry errors.
+        retries = []
+        for attempt in range(4):
+            produced = td / cmd[cmd.index("--export-3mf") + 1]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=360, cwd=str(td))
+            if proc.returncode not in (3221225477, 3221225480) or attempt == 3:
+                break
+            retries.append(proc.returncode)
+            cmd[cmd.index("--export-3mf") + 1] = f"retry_{attempt+1}.gcode.3mf"
         if proc.returncode != 0 or not produced.exists():
             return {
                 "slice_ok": False,
+                "retry_exit_codes": retries,
                 "returncode": int(proc.returncode),
                 "reason": (proc.stdout + "\n" + proc.stderr)[-800:],
             }
@@ -635,6 +650,7 @@ def slice_with_bambu_studio(
 
     return {
         "slice_ok": bool(gcode_bytes > 0),
+        "retry_exit_codes": retries,
         "gcode_3mf": str(out_gcode_3mf),
         "printer": printer.name,
         "material": material.name,

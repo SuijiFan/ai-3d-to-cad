@@ -27,6 +27,7 @@ from .preprocess import _compute_scale_factor, load_and_preprocess, load_and_pre
 from .primitives import PrimitiveModel, fit_and_regularize_primitives
 from .print_optimizer import optimize_for_3d_printing
 from .print_profiles import MATERIAL_PROFILES, PRINTER_PROFILES
+from .product_split import PRODUCT_TYPES
 from .tripo_v35_adapter import (
     TRIPO_V35_RECIPES,
     load_tripo_scene,
@@ -112,14 +113,15 @@ def _prepare_clean_mesh_and_parts(
         and len(sig_parts) >= 2
         and getattr(args, "strategy", "auto") in ("auto", "native_parts")
     )
+    preserve = getattr(args, "product_type", None) == "auto" and getattr(args, "strategy", "auto") in ("auto", "native_parts")
     if want_native:
         cleaned_parts, m_work, _ = load_and_preprocess_parts(
-            args.input, cfg, preloaded_scene=(sig_parts, combined_raw, src_info)
+            args.input, cfg, preloaded_scene=(sig_parts, combined_raw, src_info), preserve_solids=preserve,
         )
     else:
         cleaned_parts = []
         m_work, _ = load_and_preprocess(
-            args.input, cfg, preloaded_scene=(sig_parts, combined_raw, src_info)
+            args.input, cfg, preloaded_scene=(sig_parts, combined_raw, src_info), preserve_solids=preserve,
         )
 
     diag0 = diagnose_mesh(
@@ -196,6 +198,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  ai-3d-to-cad diagnose model.glb --tripo-task-json tripo-task.json\n"
             "  ai-3d-to-cad optimize model.glb -o out/opt --preset tripo-h35 --preserve-textures auto\n"
             "  ai-3d-to-cad print-opt model.glb -o out/print --printer bambu_x1c --material PLA\n"
+            "  ai-3d-to-cad split model.stl parts.glb -o out/split --max-parts 8\n"
             "  ai-3d-to-cad assemble parts.glb -o out/asm --strategy native_parts --joint-type dowel_keyed\n"
             "  ai-3d-to-cad factory-dfm shell.glb -o out/dfm --material PC_ABS --wall-mm 2.2 --auto-packaging\n"
             "\n"
@@ -244,6 +247,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--no-blender", action="store_true", help="Disable Blender backend (use pure Python)")
     p_opt.add_argument("--no-qa-render", action="store_true", help="Skip Blender Clay/Zebra QA rendering")
 
+    # split
+    p_split = sub.add_parser("split", help="Auto-split one or more models into STL parts and a colored GLB without joints")
+    p_split.add_argument("inputs", type=Path, nargs="+", help="Input models (.glb/.gltf/.3mf/.obj/.stl)")
+    p_split.add_argument("-o", "--out", type=Path, required=True)
+    p_split.add_argument("--target-parts", type=int, help="Request a part count, preserving existing solids")
+    p_split.add_argument("--max-parts", type=int, default=8, help="Budget for inferred splits (default 8)")
+    p_split.add_argument("--input-units", choices=["auto", "meters", "mm"], default="auto")
+    p_split.add_argument("--target-max-dim-mm", type=float)
+    p_split.add_argument("--working-faces", type=int, default=0, help="Working face budget (0=auto, -1=keep raw)")
+
     # print-opt
     p_pr = sub.add_parser("print-opt", help="Optimize orientation, hollow/drain, DFM & slice in Bambu Studio")
     p_pr.add_argument("input", type=Path, help="Input mesh (.glb/.gltf/.3mf/.obj/.stl)")
@@ -284,6 +297,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--ignore-native-parts", action="store_true", help="Ignore native GLB parts and force geometric splitting")
     p_asm.add_argument("--joint-type", choices=["auto", "dowel_keyed", "dovetail", "rabbet_lip", "screw_boss"], default="auto")
     p_asm.add_argument("--max-parts", type=int, default=8)
+    p_asm.add_argument("--target-parts", type=int, help="Requested auto part count before optional print-bed cuts")
     p_asm.add_argument("--target-height-mm", type=float, default=None)
     p_asm.add_argument("--target-length-mm", type=float, default=None)
     p_asm.add_argument("--target-width-mm", type=float, default=None)
@@ -293,6 +307,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--open-bottom", action="store_true", default=False)
     p_asm.add_argument("--no-build-volume-split", action="store_true")
     p_asm.add_argument("--seam-mode", choices=["planar", "curved_valley", "auto"], default="auto", help="Organic 3D curved seam mode vs planar")
+    ptype_choices = ["auto", "generic", *[pt for pt in PRODUCT_TYPES if pt != "generic"]]
+    p_asm.add_argument("--product-type", choices=ptype_choices, default="auto", help="Auto preserves parts and detects structural seams. Generic uses the legacy geometric planner.")
+    p_asm.add_argument("--split-intent", choices=["production", "print"], default="production", help="Semantic production BOM (default) vs print-bed forced splitting")
     p_asm.add_argument("--no-step", action="store_true")
     p_asm.add_argument("--no-slice", action="store_true")
 
@@ -327,6 +344,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fd.add_argument("--overmold-grip", action="store_true", help="Synthesize 2K soft-touch TPE/TPU overmold grip pads & blind interlocks")
     p_fd.add_argument("--overmold-depth-mm", type=float, default=0.9, help="2K overmold elastomer pocket recess depth in mm")
     p_fd.add_argument("--overmold-material", choices=["TPE_65A", "TPU_85A", "TPV_70A"], default="TPE_65A", help="2K elastomer grade")
+    p_fd.add_argument("--product-type", choices=ptype_choices, default="generic", help="Auto analyzes inferred parts separately. Generic retains the enclosure workflow.")
     p_fd.add_argument("--no-drawings", action="store_true")
     p_fd.add_argument("--no-step", action="store_true")
     p_fd.add_argument("--no-parametric", action="store_true")
@@ -435,6 +453,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "split":
+        from .split_export import split_batch
+
+        if args.max_parts < 1 or (args.target_parts is not None and not 1 <= args.target_parts <= args.max_parts):
+            parser.error("Part counts must satisfy 1 <= --target-parts <= --max-parts")
+        if args.target_max_dim_mm is not None and not 0 < args.target_max_dim_mm < float("inf"):
+            parser.error("--target-max-dim-mm must be positive and finite")
+        if args.working_faces < -1:
+            parser.error("--working-faces must be -1, 0 or a positive integer")
+        cfg = get_preset_config(
+            input_units=args.input_units, target_max_dim_mm=args.target_max_dim_mm, working_faces=args.working_faces
+        )
+        report = split_batch(args.inputs, args.out, cfg, args.max_parts, args.target_parts)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return int(report["failed"] > 0)
+
     if args.command == "diagnose":
         _, combined, src_info = load_tripo_scene(args.input, task_json=args.tripo_task_json)
         rep = diagnose_mesh(
@@ -530,7 +564,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "assemble":
-        m_clean, prim_model, native_canon = _prepare_clean_mesh_and_parts(args, allow_native_parts=True)
+        if args.max_parts < 1:
+            parser.error("--max-parts must be positive")
+        if args.target_parts is not None and (
+            args.product_type != "auto" or args.strategy != "auto" or not 1 <= args.target_parts <= args.max_parts
+        ):
+            parser.error("--target-parts requires auto strategy and product type, between 1 and --max-parts")
+        m_clean, prim_model, native_canon = _prepare_clean_mesh_and_parts(
+            args, allow_native_parts=args.product_type in ("auto", "generic")
+        )
         if not native_canon and args.shell_wall_mm and args.shell_wall_mm > 0:
             cfg_s = get_preset_config(
                 args.preset,
@@ -553,12 +595,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             export_step=not args.no_step,
             native_parts=native_canon,
             seam_mode=args.seam_mode,
+            product_type=args.product_type,
+            split_intent=args.split_intent,
+            target_parts=args.target_parts,
         )
         print(json.dumps(res.bom, indent=2, ensure_ascii=False))
-        return 0
+        return int((res.bom.get("auto_plan") or {}).get("target_met") is False)
 
     if args.command == "factory-dfm":
-        m_clean, prim_model = _prepare_clean_mesh(args)
+        m_clean, prim_model, native_canon = _prepare_clean_mesh_and_parts(
+            args, allow_native_parts=args.product_type == "auto"
+        )
         spec = load_packaging_spec(args.packaging) if args.packaging else None
         res = run_factory_dfm_pipeline(
             m_clean,
@@ -587,6 +634,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             enable_overmold=args.overmold_grip,
             overmold_depth_mm=args.overmold_depth_mm,
             overmold_material=args.overmold_material,
+            product_type=args.product_type if args.product_type != "generic" else None,
+            native_parts=native_canon,
         )
         print(json.dumps(res.report, indent=2, ensure_ascii=False))
         return 0

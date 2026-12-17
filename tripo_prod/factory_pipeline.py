@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import shutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cadquery as cq
@@ -426,6 +427,647 @@ def _seal_prehollowed_open_cavity_for_dfm(
     )
 
 
+def analyze_single_part_mold(
+    mesh: trimesh.Trimesh,
+    material: Union[str, InjectionMaterial],
+    out_dir: Path,
+    name: str,
+    projection_angle: str = "third_angle",
+    *,
+    wall_mm: Optional[float] = None,
+    export_step: bool = True,
+    generate_drawings: bool = True,
+    preferred_pull_axis: Optional[Tuple[float, float, float]] = None,
+    injection_molding: bool = True,
+) -> Dict[str, Any]:
+    """Analyze single rigid non-enclosure/monolithic part moldability without hollowing into Upper/Lower halves."""
+    from .product_split import _solid_components
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mat = get_injection_material(material) if isinstance(material, str) else material
+    wall = float(wall_mm if wall_mm is not None else mat.nominal_wall_mm)
+
+    part_mesh = mesh.copy()
+    if not part_mesh.is_watertight:
+        trimesh.repair.fill_holes(part_mesh)
+        trimesh.repair.fix_normals(part_mesh)
+    man = to_manifold(part_mesh)
+    single_component = man is not None and len(_solid_components(man)) == 1
+
+    init_ax = tuple(float(v) for v in preferred_pull_axis) if preferred_pull_axis is not None else (0.0, 0.0, 1.0)
+    tonnage_meta = evaluate_pull_direction_and_tonnage(
+        part_mesh,
+        pull_axis=init_ax,
+        min_draft_deg=mat.min_draft_deg,
+        cavity_pressure_mpa=mat.cavity_pressure_mpa,
+        auto_search=True,
+    )
+    sel_axis = tonnage_meta["recommended_axis"]
+    # The top-level projected area and tonnage describe init_ax, not the recommended axis.
+    selected = next(c for c in tonnage_meta["candidates"] if c["axis"] == sel_axis)
+    tonnage = selected["clamping_tonnage_t"] if injection_molding else None
+    draft_audit = analyze_draft_and_undercuts(
+        part_mesh,
+        pull_axis=tuple(sel_axis),
+        min_draft_deg=mat.min_draft_deg,
+    )
+
+    stl_path = out_dir / f"{name}.stl"
+    part_mesh.export(str(stl_path))
+    files: Dict[str, str] = {"stl": str(stl_path)}
+
+    ocp_sol = None
+    step_valid: Optional[bool] = None
+    step_solids: Optional[int] = None
+    if export_step:
+        step_valid = False
+        step_solids = 0
+        step_path = out_dir / f"{name}.step"
+        ocp_sol = _mesh_to_ocp_solid(part_mesh, max_tris=2800, preserve_voids=True) if single_component else None
+        if ocp_sol is not None:
+            asm = cq.Assembly(name=f"{name}_assembly")
+            asm.add(cq.Shape(ocp_sol), name=name, color=cq.Color(0.22, 0.50, 0.78, 1.0))
+            asm.export(str(step_path), exportType="STEP")
+            files["step"] = str(step_path)
+            rdr = STEPControl_Reader()
+            if rdr.ReadFile(str(step_path)) == 1:
+                rdr.TransferRoots()
+                sh = rdr.OneShape()
+                e = TopExp_Explorer(sh, TopAbs_SOLID)
+                while e.More():
+                    step_solids += 1
+                    e.Next()
+                step_valid = step_solids == 1 and bool(BRepCheck_Analyzer(sh).IsValid())
+
+    drawing_meta: Dict[str, Any] = {}
+    if generate_drawings:
+        dwg_dir = out_dir / "drawings_2d"
+        dfm_summary_txt = {
+            "parting_mode": "single_part_mold_analysis",
+            "reference_only": not injection_molding,
+            "reveal_style": "none",
+            "lip_groove_applied": False,
+            "clamping_tonnage_t": tonnage,
+        }
+        d_res = generate_engineering_drawing(
+            part_mesh,
+            out_prefix=dwg_dir / f"{name}_Mold_Drawing",
+            part_name=name,
+            part_number=name.upper()[:16],
+            material=mat,
+            wall_mm=wall,
+            draft_audit=draft_audit,
+            ocp_shape=ocp_sol,
+            dfm_summary=dfm_summary_txt,
+            projection_angle=projection_angle,
+        )
+        drawing_meta = d_res
+        files["drawing_pdf"] = str(d_res["pdf"])
+        files["drawing_dxf"] = str(d_res["dxf"])
+
+    return {
+        "name": name,
+        "mode": "single_part_mold_analysis",
+        "pull_axis": sel_axis,
+        "undercut_pct": round(float(draft_audit.undercut_pct), 2),
+        "zero_draft_pct": round(float(draft_audit.zero_draft_pct), 2),
+        "cavity_ok_pct": round(float(draft_audit.cavity_ok_pct), 2),
+        "core_ok_pct": round(float(draft_audit.core_ok_pct), 2),
+        "slider_count": int(len(draft_audit.sliders)),
+        "sliders": draft_audit.to_summary_dict().get("sliders", []),
+        "tonnage_t": tonnage,
+        "projected_area_cm2": selected["projected_area_cm2"],
+        "step_valid": step_valid,
+        "step_solids": step_solids,
+        "watertight": bool(part_mesh.is_watertight),
+        "single_component": single_component,
+        "drawing": drawing_meta,
+        "files": files,
+        "_draft_audit": draft_audit,
+    }
+
+
+def _render_production_parts_qa(
+    parts_render: List[Tuple[Any, Optional[DraftAudit]]],
+    product_type: str,
+    factory_mode: str,
+    prod_records: List[Dict[str, Any]],
+    notes: List[str],
+    out_png: Path,
+) -> Path:
+    """Render semantic multi-part assembled draft heatmap & manufacturing summary table."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig = plt.figure(figsize=(18.0, 9.5), dpi=140, facecolor="#F8FAFC")
+    ax3d = fig.add_subplot(121, projection="3d", facecolor="#F8FAFC")
+
+    bounds_list = [sp.mesh.bounds for sp, _ in parts_render if len(sp.mesh.vertices) > 0]
+    if bounds_list:
+        all_b = np.vstack(bounds_list)
+        gmin, gmax = np.min(all_b, axis=0), np.max(all_b, axis=0)
+    else:
+        gmin, gmax = np.zeros(3), np.ones(3)
+    center = 0.5 * (gmin + gmax)
+    half = 0.58 * max(float(np.max(gmax - gmin)), 1.0)
+
+    ldir1 = np.array([-0.38, -0.52, 0.76])
+    ldir2 = np.array([0.55, 0.35, 0.25])
+    lut = np.array(
+        [
+            [0.18, 0.72, 0.42, 1.0],
+            [0.22, 0.54, 0.82, 1.0],
+            [0.95, 0.76, 0.14, 1.0],
+            [0.88, 0.22, 0.24, 1.0],
+        ]
+    )
+
+    for sp, d_aud in parts_render:
+        m = sp.mesh
+        cls = d_aud.face_classes if d_aud is not None else None
+        if len(m.faces) > 16000:
+            vs, fs = fast_simplification.simplify(
+                np.asarray(m.vertices, dtype=np.float64),
+                np.asarray(m.faces, dtype=np.int64),
+                target_count=16000,
+                agg=4,
+            )
+            mt = trimesh.Trimesh(vertices=vs, faces=fs, process=False)
+            mt.update_faces(mt.nondegenerate_faces(height=1e-7))
+            mt.remove_unreferenced_vertices()
+            mt.fix_normals()
+            if cls is not None:
+                tree = cKDTree(np.asarray(m.triangles_center, dtype=np.float64))
+                _, nn = tree.query(np.asarray(mt.triangles_center, dtype=np.float64), k=1)
+                cls = cls[nn]
+            vs_p, fs_p, fn_p = mt.vertices, mt.faces, np.nan_to_num(mt.face_normals, nan=0.0)
+        else:
+            vs_p, fs_p, fn_p = m.vertices, m.faces, np.nan_to_num(m.face_normals, nan=0.0)
+
+        tris = vs_p[fs_p]
+        shade = 0.38 + 0.44 * np.maximum(0.0, fn_p @ ldir1) + 0.20 * np.maximum(0.0, fn_p @ ldir2)
+        if cls is not None and len(cls) == len(tris):
+            fc = lut[np.clip(cls, 0, 3)].copy()
+        elif sp.role == "foam_cushion":
+            fc = np.tile(np.array([0.52, 0.56, 0.64, 0.85]), (len(tris), 1))
+        else:
+            fc = np.tile(np.array([0.24, 0.52, 0.80, 1.0]), (len(tris), 1))
+        fc[:, :3] = np.clip(fc[:, :3] * shade[:, None], 0.0, 1.0)
+        ax3d.add_collection3d(Poly3DCollection(tris, facecolors=fc, edgecolors="none", antialiased=False))
+
+    ax3d.set_xlim(center[0] - half, center[0] + half)
+    ax3d.set_ylim(center[1] - half, center[1] + half)
+    ax3d.set_zlim(center[2] - half, center[2] + half)
+    ax3d.view_init(elev=22, azim=-126)
+    ax3d.set_box_aspect([1, 1, 1])
+    ax3d.set_axis_off()
+    ax3d.set_title(
+        f"Assembled Draft & Tooling Heatmaps ({product_type} | {factory_mode})",
+        fontsize=12.0,
+        fontweight="bold",
+    )
+
+    ax_txt = fig.add_subplot(122, facecolor="#FFFFFF")
+    ax_txt.axis("off")
+    lines = [
+        f"PRODUCT-SEMANTIC TRACK D SUMMARY",
+        f"Type: {product_type}    Mode: {factory_mode}    Parts: {len(prod_records)}",
+        "-" * 88,
+        f"{'Part':<20} {'Process':<26} {'Mode':<15} {'Pull':<13} {'UC%':>5} {'Sld':>3} {'Ton':>6}",
+        "-" * 88,
+    ]
+    for r in prod_records:
+        nm = str(r.get("name", ""))[:19]
+        pr = str(r.get("process", ""))[:25]
+        md = str(r.get("routing_mode", ""))[:14]
+        ax_v = r.get("pull_axis")
+        ax_s = f"({ax_v[0]:.0f},{ax_v[1]:.0f},{ax_v[2]:.0f})" if isinstance(ax_v, (list, tuple)) and len(ax_v) == 3 else "n/a"
+        uc = f"{r['undercut_pct']:.1f}" if "undercut_pct" in r and r["undercut_pct"] is not None else "-"
+        sl = str(r.get("slider_count", "-")) if r.get("slider_count") is not None else "-"
+        tn = f"{r['tonnage_t']:.1f}" if "tonnage_t" in r and r["tonnage_t"] is not None else "-"
+        lines.append(f"{nm:<20} {pr:<26} {md:<15} {ax_s:<13} {uc:>5} {sl:>3} {tn:>6}")
+    if notes:
+        lines.append("-" * 88)
+        for nt in notes[:6]:
+            lines.append(f"* {nt[:86]}")
+    ax_txt.text(
+        0.02,
+        0.96,
+        "\n".join(lines),
+        va="top",
+        ha="left",
+        family="monospace",
+        fontsize=9.2,
+        color="#0F172A",
+        transform=ax_txt.transAxes,
+    )
+    plt.tight_layout()
+    fig.savefig(str(out_png), dpi=140, facecolor="#F8FAFC")
+    plt.close(fig)
+    return out_png
+
+
+def _union_production_group(members: List[Any]) -> Optional[trimesh.Trimesh]:
+    """Only re-shell a connected enclosure with no sealed internal boundaries."""
+    solids = [to_manifold(sp.mesh) for sp in members]
+    if any(m is None for m in solids):
+        return None
+    merged = solids[0]
+    for other in solids[1:]:
+        merged = merged + other
+    if merged.status() != m3d.Error.NoError or len(merged.decompose()) != 1:
+        return None
+    return from_manifold(merged)
+
+
+def _production_verification(
+    groups: List[FactoryDFMResult], singles: List[Dict[str, Any]], export_step: bool,
+) -> Dict[str, Any]:
+    """Summarize checks per exported file. Shell collision checks are local to each enclosure."""
+    shells = [g.verification for g in groups]
+    packaged = [g.verification for g in groups if g.packaging_audit.get("component_count", 0) > 0]
+    overmolded = [v for v in shells if v["overmold_pads"]]
+    checks = shells + singles
+    step_valid = step_solids = None
+    if export_step:
+        step_solids = sum(int(v.get("step_solids") or 0) for v in checks)
+        step_valid = (
+            bool(checks)
+            and all(v.get("step_valid") is True for v in checks)
+            and all(v.get("step_solids") == 1 for v in singles)
+        )
+        for group in groups:
+            v = group.verification
+            expected = 2 + v["overmold_pads"] + group.packaging_audit.get("component_count", 0)
+            if (v.get("step_solids") or 0) < expected:
+                step_valid = False
+
+    verification = {
+        "all_watertight": all(v["all_watertight"] for v in shells) and all(p["watertight"] for p in singles),
+        "all_single_component": all(v["all_single_component"] for v in shells) and all(p["single_component"] for p in singles),
+        "max_collision_mm3": max((v["max_collision_mm3"] for v in shells), default=None),
+        "collision_free": all(v["collision_free"] for v in shells) if shells else None,
+        "packaging_collision_free": all(v["packaging_collision_free"] for v in packaged) if packaged else None,
+        "has_hollow_cavity": bool(shells) and all(v["has_hollow_cavity"] for v in shells),
+        "overmold_pads": sum(v["overmold_pads"] for v in shells),
+        "overmold_collision_free": all(v["overmold_collision_free"] for v in overmolded) if overmolded else None,
+        "step_valid": step_valid,
+        "step_solids": step_solids,
+        "drawings_count": sum(v["drawings_count"] for v in shells) + sum(bool(p["drawing"]) for p in singles),
+    }
+    if shells:
+        for key in ("base_body_count", "upper_body_count", "lower_body_count"):
+            verification[key] = sum(v[key] for v in shells)
+    return verification
+
+
+def _run_product_semantic_factory(
+    mesh: trimesh.Trimesh,
+    out_dir: Path,
+    stem: str,
+    product_type: str,
+    *,
+    native_parts: Optional[List[Tuple[str, trimesh.Trimesh]]],
+    material_name: str,
+    wall_mm: Optional[float],
+    draft_deg: Optional[float],
+    enforce_draft: bool,
+    parting_mode: str,
+    reveal_style: str,
+    reveal_width_mm: float,
+    reveal_depth_mm: float,
+    add_lip_groove: bool,
+    packaging_spec: Optional[PackagingSpec],
+    auto_packaging: bool,
+    enable_ribs: bool,
+    enable_bosses: bool,
+    enable_snaps: bool,
+    generate_drawings: bool,
+    export_step: bool,
+    export_parametric: bool,
+    prim_model: Optional[PrimitiveModel],
+    projection_angle: str,
+    enable_overmold: bool,
+    overmold_depth_mm: float,
+    overmold_material: str,
+) -> Optional[FactoryDFMResult]:
+    """Route Track D by product-semantic BOM: full hollowing/split ONLY for enclosure_groups."""
+    from .product_split import segment_production_parts
+
+    sem_res = segment_production_parts(mesh, product_type, native_parts=native_parts)
+    if sem_res.fallback or not sem_res.parts:
+        if product_type == "auto":
+            raise ValueError("Automatic split failed: " + " ".join(sem_res.notes))
+        return None
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    material = get_injection_material(material_name)
+    notes: List[str] = list(sem_res.notes)
+    notes.append(f"DFM uses {material.name} as a proxy. Clamp tonnage applies only to injection molding.")
+    total_vol = max(sum(float(p.mesh.volume) for p in sem_res.parts), 1e-6)
+
+    # Identify qualifying enclosure_groups (>=8% product volume, sorted largest first, cap at 3 groups)
+    group_map: Dict[str, List[Any]] = {}
+    for p in sem_res.parts:
+        if p.track_d_eligible and p.enclosure_group:
+            group_map.setdefault(str(p.enclosure_group), []).append(p)
+
+    sorted_groups = sorted(
+        group_map.items(),
+        key=lambda kv: -sum(float(m.mesh.volume) for m in kv[1]),
+    )
+    selected_groups: List[Tuple[str, List[Any], trimesh.Trimesh]] = []
+    skipped_group_reasons: Dict[str, str] = {}
+    for gname, gmembers in sorted_groups:
+        gvol = sum(float(m.mesh.volume) for m in gmembers)
+        if gvol < 0.08 * total_vol:
+            skipped_group_reasons[gname] = f"Enclosure group '{gname}' ({100.0*gvol/total_vol:.1f}% < 8% threshold) routed to single-part mold analysis."
+            continue
+        if len(selected_groups) >= 3:
+            skipped_group_reasons[gname] = f"Enclosure group '{gname}' exceeds 3-group limit; routed to single-part mold analysis."
+            continue
+        grp_mesh = _union_production_group(gmembers)
+        if grp_mesh is None:
+            skipped_group_reasons[gname] = f"Enclosure group '{gname}' has multiple shells or an invalid union. Analyzing parts individually."
+            continue
+        selected_groups.append((gname, gmembers, grp_mesh))
+
+    selected_group_names = {g for g, _, _ in selected_groups}
+    for msg in skipped_group_reasons.values():
+        notes.append(msg)
+
+    # Run recursive enclosure Track D on each selected group
+    group_results: List[Tuple[str, List[Any], Tuple[float, float, float], Path, FactoryDFMResult]] = []
+    group_records: List[Dict[str, Any]] = []
+    for g_idx, (gname, gmembers, grp_mesh) in enumerate(selected_groups):
+        grp_axis = tuple(float(v) for v in gmembers[0].pull_axis)
+        grp_dir = out_dir / f"enclosure_{gname}"
+        grp_stem = f"{stem}_{gname}"
+        grp_res = run_factory_dfm_pipeline(
+            grp_mesh,
+            out_dir=grp_dir,
+            stem=grp_stem,
+            material_name=material_name,
+            wall_mm=wall_mm,
+            draft_deg=draft_deg,
+            enforce_draft=enforce_draft,
+            parting_mode=parting_mode,
+            reveal_style=reveal_style,
+            reveal_width_mm=reveal_width_mm,
+            reveal_depth_mm=reveal_depth_mm,
+            add_lip_groove=add_lip_groove,
+            packaging_spec=(packaging_spec if g_idx == 0 else None),
+            auto_packaging=bool(auto_packaging and g_idx == 0),
+            enable_ribs=enable_ribs,
+            enable_bosses=enable_bosses,
+            enable_snaps=enable_snaps,
+            generate_drawings=generate_drawings,
+            export_step=export_step,
+            export_parametric=export_parametric,
+            prim_model=prim_model,
+            pull_axis=grp_axis,
+            projection_angle=projection_angle,
+            enable_overmold=bool(enable_overmold and g_idx == 0),
+            overmold_depth_mm=overmold_depth_mm,
+            overmold_material=overmold_material,
+            product_type=None,
+        )
+        group_results.append((gname, gmembers, grp_axis, grp_dir, grp_res))
+        group_records.append(
+            {
+                "group": gname,
+                "members": [m.name for m in gmembers],
+                "pull_axis": list(grp_axis),
+                "dir": str(grp_dir),
+                "tonnage_t": grp_res.report.get("mold_tonnage", {}).get("clamping_tonnage_t", 0.0),
+                "world_pull_axis": grp_res.report.get("mold_tonnage", {}).get("world_pull_axis", list(grp_axis)),
+                "step_valid": grp_res.verification.get("step_valid"),
+                "step_solids": grp_res.verification.get("step_solids", 0),
+                "drawings_count": grp_res.verification.get("drawings_count", 0),
+            }
+        )
+
+    # Analyze non-enclosure parts & skip purchased cushions
+    prod_records: List[Dict[str, Any]] = []
+    parts_render: List[Tuple[Any, Optional[DraftAudit]]] = []
+    single_checks: List[Dict[str, Any]] = []
+    single_largest_audit: Optional[Tuple[trimesh.Trimesh, DraftAudit]] = None
+    drawing_files_merged: Dict[str, Dict[str, Any]] = {}
+    files_merged: Dict[str, str] = {}
+
+    group_result_by_name = {gname: (grp_axis, grp_res) for gname, _, grp_axis, _, grp_res in group_results}
+    for sp in sem_res.parts:
+        in_selected_group = bool(sp.track_d_eligible and sp.enclosure_group in selected_group_names)
+        if sp.role == "foam_cushion":
+            prod_records.append(
+                {
+                    "name": sp.name,
+                    "role": sp.role,
+                    "material": sp.material,
+                    "process": sp.process,
+                    "routing_mode": "purchased_cushion",
+                    "track_d_eligible": False,
+                    "pull_axis": list(sp.pull_axis),
+                    "undercut_pct": None,
+                    "zero_draft_pct": None,
+                    "slider_count": None,
+                    "tonnage_t": None,
+                    "notes": "Purchased foam/PU soft part; exempt from mold hollowing/tooling.",
+                }
+            )
+            parts_render.append((sp, None))
+            continue
+
+        if in_selected_group:
+            grp_axis, grp_res = group_result_by_name[str(sp.enclosure_group)]
+            d_part = analyze_draft_and_undercuts(sp.mesh, pull_axis=grp_axis, min_draft_deg=material.min_draft_deg)
+            prod_records.append(
+                {
+                    "name": sp.name,
+                    "role": sp.role,
+                    "material": sp.material,
+                    "process": sp.process,
+                    "routing_mode": "enclosure_group",
+                    "enclosure_group": sp.enclosure_group,
+                    "track_d_eligible": True,
+                    "pull_axis": list(grp_axis),
+                    "undercut_pct": round(float(d_part.undercut_pct), 2),
+                    "zero_draft_pct": round(float(d_part.zero_draft_pct), 2),
+                    "slider_count": int(len(d_part.sliders)),
+                    "tonnage_t": grp_res.report.get("mold_tonnage", {}).get("clamping_tonnage_t", 0.0),
+                }
+            )
+            parts_render.append((sp, d_part))
+            continue
+
+        # Single-part moldability analysis (never sliced into Upper/Lower housings)
+        part_out_dir = out_dir / "production_parts" / sp.name
+        sp_meta = analyze_single_part_mold(
+            sp.mesh,
+            material=material,
+            out_dir=part_out_dir,
+            name=sp.name,
+            projection_angle=projection_angle,
+            wall_mm=wall_mm,
+            export_step=export_step,
+            generate_drawings=generate_drawings,
+            preferred_pull_axis=sp.pull_axis,
+            injection_molding="injection" in sp.process or sp.process.endswith("_molding"),
+        )
+        d_aud = sp_meta.pop("_draft_audit")
+        if single_largest_audit is None or sp.mesh.volume > single_largest_audit[0].volume:
+            single_largest_audit = (sp.mesh, d_aud)
+        single_checks.append(sp_meta)
+        if sp_meta.get("drawing"):
+            drawing_files_merged[sp.name] = sp_meta["drawing"]
+        prod_records.append(
+            {
+                "name": sp.name,
+                "role": sp.role,
+                "material": sp.material,
+                "process": sp.process,
+                "routing_mode": "single_part_mold",
+                "track_d_eligible": bool(sp.track_d_eligible),
+                "enclosure_group": sp.enclosure_group,
+                **sp_meta,
+            }
+        )
+        parts_render.append((sp, d_aud))
+
+    factory_mode = "enclosure_groups" if group_results else "solid_part_mold_analysis"
+    merged_verif = _production_verification([gres for _, _, _, _, gres in group_results], single_checks, export_step)
+    if group_results:
+        notes.append("Shell collisions are checked within each enclosure. Use Track C for assembly fit.")
+
+    # Build top-level production_parts_qa.png & factory_dfm_qa.png
+    prod_qa_png = _render_production_parts_qa(
+        parts_render=parts_render,
+        product_type=product_type,
+        factory_mode=factory_mode,
+        prod_records=prod_records,
+        notes=notes,
+        out_png=out_dir / "production_parts_qa.png",
+    )
+    files_merged["production_parts_qa_png"] = str(prod_qa_png)
+
+    top_qa_png = out_dir / "factory_dfm_qa.png"
+    if factory_mode == "enclosure_groups":
+        primary_res = group_results[0][4]
+        src_qa = Path(primary_res.files.get("factory_dfm_qa_png", ""))
+        if src_qa.is_file():
+            shutil.copy2(src_qa, top_qa_png)
+        else:
+            shutil.copy2(prod_qa_png, top_qa_png)
+        for gname, _, _, _, gres in group_results:
+            for dk, dv in gres.drawing_files.items():
+                drawing_files_merged[f"{gname}_{dk}"] = dv
+            for fk, fv in gres.files.items():
+                files_merged.setdefault(fk, fv)
+        files_merged["factory_dfm_qa_png"] = str(top_qa_png)
+
+        merged_report = {
+            **primary_res.report,
+            "product": stem,
+            "product_type": product_type,
+            "factory_mode": factory_mode,
+            "enclosure_groups": group_records,
+            "production_parts": prod_records,
+            "notes": notes,
+            "drawings_2d": drawing_files_merged,
+            "verification": merged_verif,
+        }
+    else:
+        shutil.copy2(prod_qa_png, top_qa_png)
+        files_merged["factory_dfm_qa_png"] = str(top_qa_png)
+        max_sp = max(sem_res.parts, key=lambda p: p.mesh.volume)
+        if single_largest_audit is None:
+            d0 = analyze_draft_and_undercuts(max_sp.mesh, pull_axis=max_sp.pull_axis, min_draft_deg=material.min_draft_deg)
+            single_largest_audit = (max_sp.mesh, d0)
+        lg_mesh, lg_audit = single_largest_audit
+        largest_rec = next((r for r in single_checks if r["name"] == max_sp.name), {})
+        merged_report = {
+            "product": stem,
+            "version": "1.1.0",
+            "product_type": product_type,
+            "factory_mode": factory_mode,
+            "enclosure_groups": [],
+            "production_parts": prod_records,
+            "notes": notes,
+            "material": {"name": material.name, "display_name": material.display_name},
+            "mold_tonnage": {
+                "selected_axis": largest_rec.get("pull_axis"),
+                "world_pull_axis": largest_rec.get("pull_axis"),
+                "clamping_tonnage_t": largest_rec.get("tonnage_t"),
+            },
+            "drawings_2d": drawing_files_merged,
+            "verification": merged_verif,
+        }
+
+    if sem_res.auto_plan:
+        merged_report["auto_plan"] = sem_res.auto_plan
+        merged_report["split_volume_delta_mm3"] = sem_res.volume_delta_mm3
+    rep_json = out_dir / "factory_dfm_report.json"
+    rep_json.write_text(json.dumps(merged_report, indent=2, ensure_ascii=False), encoding="utf-8")
+    files_merged["report_json"] = str(rep_json)
+
+    step_summary = f"{merged_verif['step_solids']} solids (valid={merged_verif['step_valid']})" if export_step else "disabled"
+    md_lines = [
+        f"# Factory DFM Engineering Report (`{stem}` — {product_type})",
+        "",
+        f"- **Factory Routing Mode**: `{factory_mode}`",
+        f"- **Enclosure Groups Run**: `{len(group_records)}` | **Total Production Parts**: `{len(prod_records)}`",
+        f"- **STEP**: `{step_summary}` | **Drawings**: `{merged_verif['drawings_count']}`",
+        "",
+        "| Part | Role | Process | Routing Mode | Pull Axis | UC % | Sliders | Tonnage (t) |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: |",
+    ]
+    for r in prod_records:
+        uc_s = f"{r['undercut_pct']:.1f}%" if r.get("undercut_pct") is not None else "-"
+        sl_s = str(r.get("slider_count")) if r.get("slider_count") is not None else "-"
+        tn_s = f"{r['tonnage_t']:.1f}" if r.get("tonnage_t") is not None else "-"
+        md_lines.append(
+            f"| `{r['name']}` | `{r['role']}` | `{r['process']}` | `{r['routing_mode']}` | `{r.get('pull_axis')}` | {uc_s} | {sl_s} | {tn_s} |"
+        )
+    if notes:
+        md_lines.extend(["", "## Notes"] + [f"- {nt}" for nt in notes])
+    rep_md = out_dir / "factory_dfm_report.md"
+    rep_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    files_merged["report_md"] = str(rep_md)
+
+    if factory_mode == "enclosure_groups":
+        primary_res = group_results[0][4]
+        return FactoryDFMResult(
+            upper_mesh=primary_res.upper_mesh,
+            lower_mesh=primary_res.lower_mesh,
+            skin_mesh=primary_res.skin_mesh,
+            draft_pre=primary_res.draft_pre,
+            draft_post_upper=primary_res.draft_post_upper,
+            draft_post_lower=primary_res.draft_post_lower,
+            parting_meta=primary_res.parting_meta,
+            packaging_audit=primary_res.packaging_audit,
+            injection_meta=primary_res.injection_meta,
+            drawing_files=drawing_files_merged,
+            parametric_meta=primary_res.parametric_meta,
+            verification=merged_verif,
+            files=files_merged,
+            report=merged_report,
+        )
+    return FactoryDFMResult(
+        upper_mesh=lg_mesh,
+        lower_mesh=trimesh.Trimesh(),
+        skin_mesh=lg_mesh,
+        draft_pre=lg_audit,
+        draft_post_upper=lg_audit,
+        draft_post_lower=lg_audit,
+        parting_meta={},
+        packaging_audit={},
+        injection_meta={},
+        drawing_files=drawing_files_merged,
+        parametric_meta={},
+        verification=merged_verif,
+        files=files_merged,
+        report=merged_report,
+    )
+
+
 def run_factory_dfm_pipeline(
     mesh: trimesh.Trimesh,
     out_dir: Path,
@@ -453,8 +1095,43 @@ def run_factory_dfm_pipeline(
     enable_overmold: bool = False,
     overmold_depth_mm: float = 0.9,
     overmold_material: str = "TPE_65A",
+    product_type: Optional[str] = None,
+    native_parts: Optional[List[Tuple[str, trimesh.Trimesh]]] = None,
 ) -> FactoryDFMResult:
     """Run complete v0.5 Factory DFM pipeline: Dual-Cone Core, Swept Lip-Groove, SDF Cache, Free-Beam Snaps & JIS/ISO Drawings."""
+    norm_ptype = (product_type or "").strip().lower()
+    if norm_ptype and norm_ptype != "generic":
+        sem_dfm = _run_product_semantic_factory(
+            mesh,
+            out_dir=out_dir,
+            stem=stem,
+            product_type=norm_ptype,
+            native_parts=native_parts,
+            material_name=material_name,
+            wall_mm=wall_mm,
+            draft_deg=draft_deg,
+            enforce_draft=enforce_draft,
+            parting_mode=parting_mode,
+            reveal_style=reveal_style,
+            reveal_width_mm=reveal_width_mm,
+            reveal_depth_mm=reveal_depth_mm,
+            add_lip_groove=add_lip_groove,
+            packaging_spec=packaging_spec,
+            auto_packaging=auto_packaging,
+            enable_ribs=enable_ribs,
+            enable_bosses=enable_bosses,
+            enable_snaps=enable_snaps,
+            generate_drawings=generate_drawings,
+            export_step=export_step,
+            export_parametric=export_parametric,
+            prim_model=prim_model,
+            projection_angle=projection_angle,
+            enable_overmold=enable_overmold,
+            overmold_depth_mm=overmold_depth_mm,
+            overmold_material=overmold_material,
+        )
+        if sem_dfm is not None:
+            return sem_dfm
     out_dir.mkdir(parents=True, exist_ok=True)
     material = get_injection_material(material_name)
     wall = float(wall_mm if wall_mm is not None else material.nominal_wall_mm)
@@ -1098,6 +1775,8 @@ def run_factory_dfm_pipeline(
         "verification": verification,
     }
 
+    if norm_ptype and norm_ptype not in ("auto", "generic"):
+        report.update(product_type=norm_ptype, factory_mode="generic", semantic_fallback=True)
     qa_png = _render_factory_qa(
         skin_pre=base_mesh,
         draft_pre=draft_pre,

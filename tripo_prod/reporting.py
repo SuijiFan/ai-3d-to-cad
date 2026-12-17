@@ -55,6 +55,13 @@ def write_reports(report_data: Dict[str, Any], out_dir: Path) -> Dict[str, str]:
             "",
         ])
 
+    def fit_row(kind, label, prefix):
+        if not s4.get("counts", {}).get(kind):
+            return f"| Analytical {label} RMS | — | — | N/A |"
+        before, after = s4[f"{prefix}_rms_before_mm"], s4[f"{prefix}_rms_after_mm"]
+        status = "PASS" if after <= before + 1e-8 else "WARN"
+        return f"| Analytical {label} RMS | `{before:.4f} mm` | `{after:.5f} mm` | {status} |"
+
     lines.extend([
         "## Before / After Quantitative Comparison",
         "",
@@ -64,15 +71,15 @@ def write_reports(report_data: Dict[str, Any], out_dir: Path) -> Dict[str, str]:
         f"| Boundary / Non-Manifold Edges | `{s0.get('boundary_edges')}` / `{s0.get('non_manifold_edges')}` | `0 / 0` (mfg) | PASS |",
         f"| Normal Noise Index (NNI RMS) | `{s3.get('nni_deg_rms_before', s0.get('nni_deg_rms', 0)):.3f}°` | `{s4.get('final_nni_deg_rms', s3.get('nni_deg_rms_after', 0)):.3f}°` (`-{s4.get('final_nni_reduction_pct', s3.get('nni_reduction_pct', 0)):.1f}%`) | {'PASS' if s4.get('final_nni_reduction_pct', s3.get('nni_reduction_pct', 0)) >= 35 else 'INFO'} |",
         f"| Bilateral Symmetry Mean Err | `{s2.get('pre_sym_mean_dist_mm', 0):.3f} mm` | `{s2.get('post_sym_mean_dist_mm', 0):.4f} mm` (`enforced={s2.get('symmetry_enforced')}`) | PASS |",
-        f"| Analytical Plane RMS | `{s4.get('plane_rms_before_mm', 0):.4f} mm` | `{s4.get('plane_rms_after_mm', 0):.5f} mm` | PASS |",
-        f"| Analytical Cylinder RMS | `{s4.get('cyl_rms_before_mm', 0):.4f} mm` | `{s4.get('cyl_rms_after_mm', 0):.5f} mm` | PASS |",
+        fit_row("plane", "Plane", "plane"),
+        fit_row("cylinder", "Cylinder", "cyl"),
         f"| Fidelity Error (vs Input) | — | mean `{s7.get('deviation_mean_mm', 0):.3f} mm` / p95 `{s7.get('deviation_p95_mm', 0):.3f} mm` | PASS |",
         f"| Dimensions (X × Y × Z mm) | `{[round(x, 2) for x in s0.get('extents', [0,0,0])]}` | `{[round(x, 2) for x in s5.get('extents_mm', s1.get('extents_mm', [0,0,0]))]}` | PASS |",
         "",
         "## Stage Breakdown",
         f"- **Stage 1 (Preprocess)**: Raw `{s1.get('raw_verts')}`v/`{s1.get('raw_faces')}`f → UV-welded `{s1.get('verts_after_weld')}`v → Working `{s1.get('working_verts')}`v/`{s1.get('working_faces')}`f (`scale={s1.get('scale_factor', 1.0):.4f}`, `{s1.get('scale_reason')}`)",
         f"- **Stage 2 (Alignment)**: Tilt corrected `{s2.get('level_tilt_corrected_deg', 0):.2f}°`, yaw `{s2.get('detected_yaw_deg', 0):.2f}°`, ground verts snapped `{s2.get('ground_vertices_snapped', 0)}`",
-        f"- **Stage 4 (Primitives & GlobFit)**: Analytical area `{s4.get('analytical_area_pct', 0):.1f}%`, counts `{s4.get('counts')}`, GlobFit `{s4.get('globfit')}`{parts_str}",
+        f"- **Stage 4 (Primitives & GlobFit)**: Analytical area `{s4.get('analytical_area_pct', 0):.1f}%`, counts `{s4.get('counts')}`, GlobFit proposals `{s4.get('globfit')}`, surface checks `{s4.get('surface_guard')}`{parts_str}",
         f"- **Stage 5 (DFM Audit)**: Wall min/p05/med = `{dfm.get('wall_min_mm', 0):.2f}/{dfm.get('wall_p05_mm', 0):.2f}/{dfm.get('wall_median_mm', 0):.2f} mm`, thin `<min_wall` = `{dfm.get('thin_wall_pct', 0):.1f}%`, overhang = `{dfm.get('overhang_area_pct', 0):.1f}%`, standing stable = `{dfm.get('standing_stable')}` (margin `{dfm.get('stability_margin_mm', 0):.2f} mm`)",
     ])
 

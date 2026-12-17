@@ -6,6 +6,19 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## Unreleased · v1.2 | 开发中
+
+- Added AI-assisted part planning, local mechanism and assembly checks, and offline tests for mesh repair, periodic STEP surfaces and feature-preserving fairing. The test inputs are generated locally from frozen definitions.
+- 新增按用途规划分件、机构及装配核验、网格修复、整圈曲面 STEP 导出与凸纹和孔槽保护。三组解析试验可在无原始 GLB 的环境下复跑。
+
+- Added batch `split`, class-independent assembly proposals, optional target counts and per-part factory analysis. Existing nodes and closed solids take precedence over inferred seams. Split reports record the basis for each cut and the preprocessing applied.
+- 新增跨类别批量分件、按目标件数补切和逐件工厂分析。保留原生节点及独立实体，扣除交叠材料，输出切面依据与预处理记录。自动切面仍需核对产品功能。
+
+- Added 15 product-specific BOM recipes for `assemble` and `factory-dfm`. Added volume checks before joints, enclosed cavity handling, STL read-back, printer-specific cuts and separate analysis for purchased parts and enclosure groups.
+- Added `python -m benchmarks.production_split_suite` to audit both tracks against 16 local Track A manufacturing meshes. The fixtures are excluded from Git. Failed checks and incomplete shard merges return a nonzero exit status.
+- 新增 15 类产品拆件规则，区分生产分件与热床补切，检查接头生成前的体积守恒、封闭内腔和 STL 回读结果。外购件、独立零件及外壳组分别处理。
+- 双轨基准复用本机 16 款 Track A 制造网格。输入文件未随仓库分发。检查失败或分批合并缺件时返回非零退出码。
+
 ## v1.1.0 (2026-12-17) — Wave-2 Ultra-Dense 5M-Face Tripo 3.5 Stress Hardening Across CAD, DFA & DFM
 
 ### English

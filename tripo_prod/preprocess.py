@@ -87,19 +87,66 @@ def _load_single_mesh(path: Path) -> trimesh.Trimesh:
     return combined.copy()
 
 
-def _prune_small_components(mesh: trimesh.Trimesh, min_ratio: float = 0.005) -> Tuple[trimesh.Trimesh, int]:
-    """Remove tiny disconnected debris components smaller than min_ratio of largest."""
+def _prune_small_components(
+    mesh: trimesh.Trimesh, min_ratio: float = 0.005, *, preserve_solids: bool = False,
+    before_decimation: Optional[trimesh.Trimesh] = None,
+) -> Tuple[trimesh.Trimesh, int]:
+    """Use physical size for closed solids and the face-count filter for open debris."""
     parts = mesh.split(only_watertight=False)
     if len(parts) <= 1:
         return mesh, 0
     sizes = np.array([len(p.faces) for p in parts], dtype=np.int64)
     max_sz = int(np.max(sizes))
     thresh = max(16, int(max_sz * min_ratio))
-    kept = [p for p, s in zip(parts, sizes) if s >= thresh]
+    # A 12-triangle chassis can dwarf a tessellated speck. Compare spans in
+    # input units, before scale calibration, and retain inward cavity shells.
+    spans = [float(max(p.extents)) for p in parts]
+    dust_span = 0.025 * max(spans)
+    bodies = np.array([p.bounds for p, span in zip(parts, spans) if span >= dust_span])
+    kept = []
+    for p, s, span in zip(parts, sizes, spans):
+        if p.is_watertight and p.is_winding_consistent:
+            if span < dust_span and p.volume > 0:
+                # Small fittings within their own span of a body are not dust.
+                gap = np.maximum(bodies[:, 0] - p.bounds[1], p.bounds[0] - bodies[:, 1])
+                if not np.any(np.all(gap <= span, axis=1)):
+                    continue
+            kept.append(p)
+        elif s >= thresh:
+            kept.append(p)
     if not kept:
         kept = [parts[int(np.argmax(sizes))]]
+    # Simplification can pinch off tiny tetrahedra of either winding. Only
+    # discard them when the welded source had a single connected surface.
+    if before_decimation is not None and len(kept) > 1:
+        survivors = [p for p in kept if len(p.faces) != 4 or max(p.extents) >= .002 * max(spans)]
+        if survivors and len(survivors) < len(kept) and before_decimation.body_count == 1:
+            kept = survivors
     removed = len(parts) - len(kept)
     out = kept[0] if len(kept) == 1 else trimesh.util.concatenate(kept)
+    # A single STL can encode intersecting shells. Adopt their union only
+    # for positive overlap, never for adjacent solids or inward void shells.
+    if not preserve_solids and len(kept) > 1 and all(p.is_volume for p in kept):
+        man = to_manifold(out)
+        if man is not None:
+            solids = sorted(man.decompose(), key=lambda s: -s.volume())
+            union = solids[0]
+            retained = [union]
+            for solid in solids[1:]:
+                # An embedded sliver can be far below the overall relative
+                # volume tolerance. Require an empty solid difference, since
+                # a bounding box alone cannot distinguish a recessed fitting.
+                if solid.volume() < man.volume() * 1e-7:
+                    excess = solid - union
+                    if excess.status() == m3d.Error.NoError and excess.is_empty():
+                        removed += 1
+                        continue
+                retained.append(solid)
+                union = union + solid
+            if union.status() == m3d.Error.NoError and 0 < union.volume() < man.volume() * (1 - 1e-7):
+                out = from_manifold(union)
+            elif len(retained) < len(solids):
+                out = from_manifold(m3d.Manifold.compose(retained))
     return out, removed
 
 
@@ -280,6 +327,8 @@ def _clean_single_part_manifold(
     mesh: trimesh.Trimesh,
     target_faces: int = 0,
     voxel_res: int = 128,
+    *,
+    preserve_solids: bool = False,
 ) -> Tuple[trimesh.Trimesh, int, bool]:
     """Weld, prune debris, and repair a mesh into a positive-volume watertight manifold."""
     mesh.merge_vertices(merge_tex=True, merge_norm=True)
@@ -288,21 +337,12 @@ def _clean_single_part_manifold(
     mesh.remove_unreferenced_vertices()
 
     early_decimated = False
-    debris_removed = 0
+    before_decimation = mesh
     if target_faces > 0 and len(mesh.faces) > max(int(target_faces * 1.4), 700_000):
         man_early = to_manifold(mesh)
         if man_early is not None:
-            comps = [c for c in man_early.decompose() if c.num_tri() > 0]
-            if len(comps) > 1:
-                max_tri = max(c.num_tri() for c in comps)
-                thresh = max(16, int(max_tri * 0.005))
-                kept = [c for c in comps if c.num_tri() >= thresh]
-                if not kept:
-                    kept = [max(comps, key=lambda c: c.num_tri())]
-                debris_removed = len(comps) - len(kept)
-                man_early = kept[0]
-                for kc in kept[1:]:
-                    man_early = man_early + kc
+            # Simplify the signed mesh intact. Unioning decomposed shells
+            # here would fill cavities before the shared cleanup below.
             if man_early.volume() < 0:
                 mesh.invert()
                 man_early = to_manifold(mesh) or man_early
@@ -325,9 +365,9 @@ def _clean_single_part_manifold(
             mesh.remove_unreferenced_vertices()
             early_decimated = True
 
-    if debris_removed == 0:
-        mesh, debris_removed = _prune_small_components(mesh, min_ratio=0.005)
-        mesh.remove_unreferenced_vertices()
+    mesh, debris_removed = _prune_small_components(
+        mesh, preserve_solids=preserve_solids, before_decimation=before_decimation if early_decimated else None)
+    mesh.remove_unreferenced_vertices()
 
     if not (mesh.is_watertight and mesh.is_winding_consistent):
         trimesh.repair.fix_winding(mesh)
@@ -372,6 +412,8 @@ def load_and_preprocess(
     input_path: str | Path,
     config: OptimizationConfig,
     preloaded_scene: Optional[Tuple[List[NativeScenePart], trimesh.Trimesh, TripoSourceInfo]] = None,
+    *,
+    preserve_solids: bool = False,
 ) -> Tuple[trimesh.Trimesh, Dict[str, Any]]:
     """Load, orient Z-up, weld UV seams, clean debris, ensure manifold, scale to mm, and decimate."""
     path = Path(input_path)
@@ -401,7 +443,7 @@ def load_and_preprocess(
     union_done = False
 
     # 2-5A. Multi-part C++ boolean union path (prevents self-intersecting parts from triggering blurry voxel fallback)
-    if source_info.is_native_multipart and len(sig_parts) >= 2:
+    if not preserve_solids and source_info.is_native_multipart and len(sig_parts) >= 2:
         total_mp_faces = max(sum(int(len(sp.mesh.faces)) for sp in sig_parts), 1)
         eff_mp, _ = _resolve_working_face_budget(config, total_mp_faces)
         early_mp = (
@@ -454,7 +496,7 @@ def load_and_preprocess(
 
         # 3-5. Clean debris, hole-fill, and enforce positive-volume manifold
         mesh, debris_removed, used_voxel_fallback = _clean_single_part_manifold(
-            mesh, target_faces=early_target, voxel_res=160
+            mesh, target_faces=early_target, voxel_res=160, preserve_solids=preserve_solids
         )
 
     # 6. Physical scaling to millimeters
@@ -529,6 +571,8 @@ def load_and_preprocess_parts(
     input_path: str | Path,
     config: OptimizationConfig,
     preloaded_scene: Optional[Tuple[List[NativeScenePart], trimesh.Trimesh, TripoSourceInfo]] = None,
+    *,
+    preserve_solids: bool = False,
 ) -> Tuple[List[Tuple[str, trimesh.Trimesh]], trimesh.Trimesh, Dict[str, Any]]:
     """Preprocess each significant native scene part in lockstep coordinates and return parts + union."""
     path = Path(input_path)
@@ -559,13 +603,19 @@ def load_and_preprocess_parts(
     effective_total, auto_capped = _resolve_working_face_budget(config, total_raw_faces)
 
     cleaned_parts: List[Tuple[str, trimesh.Trimesh]] = []
+    debris_removed = 0
+    used_voxel_fallback = False
     for name, pm in rot_parts:
         if abs(scale_factor - 1.0) > 1e-7:
             pm.apply_scale(scale_factor)
         part_budget = 0
         if effective_total > 0 and total_raw_faces > int(effective_total * 1.15):
             part_budget = max(400, int(round(effective_total * len(pm.faces) / total_raw_faces)))
-        pm_clean, _, _ = _clean_single_part_manifold(pm, target_faces=part_budget, voxel_res=96)
+        pm_clean, removed, voxel = _clean_single_part_manifold(
+            pm, target_faces=part_budget, voxel_res=96, preserve_solids=preserve_solids
+        )
+        debris_removed += removed
+        used_voxel_fallback |= voxel
         if part_budget > 0 and len(pm_clean.faces) > int(part_budget * 1.25):
             man_p = to_manifold(pm_clean)
             if man_p is not None:
@@ -594,6 +644,8 @@ def load_and_preprocess_parts(
         "auto_capped_h35_faces": auto_capped,
         "raw_faces": total_raw_faces,
         "working_faces": int(len(union_mesh.faces)),
+        "debris_components_removed": debris_removed,
+        "used_voxel_fallback": used_voxel_fallback,
         "native_part_names": [n for n, _ in cleaned_parts],
         "raw_to_work_matrix": T_raw_to_work.tolist(),
         "tripo_source": source_info.to_dict(),

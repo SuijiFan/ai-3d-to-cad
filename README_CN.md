@@ -4,6 +4,10 @@
 
 [English](README.md) | **简体中文**
 
+[试验功能 · 由 AI 按用途设计分件，再用本地几何工具验收](docs/AI_DESIGN.md)
+
+[Tripo 原始网格表面修复、参数化重建与实测边界](docs/SURFACE_REPAIR.md)
+
 [![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue.svg)](pyproject.toml)
@@ -176,6 +180,33 @@ ai-3d-to-cad benchmark --suite organic
 ai-3d-to-cad benchmark --suite real-stress --input-dir path/to/tripo_inputs
 ```
 
+### 按产品结构拆件（v1.2 开发版）
+
+未知类别可直接批量分件。每个模型独立输出原位毫米 STL、彩色 `assembled.glb` 和 `split.json`，不添加接头。批次结果见 `batch_report.json`。已存在的子目录保留，新结果使用序号后缀。
+
+```bash
+ai-3d-to-cad split case.stl tool.glb lamp.obj -o out/parts
+ai-3d-to-cad split case.stl -o out/pair --input-units mm --target-parts 2
+ai-3d-to-cad assemble tool.glb -o out/assembly --target-parts 3 --no-slice
+ai-3d-to-cad factory-dfm tool.glb -o out/review --product-type auto
+```
+
+- 自动模式优先保留原生节点和分离实体。原生件重叠时，按输入顺序保留共有材料。无节点的实体按体积从大到小处理。单体沿主轴、主要平面法向和坐标轴扫描凹槽、收颈和台阶。证据不足时保留整件。
+- 已知件数时，`--target-parts` 会补充兼顾切口面积和体积平衡的几何切面。`--max-parts` 默认 8，仅限制新增分件，已有实体不会为了凑数而合并。目标未达时保留输出，命令以非零状态结束。打印模式还可能因热床尺寸继续分件。
+- 查看 `auto_plan.source` 和 `cuts`。切面方程为 `normal · point = offset_mm`，坐标基于预处理后的毫米网格。`requested` 表示按件数补切。`volume_delta_mm3` 相对于预处理、去重后的实体计算。原始网格缩放、修复和微小碎屑过滤见 `auto_plan.preprocess`。孤立小配件、盲孔和一体成型台阶需要复核。仅靠几何无法保证识别屏幕、受力件或装配功能。
+
+`assemble` 默认自动分件，`--product-type generic` 可使用原几何规划器。`factory-dfm` 默认保留原注塑外壳流程，指定 `auto` 可逐件分析。已有 15 类生产规则仍可显式指定，预处理后按毫米、XY 居中、+Z 朝上处理。用 `assemble --help` 查看类别。
+
+```bash
+ai-3d-to-cad assemble headphones.glb -o out/bom --product-type over_ear_headphones --target-max-dim-mm 195 --no-slice
+ai-3d-to-cad assemble headphones.glb -o out/print --product-type over_ear_headphones --target-max-dim-mm 195 --split-intent print --printer bambu_a1_mini
+ai-3d-to-cad factory-dfm headphones.glb -o out/tooling --product-type over_ear_headphones --target-max-dim-mm 195
+```
+
+- 默认的 `production` 按生产结构拆件，耳机保留整根头梁、两只耳壳和两只耳垫。`print` 会考虑实际摆放方向和热床余量，只对放不下的零件追加切缝。`--no-build-volume-split` 禁止追加切缝。达到 `--max-parts` 后应查看 `all_fit_bed`。实际盘数以切片结果为准。
+- `assembly_bom.json` 中的 `semantic_fallback` 和 `semantic_notes` 说明是否回退及原因。`split_volume_delta_mm3` 记录拆件总体积与输入网格的差值，在添加接头和留隙之前计算。STL 另做坐标舍入和顶点合并后的回读检查。STEP 实体允许使用简化曲面。
+- `factory_dfm_report.json` 分列外壳组、单件和外购耳垫。各外壳组分别检查碰撞，材料建议和拔模估算仍需工程复核。检查值为 `null` 表示该项未执行。
+
 ### Python API 调用示例
 
 ```python
@@ -294,9 +325,12 @@ python -u tests/test_high_complexity_v07.py
 python -u tests/test_organic_v08.py
 python -u tests/test_real_stress_v09.py
 python -u tests/test_real_stress_v11.py
+python -m tests.test_product_split_v12
+python -m tests.test_product_print_intent
+python -m tests.test_product_dfm_flags
 ```
 
-覆盖 **73/73 全部通过的单元测试**（`7 + 14 + 9 + 6 + 9 + 6 + 6 + 11 + 5`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与空气隙桥接销、局部衣领与 U 形头梁顶拱/小壳水平中缝/全局 3D 有机马鞍与风镜拱曲面拆分（`--seam-mode auto`）、360° 原生赤道槽直劈与中空器皿同心子母止口、`X=0` 闭环蚌壳拆分（16/16 零死锁）、`p99.8` 局部按键/扩香孔尾部非对称守护与薄板 `-Y` 正面朝向优选、非旋转体 `SURFACE_OF_REVOLUTION` 拒绝、微斜圆环底座稳定校准与 `<2800` 面 1:1 拓扑闭合解析 STEP、平底坐立器皿 `+Z` / 扁平机身 `±Y` 蚌壳开模与预掏空开放腔单壁 DFM 标准化、腐蚀分模多边形内螺柱防外漏与三层正交双向 `polylabel` 零穿透电子堆叠、闭环 4 件 DBG 防死锁装配排序、`Genus >= 1` 内孔止口与强倒扣雕塑 A 面保留（`organic_slider_mold_a_surface_preserved`）、`prune_trapped_internal_cavities` 封闭死腔封印、C++ VTK 模板实体体素化（`vtk_voxelize_solid`）、多立柱/多孤岛 DFM 完整保留与 `<3k` 面无条件 VTK STEP 代理直通、局部 Z 刀防砍伤悬臂灯罩、降跨度拆床与延迟构树碰撞检测、宏观亏格过滤与高大工具侧躺摆盘、中轴半径变壁与单连通 Gyroid TPMS 晶格、2K TPE/TPU/TPV 双色软胶包胶（两侧控制台翼垫与盲孔锚柱）、`2a-cyl` 圆柱孔子面恢复、Catmull-Clark $G^2/G^1$ SubD Bezier STEP 连续性审计与 NNI 防恶化去噪、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色重烘焙、`.3mf` 四视图 `preview`、超密网格 `25k`/`40k` 代理加速、`T_full` 摆盘与细颈防断裂倾斜、`@BBL A1M` 切片与硬件相容性拦截、薄壁盲孔护栏、PCB 正交轴保真、非 Z 轴开模 `PackagingSpec` 同步旋转及外引不重叠 `"WALL t="` 工程下标。
+v1.1.0 基线包含 **73 项离线测试**（`7 + 14 + 9 + 6 + 9 + 6 + 6 + 11 + 5`）：Tripo v3 CLI 规则守卫与密钥脱敏、`tripo-task.json` SHA-256 指纹匹配与 7 天过期校验、`auto_size` 米→毫米缩放、多部件 GLB 精确 C++ 布尔并集与空气隙桥接销、局部衣领与 U 形头梁顶拱/小壳水平中缝/全局 3D 有机马鞍与风镜拱曲面拆分（`--seam-mode auto`）、360° 原生赤道槽直劈与中空器皿同心子母止口、`X=0` 闭环蚌壳拆分（16/16 零死锁）、`p99.8` 局部按键/扩香孔尾部非对称守护与薄板 `-Y` 正面朝向优选、非旋转体 `SURFACE_OF_REVOLUTION` 拒绝、微斜圆环底座稳定校准与 `<2800` 面 1:1 拓扑闭合解析 STEP、平底坐立器皿 `+Z` / 扁平机身 `±Y` 蚌壳开模与预掏空开放腔单壁 DFM 标准化、腐蚀分模多边形内螺柱防外漏与三层正交双向 `polylabel` 零穿透电子堆叠、闭环 4 件 DBG 防死锁装配排序、`Genus >= 1` 内孔止口与强倒扣雕塑 A 面保留（`organic_slider_mold_a_surface_preserved`）、`prune_trapped_internal_cavities` 封闭死腔封印、C++ VTK 模板实体体素化（`vtk_voxelize_solid`）、多立柱/多孤岛 DFM 完整保留与 `<3k` 面无条件 VTK STEP 代理直通、局部 Z 刀防砍伤悬臂灯罩、降跨度拆床与延迟构树碰撞检测、宏观亏格过滤与高大工具侧躺摆盘、中轴半径变壁与单连通 Gyroid TPMS 晶格、2K TPE/TPU/TPV 双色软胶包胶（两侧控制台翼垫与盲孔锚柱）、`2a-cyl` 圆柱孔子面恢复、Catmull-Clark $G^2/G^1$ SubD Bezier STEP 连续性审计与 NNI 防恶化去噪、Blender 5.3 四通道 PBR 与 `COLOR_0` 顶点色重烘焙、`.3mf` 四视图 `preview`、超密网格 `25k`/`40k` 代理加速、`T_full` 摆盘与细颈防断裂倾斜、`@BBL A1M` 切片与硬件相容性拦截、薄壁盲孔护栏、PCB 正交轴保真、非 Z 轴开模 `PackagingSpec` 同步旋转及外引不重叠 `"WALL t="` 工程下标。
 
 ---
 

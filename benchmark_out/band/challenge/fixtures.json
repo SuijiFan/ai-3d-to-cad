@@ -1,0 +1,15 @@
+{
+  "limits": {
+    "max_move_mm": 0.35,
+    "min_drop": 0.6,
+    "clean_peak_mm": 0.05,
+    "noisy_peak_mm": 0.16,
+    "c2_tol_mm": 1e-06
+  },
+  "script_sha256": "3ae2385752836ee1fe16f80614db90b98544524b4acefa6364f5178263129dca",
+  "input_sha256_nm": {
+    "clean": "df184f74a2ce66051dbeb44019dcb7eaca92c1a610af83b738557af6d09be88b",
+    "noisy": "8abd1d947ca266d38e14ebf46e560f5efd55b599fdf27927dcfe6d20c7ee7d93",
+    "groove": "c3a5aa64915490dd5f97111188da3996bdd54e754202722e4c51655788b5cc3e"
+  }
+}

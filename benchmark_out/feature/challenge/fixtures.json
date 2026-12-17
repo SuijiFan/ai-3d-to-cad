@@ -1,0 +1,16 @@
+{
+  "limits": {
+    "max_move_mm": 0.35,
+    "min_core_recall": 1.0,
+    "min_available": 0.8,
+    "min_blank_available": 0.95,
+    "min_rms_drop": 0.5
+  },
+  "input_sha256_nm": {
+    "blank": "42134ab0ef3e2b5a560c3bdb7179c3fe429a28f4d10a2f43554e9434e9f72ffa",
+    "ridge": "073238212ae42f05abff7936ed5132a90e2d18db5d8657f96442cd19159d40a4",
+    "fork": "20ed5efbd71a6a72d7124e7fe3fa8a28f09ecc54f686205e90fb65af2e111609",
+    "hole": "4c5fa585eb891a64b19ef9a17ccdc01834734a39a4cbdeaa042efde8e6e93c5c"
+  },
+  "script_sha256": "428bffae8a882ecc92d59534a45cb9bb74a4b5b1aee8700c9255d65825e402e1"
+}

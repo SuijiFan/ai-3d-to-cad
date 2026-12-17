@@ -509,6 +509,8 @@ def generate_engineering_drawing(
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
     sheet = _SheetCollector()
     third_angle = projection_angle.strip().lower().startswith("third")
+    single_part = (dfm_summary or {}).get("parting_mode") == "single_part_mold_analysis"
+    reference_only = (dfm_summary or {}).get("reference_only", False)
 
     # 1. Sheet frame (A3 Landscape: 420 x 297 mm)
     sheet.add_rect("BORDER", 0.0, 0.0, 420.0, 297.0)
@@ -715,7 +717,8 @@ def generate_engineering_drawing(
         u_dir=np.array([1.0, 0.0, 0.0]),
         v_dir=np.array([0.0, 0.0, 1.0]),
     )
-    sheet.add_text("GDT_NOTES", 216.0, 280.5, "SECTION A-A (SOLID WALL & RIBS)", size_mm=2.9, bold=True)
+    section_title = "SECTION A-A" if single_part else "SECTION A-A (SOLID WALL & RIBS)"
+    sheet.add_text("GDT_NOTES", 216.0, 280.5, section_title, size_mm=2.9, bold=True)
     if sec_polys:
         all_sb = np.vstack([np.array([[p.bounds[0], p.bounds[1]], [p.bounds[2], p.bounds[3]]]) for p in sec_polys])
         sumin, svmin = np.min(all_sb, axis=0)
@@ -743,7 +746,7 @@ def generate_engineering_drawing(
         sheet.add_dim_h(sx0_v, sx1_v, sy0_v, sy0_v - 7.5, f"SEC W={(sumax - sumin):.2f} ±0.15", text_above=False)
 
         # True local wall thickness leader pointed directly at wall span
-        w_probe = _find_wall_probe_segment(sec_polys, wall_mm=wall_mm)
+        w_probe = None if reference_only else _find_wall_probe_segment(sec_polys, wall_mm=wall_mm)
         if w_probe is not None:
             wu0, wu1, wv = w_probe
             xw0 = 216.0 + (wu0 - suc) * scale
@@ -758,11 +761,12 @@ def generate_engineering_drawing(
             sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 1.6, yw + 0.5)
             sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 1.6, yw - 0.5)
             sheet.add_text("DIMENSIONS", x_lead_r + 1.0, yw + 0.8, f"WALL t={wall_mm:.2f} ±0.10", size_mm=2.2, ha="left", va="bottom", bold=True)
-        else:
+        elif not reference_only:
             sheet.add_text("DIMENSIONS", 216.0, sy0_v - 13.0, f"NOMINAL WALL t={wall_mm:.2f} ±0.10 mm", size_mm=2.3, bold=True)
 
-        sheet.add_text("GDT_NOTES", 216.0, sy1_v + 5.5, f"RIB <= {material.max_rib_wall_ratio * wall_mm:.2f} mm | DRAFT >= {material.min_draft_deg:.1f} deg", size_mm=2.2, bold=True)
-    else:
+        if not reference_only:
+            sheet.add_text("GDT_NOTES", 216.0, sy1_v + 5.5, f"RIB <= {material.max_rib_wall_ratio * wall_mm:.2f} mm | DRAFT >= {material.min_draft_deg:.1f} deg", size_mm=2.2, bold=True)
+    elif not reference_only:
         sheet.add_text("GDT_NOTES", 216.0, 213.0, f"WALL t={wall_mm:.2f} ±0.10 mm", size_mm=2.8, bold=True)
 
     # 5. Isometric View at (348, 213)
@@ -775,21 +779,31 @@ def generate_engineering_drawing(
     tx_tbl, ty_tbl, tw_tbl, th_tbl = 156.0, 86.0, 248.0, 65.0
     sheet.add_rect("TITLEBLOCK", tx_tbl, ty_tbl, tw_tbl, th_tbl)
     sheet.add_line("TITLEBLOCK", tx_tbl, ty_tbl + th_tbl - 8.0, tx_tbl + tw_tbl, ty_tbl + th_tbl - 8.0)
-    sheet.add_text("TITLEBLOCK", tx_tbl + 4.0, ty_tbl + th_tbl - 4.0, "CRITICAL-TO-QUALITY (CTQ) / GD&T & MOLD DFM SPECIFICATION", size_mm=2.5, ha="left", bold=True)
+    heading = "GEOMETRY AND DRAFT / REFERENCE ONLY" if reference_only else "CRITICAL-TO-QUALITY (CTQ) / GD&T & MOLD DFM SPECIFICATION"
+    sheet.add_text("TITLEBLOCK", tx_tbl + 4.0, ty_tbl + th_tbl - 4.0, heading, size_mm=2.5, ha="left", bold=True)
 
+    # Single parts stay in product coordinates. Housing views use the aligned mold frame.
+    axis = "XYZ"[np.argmax(np.abs(draft_audit.pull_axis))] if single_part and draft_audit is not None else "Z"
+    pull = f"+{axis} / -{axis}"
     tonnage = (dfm_summary or {}).get("clamping_tonnage_t")
     clamp_txt = f" | CLAMP >= {tonnage:.1f} TON" if tonnage is not None else ""
+    envelope = f"1. ENVELOPE: {ext_x:.2f} x {ext_y:.2f} x {ext_z:.2f} mm"
     specs_lines = [
-        f"1. ENVELOPE: {ext_x:.2f} x {ext_y:.2f} x {ext_z:.2f} mm (ISO 2768-mK) | SHRINKAGE COMP: {material.shrinkage_pct:.2f}%",
+        envelope,
+        f"2. ANALYSIS AXIS: {pull}",
+        f"3. DRAFT REFERENCE: {material.min_draft_deg:.1f} deg",
+        "4. MATERIAL AND PROCESS: SEE PRODUCTION BOM",
+    ] if reference_only else [
+        f"{envelope} (ISO 2768-mK) | SHRINKAGE COMP: {material.shrinkage_pct:.2f}%",
         f"2. NOMINAL WALL THICKNESS: {wall_mm:.2f} ±0.10 mm | MAX RIB THICKNESS: <= {material.max_rib_wall_ratio * wall_mm:.2f} mm (<= 60% WALL)",
-        f"3. MOLD PULL AXIS: +Z / -Z | MIN DRAFT: >= {material.min_draft_deg:.1f} deg (TEXTURED >= {material.textured_draft_deg:.1f} deg){clamp_txt}",
+        f"3. MOLD PULL AXIS: {pull} | MIN DRAFT: >= {material.min_draft_deg:.1f} deg (TEXTURED >= {material.textured_draft_deg:.1f} deg){clamp_txt}",
         f"4. SURFACE FINISH: {material.default_surface_finish} (A-SURFACE COSMETIC) | SPI C-2 (B-SIDE INTERNAL)",
     ]
     if draft_audit is not None:
         specs_lines.append(
             f"5. DRAFT AUDIT: OK_CAV={draft_audit.cavity_ok_pct:.1f}% OK_CORE={draft_audit.core_ok_pct:.1f}% ZERO={draft_audit.zero_draft_pct:.1f}% UNDERCUT={draft_audit.undercut_pct:.1f}% ({len(draft_audit.sliders)} SLIDERS)"
         )
-    if dfm_summary:
+    if dfm_summary and not single_part:
         p_mode = dfm_summary.get("parting_mode", "silhouette")
         rev = dfm_summary.get("reveal_style", "v_groove")
         lip_ok = dfm_summary.get("lip_groove_applied")
@@ -802,14 +816,15 @@ def generate_engineering_drawing(
         sheet.add_text("GDT_NOTES", tx_tbl + 4.0, ty_tbl + th_tbl - 13.5 - idx_l * 8.2, txt_l, size_mm=2.15, ha="left")
 
     # 7. Enlarged Detail B (5:1) Lip-and-Groove & Reveal Mating Section [156, 14] -> [238, 78]
-    _draw_detail_b_lip_groove(
-        sheet,
-        wall_mm=wall_mm,
-        lip_height_mm=float((dfm_summary or {}).get("lip_height_mm", 1.2)),
-        xy_clr_mm=float((dfm_summary or {}).get("lip_xy_clearance_mm", 0.15)),
-        z_clr_mm=float((dfm_summary or {}).get("lip_z_clearance_mm", 0.25)),
-        reveal_style=str((dfm_summary or {}).get("reveal_style", "v_groove")),
-    )
+    if not single_part:
+        _draw_detail_b_lip_groove(
+            sheet,
+            wall_mm=wall_mm,
+            lip_height_mm=float((dfm_summary or {}).get("lip_height_mm", 1.2)),
+            xy_clr_mm=float((dfm_summary or {}).get("lip_xy_clearance_mm", 0.15)),
+            z_clr_mm=float((dfm_summary or {}).get("lip_z_clearance_mm", 0.25)),
+            reveal_style=str((dfm_summary or {}).get("reveal_style", "v_groove")),
+        )
 
     # 8. ISO 7200 Title Block [245, 14] -> [404, 78]
     tbx, tby, tbw, tbh = 245.0, 14.0, 159.0, 64.0
@@ -819,8 +834,10 @@ def generate_engineering_drawing(
     sheet.add_line("TITLEBLOCK", tbx + 85.0, tby, tbx + 85.0, tby + 42.0)
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 56.0, f"PART: {part_name}", size_mm=3.1, ha="left", bold=True)
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 48.0, f"DWG NO: {part_number}", size_mm=2.7, ha="left", bold=True)
-    sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 34.0, f"MATL: {material.name} ({material.density_g_cm3:.2f} g/cm3)", size_mm=2.25, ha="left")
-    sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 26.0, f"FINISH: {material.default_surface_finish}", size_mm=2.15, ha="left")
+    mat_label = "SEE BOM" if reference_only else f"{material.name} ({material.density_g_cm3:.2f} g/cm3)"
+    finish = "UNSPECIFIED" if reference_only else material.default_surface_finish
+    sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 34.0, f"MATL: {mat_label}", size_mm=2.25, ha="left")
+    sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 26.0, f"FINISH: {finish}", size_mm=2.15, ha="left")
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 34.0, f"SCALE: {scale_str}", size_mm=2.35, ha="left", bold=True)
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 26.0, "UNITS: MILLIMETERS", size_mm=2.15, ha="left")
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 13.5, f"GEN TOL: {material.general_tolerance_std}", size_mm=2.1, ha="left")

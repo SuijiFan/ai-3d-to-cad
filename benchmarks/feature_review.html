@@ -1,0 +1,103 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tripo · 自动特征保护复核</title><style>
+*{box-sizing:border-box}body{margin:auto;max-width:1520px;padding:25px 4vw 36px;color:#192f34;background:#f5f6f3;font:14px/1.65 "Segoe UI","Microsoft Yahei",sans-serif;font-variant-numeric:tabular-nums}header,nav,.row,.buttons,.tag,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,footer,.row{justify-content:space-between}header{padding-bottom:20px;border-bottom:1px solid #cad3ce}header b{font:700 16px Arial;letter-spacing:1px}header b:before{content:'◫';color:#168077;margin-right:9px;font-size:22px}.muted,small,footer{color:#577073;font-size:12px}h1{font-size:clamp(24px,2.7vw,38px);margin:22px 0 20px;line-height:1.35;letter-spacing:-.5px}button,a{font:inherit;color:#244044;cursor:pointer;border:1px solid #cfdbd8;border-radius:8px;background:transparent;padding:8px 15px;text-decoration:none;line-height:1.42}button{font-weight:500}button:hover,a:hover{background:#e2edeb}button.on,a.main{color:white;border-color:#123f40;background:#123f40}.main:hover{background:#105957}.layout{display:grid;grid-template-columns:1.3fr 1fr;align-items:stretch;background:#fff;border:1px solid #dbe1dd;border-radius:15px;overflow:hidden}.view{position:relative;min-height:520px;background:radial-gradient(ellipse at 50% 45%,#fbfcfa,#e8edeb 78%);overflow:hidden}.view:before{position:absolute;content:'';inset:0;opacity:.24;background-image:radial-gradient(#92a6a6 .7px,transparent .7px);background-size:18px 18px}.view:after{content:'';position:absolute;width:75%;height:16%;left:12%;bottom:9%;background:radial-gradient(ellipse,#233d464a,transparent 69%);pointer-events:none}canvas{width:100%;height:100%;position:absolute;z-index:1;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}.tag,.overlay{position:absolute;inset:auto 22px 17px;z-index:2}.overlay{top:20px;bottom:auto}.overlay button,.tag button{font-size:12px;background:#ffffffab;padding:7px 12px}.overlay .on{background:#173c40}#legend{font-size:12px;color:#415758}.dot{display:inline-block;border-radius:2px;width:10px;height:10px;background:#1b8982;margin-right:6px}.dot.grey{background:#b1bdbc;margin-left:12px}.dot.gold{background:#ffa941;margin-left:12px}aside{padding:26px 30px}#tabs{margin-bottom:12px}#tabs button{padding:5px 10px;font-size:13px}h2{font-size:19px;margin:0 0 2px}#percent{font:500 39px/1.2 'Segoe UI',Arial;color:#09776e}.chart{display:flex;gap:10px;align-items:center;margin:11px 0}.chart img{min-width:0;width:100%;height:57px;display:block;border-radius:4px}.chart span{width:48px;color:#38565a;font-size:12px;flex-shrink:0}.chart .label{flex:0 0 43px;text-align:right;font:600 14px 'Segoe UI';color:#1b474a}.heat{display:inline-block;vertical-align:middle;width:110px;height:7px;background:linear-gradient(90deg,#125188,#53aabc,#f6f5ed,#ec8450,#b03528);border-radius:8px;margin:0 7px}.stats{margin:17px 0 12px;border-top:1px solid #e1e7e5}.stats div{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #e1e7e5}.stats b{font-weight:600}#note{font-size:13px;min-height:45px;margin:13px 0 17px}a{font-size:13px}.buttons{gap:7px}footer{margin-top:16px}footer a{border:0;padding:0;text-decoration:underline}details{margin-top:16px;padding:14px 0;border-top:1px solid #cedad6;color:#52676a}summary{cursor:pointer;font-weight:600}#failure{margin:110px 26px;position:absolute;z-index:1;color:#485d60}
+@media(max-width:1030px){.layout{grid-template-columns:1.1fr 1fr}aside{padding:20px}.view{min-height:460px}header{gap:18px}header button{font-size:13px;padding:7px 10px}.row h1{margin-bottom:14px}}@media(max-width:850px){body{padding:15px}.layout{grid-template-columns:1fr}.view{min-height:clamp(350px,82vw,520px)}.overlay,.tag{left:12px;right:12px}.overlay{top:12px}.tag{bottom:12px}nav{gap:6px}header button{font-size:12px;padding:8px}header{padding-bottom:12px;gap:12px}#legend{margin-bottom:12px}.buttons a{padding:8px}aside{padding:18px 15px}#percent{font-size:32px}h2{font-size:16px}.tag small{font-size:11px}}
+#plots img{height:78px;cursor:crosshair}#plots img:hover{outline:2px solid #13867b}#note{min-height:38px;margin:12px 0}.stats div{padding:5px 0}.stats{margin-top:12px}.heat{background:linear-gradient(90deg,#0e3379,#3489b0,#fafbf9,#9d4071,#6d1739)}.dot.gold{background:#f7ac44;margin-left:0}.dot{margin-left:14px}aside{padding:24px}.dot.grey{background:#adbfc0}#scale{gap:5px}#scale span:last-child{font-size:11px}.tag small{font-weight:500}.view{min-height:490px}@media(max-width:850px){.view{min-height:370px}aside{padding:18px 15px}.chart img{height:58px}#plots img{height:60px}h2{font-size:16px}} </style><header><b>TRIPO　/　SURFACE LAB</b><nav id="models"></nav></header>
+<div class="row"><h1 id="title"></h1><span id="legend"></span></div>
+<section class="layout"><div class="view"><div id="failure" hidden>此浏览器未启用 WebGL 2。可下载 STL，查看旁边的复测数据。</div><canvas id="mesh"></canvas>
+<div class="overlay row"><nav id="modes"></nav><button id="reset" title="恢复初始视角">↺　复位</button></div>
+<div class="tag row"><small id="scope"></small><small>拖动旋转 · 滚轮缩放</small></div></div>
+<aside><div class="row"><div><h2>测区短波起伏降幅</h2><small>导出 STL 复测 · RMS（μm）</small></div><strong id="percent"></strong></div>
+<div id="plots"></div><div class="row muted" id="scale"></div><div class="stats" id="stats"></div>
+<p id="note"></p><div class="buttons" id="links"></div></aside></section>
+<footer><span>选区按原始 GLB 标定。网格预览经过减面，彩色区域为径向展开图的投影。</span><a id="audit">查看本例核验记录 ↗</a></footer>
+<details><summary>如何理解保护区和降幅</summary>
+<p>先选定模型轴向和外壳高度范围，再按每个方向上最先碰到的表面展开。橙色为算法锁定的纹路和凹槽，蓝绿色为远离这些特征的复测区，灰色包括过渡带和其余表面。未标色的区域也可能有轻微调整。整机和校样均提供原分辨率 STL 下载。</p>
+<p>上下两张图沿 +X 方向起算，横向绕一圈，纵向由下往上。点击色图可转向相应方位。蓝色表示局部凹陷，紫色表示凸起，达到色标端点后饱和。原始与修复后在同一位置、同一尺度复测。降幅取复测区的短波残差均方根，包含凸纹和凹槽的整圈数值单独列出。该指标不能预测打印表面粗糙度。</p>
+<p id="detail"></p><p>切片采用 X1 Carbon、0.4 mm 喷嘴、PLA、0.2 mm 层高。本轮没有实物打印、工程公差或安全性能验收。曲面纹路按现有几何保护，用途需设计者复核。</p>
+</details>
+<script>
+const data=DATA_HERE,$=s=>document.getElementById(s),cv=$("mesh"),gl=cv.getContext("webgl2",{alpha:true,antialias:true,preserveDrawingBuffer:true});
+let ix=0,tex,mode=0,yaw,tilt,zoom,ntri,program,buffers=[],geom;
+const vs=`#version 300 es
+layout(location=0)in vec3 p;layout(location=1)in vec3 n;
+uniform vec3 c;uniform float s;uniform vec4 view;uniform vec2 mag;
+out vec3 normal;out vec3 mm;
+vec3 rot(vec3 a){float x=a.x*view.x-a.y*view.y;float y=a.x*view.y+a.y*view.x;return vec3(x,view.z*a.z+view.w*y,view.z*y-view.w*a.z);}
+void main(){normal=rot(n);mm=c+s*p;vec3 v=rot(p);gl_Position=vec4(v.xy*mag,v.z*.25,1.);}`;
+const fs=`#version 300 es
+precision highp float;
+in vec3 normal;in vec3 mm;uniform sampler2D area;uniform int mode;uniform vec4 bounds;out vec4 col;
+void main(){
+vec3 N=normalize(normal);vec3 L=normalize(vec3(-.52,.86,-.67));vec3 V=vec3(0.,0.,-1.);
+float light=max(0.,dot(N,L));float spec=pow(max(0.,dot(N,normalize(L+V))),32.);
+float rim=pow(1.-abs(N.z),3.);
+vec3 base=vec3(.76,.80,.8);
+if(mode==0&&mm.z>=bounds.x&&mm.z<=bounds.y){
+ vec2 uv=vec2(atan(mm.y,mm.x)/6.2831853,(mm.z-bounds.x)/(bounds.y-bounds.x));
+ float code=texture(area,uv).r;
+ base=code>.80?vec3(.99,.64,.205):code>.25?vec3(.105,.55,.52):vec3(.67,.76,.77);
+}
+if(mode==2)base=vec3(.59,.72,.76);
+vec3 rgb=base*(.46+.57*light+.13*N.y+.12*max(0.,N.x))+.27*spec+vec3(.14,.20,.20)*rim;
+col=vec4(rgb,1.);
+}`;
+function init(){
+if(!gl){$("failure").hidden=false;return}
+program=gl.createProgram();
+for(const [type,s] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){let sh=gl.createShader(type);gl.shaderSource(sh,s);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));gl.attachShader(program,sh)}
+gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);gl.enable(gl.DEPTH_TEST);
+tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+}
+function loc(n){return gl.getUniformLocation(program,n)}
+function loadGeom(m){
+ if(!gl||geom===m)return;geom=m;buffers.forEach(b=>gl.deleteBuffer(b));buffers=[];
+ for(let i=0;i<3;i++){let bytes=Uint8Array.from(atob([m.v,m.n,m.i][i]),x=>x.charCodeAt(0)),b=gl.createBuffer(),t=i===2?gl.ELEMENT_ARRAY_BUFFER:gl.ARRAY_BUFFER;buffers.push(b);gl.bindBuffer(t,b);gl.bufferData(t,bytes,gl.STATIC_DRAW);
+ if(i<2){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,i?gl.BYTE:gl.SHORT,true,0,0)}else ntri=bytes.length/4}
+ gl.uniform3fv(loc('c'),m.c);gl.uniform1f(loc('s'),m.s);
+}
+function draw(){
+ if(!gl)return;const model=data[ix],item=model.grid;
+ loadGeom(mode===2?model.proof:model.mesh);
+ let d=Math.min(2,window.devicePixelRatio),w=Math.round(cv.clientWidth*d),h=Math.round(cv.clientHeight*d);
+ if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+ let r=Math.min(.86*w,.75*h)*zoom;
+ gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.uniform2f(loc('mag'),r/w,r/h);gl.uniform4f(loc('view'),Math.cos(yaw),Math.sin(yaw),Math.cos(tilt),Math.sin(tilt));
+ gl.uniform1i(loc('mode'),mode);
+ gl.uniform4fv(loc('bounds'),[...item.z,0,0]);
+ gl.drawElements(gl.TRIANGLES,ntri,gl.UNSIGNED_INT,0);
+}
+function reset(){yaw=ix===0?.20:ix===1?.28:-.66;tilt=mode===2?.50:ix===2?.27:.13;zoom=ix===2?1.10:1;draw()}
+let drag;
+cv.onpointerdown=e=>{drag=[e.clientX,e.clientY,yaw,tilt];cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=e=>{if(!drag)return;yaw=drag[2]+(e.clientX-drag[0])*.009;tilt=Math.max(-1.54,Math.min(1.54,drag[3]+(e.clientY-drag[1])*.008));draw()};
+cv.onpointerup=cv.onpointercancel=()=>drag=null;
+cv.onwheel=e=>{e.preventDefault();zoom=Math.max(.5,Math.min(3,zoom*Math.exp(-e.deltaY*.001)));draw()};
+$("reset").onclick=reset;window.onresize=draw;
+function buttons(id,labels,idx,cb){$(id).replaceChildren(...labels.map((l,i)=>{let b=document.createElement('button');b.textContent=l;b.className=i===idx?'on':'';b.onclick=()=>cb(i);return b}))}
+function update(){
+ const m=data[ix],b=m.band,r=b.review,g=m.grid,a=r.ripple_before_mm*1000,c=r.ripple_after_mm*1000;
+ if(gl)gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,g.size[0],g.size[1],0,gl.RED,gl.UNSIGNED_BYTE,Uint8Array.from(atob(g.tex),x=>x.charCodeAt(0)));
+ buttons('models',data.map(v=>v.label),ix,i=>{ix=i;mode=0;update();reset()});
+ buttons('modes',m.proof?['保护分区','整机','环形校样']:['保护分区','整机'],mode,i=>{mode=i;update();reset()});
+ $('title').textContent=['香薰机 · 弯曲凸纹','不倒翁 · 圆槽与台阶','头盔 · 连续侧壁'][ix];
+ $('legend').innerHTML='<i class="dot gold"></i>自动保护<i class="dot"></i>平滑复测区<i class="dot grey"></i>其他区域';
+ $('scope').textContent=mode===2?'校样 · 带通孔的实体':('整机 STL　'+m.faces.toLocaleString()+' 面');
+ $('percent').textContent=((1-c/a)*100).toFixed(1)+'%';
+ $('plots').innerHTML=g.maps.map((img,i)=>'<div class="chart"><span>'+['原网格','修复后'][i]+'</span><img alt="径向短波残差" title="点击转向此处" src="'+img+'"><span class="label">'+[a,c][i].toFixed(2)+'</span></div>').join('');
+ for(const img of document.querySelectorAll('.chart img')) img.onclick=e=>{const u=e.offsetX/img.clientWidth;yaw=-Math.PI*(.5+2*u);draw()};
+ $('scale').innerHTML='<span>−18<i class="heat"></i>+18 μm</span><span>点击展开图转向对应位置</span>';
+ let rows=[['保护区占展开网格',(b.protected_fraction*100).toFixed(1)+'%'],['复测区占展开网格',(r.measured_fraction*100).toFixed(1)+'%'],['整圈 RMS · 含保留特征',(1000*r.whole_before_mm).toFixed(2)+' → '+(1000*r.whole_after_mm).toFixed(2)+' μm'],['最大顶点位移',b.motion.max_move_mm.toFixed(4)+' mm']];
+ if(m.plate)rows.push(['校样离线切片',m.plate.layers+' 层 · '+m.plate.plate_weight_g.toFixed(1)+' g']);
+ $('stats').innerHTML=rows.map(([l,r])=>'<div><span>'+l+'</span><b>'+r+'</b></div>').join('');
+ $('note').textContent=['121 个凸峰附近的 5,497 面全部保留。复核后追加的浅纹测区有 605 个三角面，坐标也未改变。','独立核对前侧深槽和两道横向台阶，三个测区的三角面顶点坐标均保留。','侧壁用同一算法处理，未做独立凸筋抽查。顶部环纹位于本次修改范围之外。'][ix];
+ $('detail').textContent=['香薰机从 155 mm 标定原件中选取 −68 至 40 mm 的外壁。校样按这两处高度切平封口，保留原件内壁。','不倒翁从 108 mm 标定原件选取 −23 至 31 mm 的整圈。校样单独开设半径 29 mm 的中心通孔，以减少用料。整机没有新增通孔。','头盔标定最大边 225 mm，选取 −20 至 46 mm 的侧壁。此次仅核验网格。'][ix];
+ $('links').innerHTML=[['product.stl','整机 STL'],...(m.proof?[['proof/parts/sample.stl','校样 STL']]:[])].map(([url,label],i)=>'<a download="'+m.key+'_'+url.split('/').pop()+'" class="'+(i?'':'main')+'" href="'+m.key+'/'+url+'">'+label+' ↓</a>').join('');
+ $('audit').href=m.key+'/audit.json';draw()
+}
+init();update();reset();
+</script></html>
