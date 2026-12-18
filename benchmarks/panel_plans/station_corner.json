@@ -1,0 +1,13 @@
+{
+  "source_sha256": "5f81a16f985b42eec6a7ac30bb2382823e5bbc96ebe75853f61509edcd12db3a",
+  "size_mm": 152,
+  "max_move_mm": 0.25,
+  "center_mm": [16, -11, 30.4],
+  "axis": [0, 1, 0],
+  "normal": [0, 0, 1],
+  "angle_deg": 90,
+  "radius_mm": 19.3,
+  "length_mm": 106,
+  "before_mm": 6,
+  "after_mm": 9
+}

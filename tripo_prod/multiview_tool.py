@@ -45,6 +45,19 @@ def _keepout(mesh, boxes):
     return fixed
 
 
+def _pin(faces, local, size, cells, locked, limit, keepout):
+    # A triangle can span a protected ray without a vertex under the mask.
+    pinned = np.zeros(len(faces), bool)
+    pinned[cells[locked & (cells >= 0)]] = True
+    fixed = keepout | (abs(local[:, 2]) > limit)
+    uv = local[:, :2]/size+.5
+    ids = np.flatnonzero(((uv >= 0) & (uv <= 1)).all(axis=1))
+    fixed[ids] |= ndi.map_coordinates(locked.astype(float), (uv[ids]*(np.array(locked.shape)-1)).T,
+                                      order=1, mode="nearest") > 0
+    fixed[faces[pinned]] = True
+    return fixed, pinned
+
+
 def _fit(mesh, center, frame, size, step, budget, keepout):
     local = (mesh.vertices-center) @ frame
     grid = _grid(size, step)
@@ -60,14 +73,7 @@ def _fit(mesh, center, frame, size, step, budget, keepout):
     filled = _fill(raw, missing)
     target, locked = _fair(filled, pitch, budget, missing=missing)
 
-    pinned = np.zeros(len(mesh.faces), bool)
-    pinned[cells[locked & (cells >= 0)]] = True
-    fixed = keepout | (abs(local[:, 2]) > limit)
-    uv = local[:, :2]/size+.5
-    ids = np.flatnonzero(((uv >= 0) & (uv <= 1)).all(axis=1))
-    fixed[ids] |= ndi.map_coordinates(locked.astype(float), (uv[ids]*(np.array(raw.shape)-1)).T,
-                                      order=1, mode="nearest") > 0
-    fixed[mesh.faces[pinned]] = True
+    fixed, pinned = _pin(mesh.faces, local, size, cells, locked, limit, keepout)
     shift, active, motion = _displacements(local, mesh.faces, size, filled, target,
                                            None, None, budget, protected=fixed)
     stats = dict(motion=motion, depth_limit_mm=float(limit), missed_rays=int(np.isnan(raw).sum()),

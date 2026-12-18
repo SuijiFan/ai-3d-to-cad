@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import trimesh
 
-from tripo_prod.panel_rebuild import fit, build
+from tripo_prod.panel_rebuild import fit, build, build_stages
 
 
 def _synthetic(count=3):
@@ -40,6 +40,54 @@ def _synthetic(count=3):
 
 
 class PanelRebuildTest(unittest.TestCase):
+    def test_removable_joint_on_second_size(self):
+        from benchmarks.shop_panel import candidate
+        from tripo_prod.service_joint import add_joint, check_service, lug_stages
+        from tripo_prod.shop_review import compare_stage
+
+        p = candidate(fit(_synthetic()))
+        parts, _, stages = build_stages(p, bonded_lap=True)
+        hardware, joints = add_joint(p, parts, stages)
+        combined = {**parts, **hardware}
+        self.assertEqual(len(combined), 17)
+        self.assertEqual(len(stages["base"][1]), 8)
+        self.assertEqual(len(stages["upper"][1]), 14)
+        stock, cuts = lug_stages(p)
+        replay = compare_stage(stock, cuts.values(), hardware["lug_1"])
+        self.assertEqual(len(replay["removed_mm3"]), 4)
+        report = check_service(p, combined, joints, stages["base"][0])
+        self.assertEqual(len(report["fasteners"]), 8)
+        self.assertTrue(all(not row["adverse"]["positive"] for row in report["fasteners"].values()))
+        # A short blind recess in place of one threaded passage lacks screw clearance.
+        site = joints["side_1"]
+        import cadquery as cq
+        plug = cq.Solid.makeCylinder(1.6, 1, cq.Vector(*site["origin_mm"])+cq.Vector(*site["axis"])*6,
+                                     site["axis"])
+        combined["lug_1"] = combined["lug_1"].fuse(plug)
+        with self.assertRaisesRegex(ValueError, "blocked"):
+            check_service(p, combined, joints, stages["base"][0])
+
+    def test_alternative_mold_blanks_and_second_operations(self):
+        from benchmarks.shop_panel import candidate
+        from tripo_prod.shop_review import compare_stage
+        from tripo_prod.step_pull import pull_review
+
+        original = fit(_synthetic())
+        p = candidate(original)
+        self.assertLess(original["rear_draft"], p["rear_draft"])
+        parts, features, stages = build_stages(p, bonded_lap=True)
+        self.assertEqual(features["bosses"], [])
+        self.assertLess(abs(parts["base"].intersect(parts["upper"]).Volume()), 1e-6)
+        for body in (parts["base"], stages["upper"][0]):
+            review = pull_review(body, (0, 0, 1), 1)
+            self.assertEqual(review["obstructed_lines"], 0)
+            self.assertLess(review["planar_projection"]["excess_mm2"], 1e-6)
+            self.assertLess(review["low_draft_area_mm2"], 1e-6)
+        self.assertGreater(pull_review(parts["upper"], (0, 0, 1), 1)["obstructed_lines"], 0)
+        for name, (stock, cuts) in stages.items():
+            replay = compare_stage(stock, cuts.values(), parts[name])
+            self.assertEqual(len(replay["removed_mm3"]), 6 if name == "upper" else 1)
+
     def test_second_console(self):
         p = fit(_synthetic())
         self.assertAlmostEqual(p["panel_slope"], .23, places=4)

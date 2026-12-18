@@ -25,6 +25,10 @@ def test_product_no_step() -> None:
             )
             report = json.loads((out_dir / "factory_dfm_report.json").read_text(encoding="utf-8"))
             assert report["verification"] == result.verification
+            assert report["ready_for_production"] is False and report["ready_for_tooling"] is False
+            assert "SUPPLIER REVIEW ONLY" in (out_dir / "factory_dfm_report.md").read_text(encoding="utf-8")
+            assert result.verification["step_expected_solids"] is None
+            assert result.verification["step_representation"] is None
             assert result.verification["step_valid"] is None
             assert result.verification["step_solids"] is None
             assert result.verification["packaging_collision_free"] is None
@@ -54,11 +58,43 @@ def test_missing_step_and_secondary_group_failure() -> None:
     assert merged["collision_free"] is False and merged["max_collision_mm3"] == 0.6
     assert merged["packaging_collision_free"] is False
     assert merged["step_valid"] is False  # STEP missing the internal component
+    assert merged["step_expected_solids"] == 5
+    second.verification["step_solids"] = 4
+    assert dfm._production_verification([second], [], True)["step_valid"] is False
     single = dict(watertight=True, single_component=True, drawing={}, step_valid=None, step_solids=None)
     assert dfm._production_verification([first], [single], True)["step_valid"] is False
     single.update(step_valid=True, step_solids=1)
     complete = dfm._production_verification([first], [single], True)
     assert complete["step_valid"] is True and complete["step_solids"] == 3
+
+
+def test_step_proxy_reports_drift_and_incomplete_export() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "check.step"
+        assembly = cq.Assembly(name="sample")
+        assembly.add(cq.Solid.makeBox(10, 10, 10), name="base")
+        assembly.export(str(path), exportType="STEP")
+        sources = {"base": trimesh.creation.box([10, 10, 5])}
+        valid, count, rows = dfm._step_readback(path, assembly, sources)
+        assert valid and count == 1
+        assert abs(rows["base"]["delta_pct"] - 100) < 1e-6
+        sources["missing"] = trimesh.creation.box([4, 4, 4])
+        valid, count, rows = dfm._step_readback(path, assembly, sources)
+        assert not valid and count == 1 and "missing" not in rows
+
+
+def test_semantic_process_requires_matching_resin() -> None:
+    mat = dfm.get_injection_material("PC_ABS")
+    for process, material, match in (
+        ("injection_molding", "ABS_PC", True),
+        ("injection_molding", "SUS304_PP", False),
+        ("injection_molding", "PP", False),
+        ("cnc_or_molding", "Aluminum_or_ABS", False),
+        ("ceramic_slip_cast_or_injection", "Ceramic_or_PP", False),
+        ("machined_insert_and_molding", "PC_ABS", False),
+    ):
+        part = SimpleNamespace(process=process, material=material)
+        assert dfm._matches_resin(part, mat) is match
 
 
 def test_tonnage_matches_recommended_axis() -> None:
@@ -87,6 +123,12 @@ def test_hollow_figure_step_and_horizontal_drawing() -> None:
         part = result.report["production_parts"][0]
         assert result.verification["all_single_component"] is True
         assert result.verification["step_valid"] is True
+        assert result.verification["step_expected_solids"] == 1
+        assert result.verification["step_representation"] == "faceted_mesh_proxy"
+        assert result.verification["max_abs_step_volume_delta_pct"] < .001
+        assert part["step_volume_comparison"][part["name"]]["step_mm3"] > 0
+        assert part["analysis_scope"] == "geometry_only"
+        assert part["slider_count"] is None
         solid = cq.importers.importStep(part["files"]["step"]).val()
         assert len(solid.Solids()) == 1 and len(solid.Shells()) == 2
         assert abs(solid.Volume() - mesh.volume) < 1e-4
@@ -94,6 +136,8 @@ def test_hollow_figure_step_and_horizontal_drawing() -> None:
         assert part["pull_axis"] == [0, 1, 0]
         assert any("+Y / -Y" in t for t in texts)
         assert any("REFERENCE ONLY" in t for t in texts)
+        assert any("SUPPLIER REVIEW ONLY" in t for t in texts)
+        assert not any("ISO 2768" in t or "SLIDERS" in t for t in texts)
         assert not any("CLAMP >=" in t or "SHRINKAGE COMP" in t or "DETAIL B" in t for t in texts)
 
 
@@ -108,6 +152,10 @@ def test_enclosure_union_retains_all_material_or_declines() -> None:
 
 
 if __name__ == "__main__":
+    test_step_proxy_reports_drift_and_incomplete_export()
+    print("PASS test_step_proxy_reports_drift_and_incomplete_export")
+    test_semantic_process_requires_matching_resin()
+    print("PASS test_semantic_process_requires_matching_resin")
     test_product_no_step()
     print("PASS test_product_no_step")
     test_missing_step_and_secondary_group_failure()

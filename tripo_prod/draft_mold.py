@@ -1,4 +1,4 @@
-"""Capability #1: Exact core/cavity draft audit, side-slider/lifter planning, and continuous draft envelope reconstruction."""
+"""Capability #1: Sampled core/cavity draft audit, side-slider/lifter planning, and continuous draft envelope reconstruction."""
 
 from __future__ import annotations
 
@@ -114,6 +114,17 @@ def pull_axis_alignment_matrices(
     return T_to, T_from
 
 
+def _ray_hits(mesh: trimesh.Trimesh, origins: np.ndarray, directions: np.ndarray, check: str) -> np.ndarray:
+    """Require one visibility result per ray before reporting a tooling estimate."""
+    try:
+        hits = np.asarray(mesh.ray.intersects_any(ray_origins=origins, ray_directions=directions))
+    except Exception as exc:
+        raise RuntimeError(f"Cannot assess {check}: ray cast failed") from exc
+    if hits.shape != (len(origins),) or hits.dtype != np.bool_:
+        raise RuntimeError(f"Cannot assess {check}: expected one boolean per ray")
+    return hits
+
+
 def _plan_side_sliders(
     mesh: trimesh.Trimesh,
     undercut_mask: np.ndarray,
@@ -190,14 +201,8 @@ def _plan_side_sliders(
         best_score = -1.0
         best_escape = 0.0
         for d in cands:
-            try:
-                hits = rmesh.ray.intersects_any(
-                    ray_origins=pts,
-                    ray_directions=np.tile(d, (len(pts), 1)),
-                )
-                esc = float(np.mean(~hits))
-            except Exception:
-                esc = 0.0
+            hits = _ray_hits(rmesh, pts, np.tile(d, (len(pts), 1)), "slider clearance")
+            esc = float(np.mean(~hits))
             proj_align = float(np.mean(np.maximum(fn[sample_idx] @ d, 0.0)))
             sc = esc + 0.15 * proj_align
             if sc > best_score:
@@ -310,7 +315,7 @@ def analyze_draft_and_undercuts(
     pull_axis: Tuple[float, float, float] = (0.0, 0.0, 1.0),
     min_draft_deg: float = 1.5,
 ) -> DraftAudit:
-    """Exact 2-plate core/cavity visibility & draft angle classification using ray casting."""
+    """Sample 2-plate visibility at face centers, using a bounded mesh proxy when needed."""
     p = np.asarray(pull_axis, dtype=np.float64)
     p /= max(float(np.linalg.norm(p)), 1e-12)
 
@@ -331,23 +336,11 @@ def analyze_draft_and_undercuts(
     eps = max(0.03, 0.0003 * diag)
     rmesh = build_distance_proxy(mesh, max_exact_faces=12000)
 
-    if len(pos_idx) > 0:
-        try:
-            origins_p = fc[pos_idx] + eps * fn[pos_idx]
-            dirs_p = np.tile(p, (len(pos_idx), 1))
-            hits_p = rmesh.ray.intersects_any(ray_origins=origins_p, ray_directions=dirs_p)
-            classes[pos_idx] = np.where(hits_p, 3, 0)
-        except Exception:
-            classes[pos_idx] = 0
-
-    if len(neg_idx) > 0:
-        try:
-            origins_n = fc[neg_idx] + eps * fn[neg_idx]
-            dirs_n = np.tile(-p, (len(neg_idx), 1))
-            hits_n = rmesh.ray.intersects_any(ray_origins=origins_n, ray_directions=dirs_n)
-            classes[neg_idx] = np.where(hits_n, 3, 1)
-        except Exception:
-            classes[neg_idx] = 1
+    for idx, direction, clear, side in ((pos_idx, p, 0, "cavity"), (neg_idx, -p, 1, "core")):
+        if len(idx):
+            origins = fc[idx] + eps * fn[idx]
+            hits = _ray_hits(rmesh, origins, np.tile(direction, (len(idx), 1)), side)
+            classes[idx] = np.where(hits, 3, clear)
 
     cav_pct = float(100.0 * np.sum(fa[classes == 0]) / tot_area)
     core_pct = float(100.0 * np.sum(fa[classes == 1]) / tot_area)
@@ -622,11 +615,8 @@ def _projected_area_mm2(mesh: trimesh.Trimesh, pull_axis: Tuple[float, float, fl
     c_mid = 0.5 * (mesh.bounds[0] + mesh.bounds[1])
     ray_o = c_mid + (GX.ravel()[:, None] - (c_mid @ u)) * u[None, :] + (GY.ravel()[:, None] - (c_mid @ v)) * v[None, :] + (diag + 20.0) * p[None, :]
     ray_d = np.tile(-p, (GX.size, 1))
-    try:
-        hits = mesh.ray.intersects_any(ray_origins=ray_o, ray_directions=ray_d)
-        return float(np.sum(hits)) * (pitch * pitch)
-    except Exception:
-        return float((umax - umin) * (vmax - vmin) * 0.78)
+    hits = _ray_hits(mesh, ray_o, ray_d, "projected area")
+    return float(np.sum(hits)) * (pitch * pitch)
 
 
 def evaluate_pull_direction_and_tonnage(
@@ -789,8 +779,8 @@ def reconstruct_drafted_solid(
                     air_gaps = zs[2::2] - zs[1 : len(zs) - 1 : 2]
                     if len(air_gaps) > 0 and float(np.max(air_gaps)) > min_arch_gap:
                         multi_bridge_cols += 1
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError("Cannot assess bridge gaps for draft reconstruction") from exc
 
     bridge_pct = 100.0 * multi_bridge_cols / max(hit_cols, 1)
 
@@ -847,8 +837,8 @@ def reconstruct_drafted_solid(
                             g_hi = float(zs_col[k + 1])
                             if (g_hi - g_lo) > min_arch_gap_fine:
                                 bridge_gaps.append((ci, cj, g_lo, g_hi))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError("Cannot sample the draft envelope") from exc
 
     H_top_2d = H_top.reshape(nx, ny)
     H_bot_2d = H_bot.reshape(nx, ny)

@@ -409,7 +409,7 @@ def _draw_detail_b_lip_groove(
     bx, by, bw, bh = 156.0, 14.0, 82.0, 64.0
     sheet.add_rect("TITLEBLOCK", bx, by, bw, bh)
     sheet.add_line("TITLEBLOCK", bx, by + bh - 7.5, bx + bw, by + bh - 7.5)
-    sheet.add_text("TITLEBLOCK", bx + 3.0, by + bh - 3.8, "DETAIL B (SCALE 5:1) - PARTING LIP & REVEAL", size_mm=2.25, ha="left", bold=True)
+    sheet.add_text("TITLEBLOCK", bx + 3.0, by + bh - 3.8, "DETAIL B - LIP SCHEMATIC (NTS)", size_mm=2.25, ha="left", bold=True)
 
     # Local detail scale mapped nicely inside [bx+8..bx+bw-8, by+6..by+bh-11]
     sc = 6.8
@@ -490,7 +490,7 @@ def _draw_detail_b_lip_groove(
     sheet.add_line("DIMENSIONS", bx + bw - 26.0, by + 39.5, bx + bw - 2.5, by + 39.5)
     sheet.add_text("DIMENSIONS", bx + bw - 3.0, by + 41.0, f"LIP H={hl:.2f} / CLR {z_clr_mm:.2f}", size_mm=2.0, ha="right", bold=True)
     if rev_d > 0:
-        sheet.add_text("GDT_NOTES", bx + bw - 3.0, by + 11.0, f"REVEAL: {rev.upper()} ({rev_d:.2f}mm)", size_mm=1.9, ha="right")
+        sheet.add_text("GDT_NOTES", bx + bw - 3.0, by + 11.0, f"REVEAL: {rev.upper()}", size_mm=1.9, ha="right")
 
 
 def generate_engineering_drawing(
@@ -506,7 +506,7 @@ def generate_engineering_drawing(
     dfm_summary: Optional[Dict[str, Any]] = None,
     projection_angle: str = "third_angle",
 ) -> Dict[str, Any]:
-    """Generate factory-ready A3 2D engineering drawing in PDF, SVG, DXF & PNG (JIS Third Angle / ISO First Angle)."""
+    """Generate an A3 supplier review drawing in PDF, SVG, DXF and PNG."""
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
     sheet = _SheetCollector()
     third_angle = projection_angle.strip().lower().startswith("third")
@@ -718,7 +718,7 @@ def generate_engineering_drawing(
         u_dir=np.array([1.0, 0.0, 0.0]),
         v_dir=np.array([0.0, 0.0, 1.0]),
     )
-    section_title = "SECTION A-A" if single_part else "SECTION A-A (SOLID WALL & RIBS)"
+    section_title = "SECTION A-A"
     sheet.add_text("GDT_NOTES", 216.0, 280.5, section_title, size_mm=2.9, bold=True)
     if sec_polys:
         all_sb = np.vstack([np.array([[p.bounds[0], p.bounds[1]], [p.bounds[2], p.bounds[3]]]) for p in sec_polys])
@@ -761,14 +761,14 @@ def generate_engineering_drawing(
             sheet.add_line("DIMENSIONS", xw1, yw, x_lead_r, yw)
             sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 1.6, yw + 0.5)
             sheet.add_line("DIMENSIONS", xw1, yw, xw1 + 1.6, yw - 0.5)
-            sheet.add_text("DIMENSIONS", x_lead_r + 1.0, yw + 0.8, f"WALL t={wall_mm:.2f} ±0.10", size_mm=2.2, ha="left", va="bottom", bold=True)
+            sheet.add_text("DIMENSIONS", x_lead_r + 1.0, yw + 0.8, f"X WALL t={wu1 - wu0:.2f} REF", size_mm=2.2, ha="left", va="bottom", bold=True)
         elif not reference_only:
-            sheet.add_text("DIMENSIONS", 216.0, sy0_v - 13.0, f"NOMINAL WALL t={wall_mm:.2f} ±0.10 mm", size_mm=2.3, bold=True)
+            sheet.add_text("DIMENSIONS", 216.0, sy0_v - 13.0, f"NOMINAL WALL t={wall_mm:.2f} mm", size_mm=2.3, bold=True)
 
         if not reference_only:
             sheet.add_text("GDT_NOTES", 216.0, sy1_v + 5.5, f"RIB <= {material.max_rib_wall_ratio * wall_mm:.2f} mm | DRAFT >= {material.min_draft_deg:.1f} deg", size_mm=2.2, bold=True)
     elif not reference_only:
-        sheet.add_text("GDT_NOTES", 216.0, 213.0, f"WALL t={wall_mm:.2f} ±0.10 mm", size_mm=2.8, bold=True)
+        sheet.add_text("GDT_NOTES", 216.0, 213.0, f"NOMINAL WALL t={wall_mm:.2f} mm", size_mm=2.8, bold=True)
 
     # 5. Isometric View at (348, 213)
     iso_dir = (0.577, -0.577, 0.577)
@@ -782,6 +782,8 @@ def generate_engineering_drawing(
     sheet.add_line("TITLEBLOCK", tx_tbl, ty_tbl + th_tbl - 8.0, tx_tbl + tw_tbl, ty_tbl + th_tbl - 8.0)
     heading = "GEOMETRY AND DRAFT / REFERENCE ONLY" if reference_only else "CRITICAL-TO-QUALITY (CTQ) / GD&T & MOLD DFM SPECIFICATION"
     sheet.add_text("TITLEBLOCK", tx_tbl + 4.0, ty_tbl + th_tbl - 4.0, heading, size_mm=2.5, ha="left", bold=True)
+    sheet.add_text("TITLEBLOCK", tx_tbl + tw_tbl - 4.0, ty_tbl + th_tbl - 4.0,
+                   "SUPPLIER REVIEW ONLY / TOLERANCES UNAPPROVED", size_mm=2.4, ha="right", bold=True)
 
     # Single parts stay in product coordinates. Housing views use the aligned mold frame.
     axis = "XYZ"[np.argmax(np.abs(draft_audit.pull_axis))] if single_part and draft_audit is not None else "Z"
@@ -800,7 +802,7 @@ def generate_engineering_drawing(
         f"3. MOLD PULL AXIS: {pull} | MIN DRAFT: >= {material.min_draft_deg:.1f} deg (TEXTURED >= {material.textured_draft_deg:.1f} deg){clamp_txt}",
         f"4. SURFACE FINISH: {material.default_surface_finish} (A-SURFACE COSMETIC) | SPI C-2 (B-SIDE INTERNAL)",
     ]
-    if draft_audit is not None:
+    if draft_audit is not None and not reference_only:
         specs_lines.append(
             f"5. DRAFT AUDIT: OK_CAV={draft_audit.cavity_ok_pct:.1f}% OK_CORE={draft_audit.core_ok_pct:.1f}% ZERO={draft_audit.zero_draft_pct:.1f}% UNDERCUT={draft_audit.undercut_pct:.1f}% ({len(draft_audit.sliders)} SLIDERS)"
         )
@@ -810,14 +812,17 @@ def generate_engineering_drawing(
         lip_ok = dfm_summary.get("lip_groove_applied")
         lip_txt = " | LIP-GROOVE=ON" if lip_ok else ""
         snap_m = dfm_summary.get("snap_strain_pct")
-        snap_txt = f" | SNAP STRAIN={snap_m:.2f}% <= {material.allowable_strain_pct:.1f}%" if snap_m is not None else ""
+        snap_txt = ""
+        if snap_m is not None:
+            comparison = "<=" if snap_m <= material.allowable_strain_pct else ">"
+            snap_txt = f" | SNAP STRAIN={snap_m:.2f}% {comparison} {material.allowable_strain_pct:.1f}%"
         specs_lines.append(f"6. PARTING/JOINERY: {p_mode.upper()} | REVEAL={rev.upper()}{lip_txt}{snap_txt}")
 
     for idx_l, txt_l in enumerate(specs_lines[:6]):
         sheet.add_text("GDT_NOTES", tx_tbl + 4.0, ty_tbl + th_tbl - 13.5 - idx_l * 8.2, txt_l, size_mm=2.15, ha="left")
 
     # 7. Enlarged Detail B (5:1) Lip-and-Groove & Reveal Mating Section [156, 14] -> [238, 78]
-    if not single_part:
+    if not single_part and (dfm_summary or {}).get("lip_groove_applied"):
         _draw_detail_b_lip_groove(
             sheet,
             wall_mm=wall_mm,
@@ -841,7 +846,8 @@ def generate_engineering_drawing(
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 26.0, f"FINISH: {finish}", size_mm=2.15, ha="left")
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 34.0, f"SCALE: {scale_str}", size_mm=2.35, ha="left", bold=True)
     sheet.add_text("TITLEBLOCK", tbx + 89.0, tby + 26.0, "UNITS: MILLIMETERS", size_mm=2.15, ha="left")
-    sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 13.5, f"GEN TOL: {material.general_tolerance_std}", size_mm=2.1, ha="left")
+    tol = "TBD" if reference_only else material.general_tolerance_std
+    sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 13.5, f"GEN TOL: {tol}", size_mm=2.1, ha="left")
     proj_lbl = "PROJECTION: THIRD ANGLE (JIS/ASME)" if third_angle else "PROJECTION: ISO FIRST ANGLE"
     sheet.add_text("TITLEBLOCK", tbx + 4.0, tby + 5.5, proj_lbl, size_mm=1.95, ha="left")
     sheet.add_projection_symbol(tbx + 71.0, tby + 10.0, third_angle=third_angle)
@@ -934,6 +940,8 @@ def generate_engineering_drawing(
         "scale": scale_str,
         "projection_angle": "third_angle" if third_angle else "first_angle",
         "projection_method": front_proj.get("method", "mesh_silhouette_crease"),
+        "review_only": True,
+        "section_source": "mesh",
         "visible_segments": len(sheet.lines["VISIBLE"]),
         "hatch_segments": len(sheet.lines["SECTION_HATCH"]),
     }

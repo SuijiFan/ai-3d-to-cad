@@ -1,6 +1,6 @@
 # From a mesh to a checked design
 
-Run two local examples with generated inputs. The first repairs an enclosure and probes its roof. The second splits a robot arm and a folding frame using supplied design plans. Both work offline after installation without a Tripo account, a model API, a slicer or a printer.
+The first three sections generate their own inputs. Repair an enclosure, test moving assemblies, then compare wall thickness, mold access and turning checks. All examples run locally after installation without a Tripo account, a model API, a slicer or a printer.
 
 ## Install from source
 
@@ -61,7 +61,26 @@ python -m tripo_prod.design_studio run runs/mechanisms/robot-inspection runs/mec
 
 Look for `"passed": true` in `runs/replay/audit.json`. On rejection, read `stage` and `error`, correct the design and retry in a fresh folder. Keep the original load, clearance and protected-surface requirements.
 
-## 3. Use your own model
+## 3. Check a bent shell and a STEP blank
+
+```sh
+python -m benchmarks.corner_challenge --out runs/bend
+python -m tripo_prod.wall_scan runs/bend/result runs/walls --min-wall-mm 1.2
+```
+
+The first command generates a ribbed shell with a 90° bend. Check `runs/bend/report.json` for RMS error reduction on both flats, both tangencies and the arc. The verifier also compares protected surfaces against the original coordinates. The second command needs the result directory containing the checked STL and its matching audit. A nonzero exit from the screen can indicate short opposing chords or invalid samples. Inspect `runs/walls/wall.json` for counts and locations. A clean sample can miss a narrow edge. Choose a process-specific minimum for production work.
+
+Generate a cylinder with a 6 mm radius and a height of 10 mm under `runs`. The example below assumes you have already run the bend example.
+
+```sh
+python -c "import cadquery as cq; cq.Workplane('XY').circle(6).extrude(10).val().exportStep('runs/blank.step')"
+python -m tripo_prod.shop_review runs/blank.step --axis 0 0 1 --draft-deg 1 -o runs/pull.json
+python -m tripo_prod.shop_review runs/blank.step --axis 0 0 1 --origin-mm 0 0 0 -o runs/turn.json
+```
+
+Look under `result` in each file. The cylinder has no obstructed draw lines along Z. Its straight side still falls below the 1° draft threshold. For turning, the cylinder stays unchanged under both sampled rotations about its central axis. A successful command means the review ran. Tools, fixturing and process capability still need verification.
+
+## 4. Use your own model
 
 Start with one closed, consistently oriented solid in STL or self-contained GLB. Adapt the inspection command above to the source units and viewing axes. The working frame is centered on the bounding box, in millimetres, with +X to the right and +Z toward the viewer.
 
@@ -71,4 +90,15 @@ For AI assistance, configure an MCP client to launch `python -m tripo_prod.desig
 
 **What a pass means.** `ready_for_production` stays false. The arm uses assumed capacities and loads. The unpowered frame folds with the rotor envelopes removed and the locks withdrawn. Physical fit, strength, actuator selection and flight require separate validation.
 
-The archived GLBs, device-specific slicing records and engineering trials referenced in the [surface guide](SURFACE_REPAIR.md) and [design guide](AI_DESIGN.md) are local assets. The examples above generate their own evidence. Optional `--slice` on the mechanism suite needs a local Bambu Studio installation and compatible profiles.
+## 5. Review a serviceable controller
+
+Use your own Y-up, closed GLB with two panel planes and three round controls. Replace 165 with the measured reference width in millimetres.
+
+```sh
+python -m benchmarks.service_panel controller.glb runs/service --width 165
+python -m benchmarks.check_joint runs/service
+```
+
+Compare `stock/` with `finished/`. The housing blanks undergo pull checks before machining. The finished parts undergo assembly checks. Files in `removal/` represent ideal subtraction volumes. Never send those solids to a machine as toolpaths. The second command independently rereads the assembly and its 17 parts. Review `checks.json`, the service paths and fit assumptions in `audit.json`, the DXF drawings and the inspection sheet with the [factory review guide](FACTORY_REVIEW_EN.md). The fastener model omits thread geometry. Physical fit, torque and durability need separate trials.
+
+The archived GLBs, device-specific slicing records and engineering trials referenced in the [surface guide](SURFACE_REPAIR.md) and [design guide](AI_DESIGN.md) are local assets. Optional `--slice` on the mechanism suite needs a local Bambu Studio installation and compatible profiles.

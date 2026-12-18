@@ -30,11 +30,19 @@ python -m unittest -v tests.test_skin_fit tests.test_band_challenge tests.test_f
 python -m unittest -v tests.test_multiview_tool tests.test_multiview_challenge
 python -m unittest -v tests.test_design_studio tests.test_design_repair tests.test_mechanism
 python -m tests.test_design_mcp
+python -m unittest tests.test_contact_repair tests.test_fold_rebuild tests.test_wall_repair
+python -m unittest tests.test_step_pull tests.test_shop_review tests.test_service_joint tests.test_panel_rebuild
+python -m tests.test_product_dfm_flags
+python -m tests.test_factory_dfm
 python -m benchmarks.panel_challenge
 python -m benchmarks.band_challenge
 python -m benchmarks.feature_challenge
 python -m benchmarks.multiview_challenge
 ```
+
+The [CI workflow](.github/workflows/ci.yml) builds a source archive and wheel and runs a wider test set. Use [STEP process review](docs/FACTORY_REVIEW_EN.md) for the manufacturing commands. Keep supplier packages, STEP inputs and drawing outputs local.
+
+[CI 配置](.github/workflows/ci.yml)列出了更完整的测试集，并从源码包构建 wheel。制造评审命令见[工厂评审](docs/FACTORY_REVIEW.md)。供应商资料包、输入 STEP 和输出图纸保留在本地。
 
 The first three benchmarks compare their code and inputs against tracked manifests. Preserve LF line endings for `benchmarks/*_challenge.py`. Investigate checksum failures before changing fixtures. The fourth benchmark generates a hollow enclosure, then checks its exported STL against known geometry. See [surface repair](docs/SURFACE_REPAIR.md) and [AI-assisted part design](docs/AI_DESIGN.md) for scope and limitations.
 

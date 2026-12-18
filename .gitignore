@@ -24,6 +24,7 @@ venv/
 tripo-task.json
 
 # Local benchmark outputs, user 3D assets & GPU/OptiX caches
+/debug.log
 benchmark_out/
 benchmarks/assets/
 out/

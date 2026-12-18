@@ -1,0 +1,52 @@
+{
+  "source_sha256": "7fe6580948565febbbf34e8e2edb1aa4d26f817cf4cbe3ab50627c6401886327",
+  "size_mm": 165,
+  "max_move_mm": 0.25,
+  "allow_opposite_edits": true,
+  "corners": [
+    {
+      "center_mm": [
+        0,
+        -1.96065,
+        52.4662
+      ],
+      "axis": [
+        1,
+        0,
+        0
+      ],
+      "normal": [
+        0,
+        0.9596971,
+        0.28103644
+      ],
+      "angle_deg": 72.390718,
+      "radius_mm": 4.266062,
+      "length_mm": 60,
+      "before_mm": 13,
+      "after_mm": 16
+    },
+    {
+      "center_mm": [
+        -78.36281211,
+        -5,
+        -53.40210747
+      ],
+      "axis": [
+        -0.01400546,
+        -0.9998048,
+        -0.0139358
+      ],
+      "normal": [
+        -0.99990104,
+        0.01398565,
+        0.00151785
+      ],
+      "angle_deg": 90.0724552,
+      "radius_mm": 3.6720212,
+      "length_mm": 48,
+      "before_mm": 18,
+      "after_mm": 18
+    }
+  ]
+}

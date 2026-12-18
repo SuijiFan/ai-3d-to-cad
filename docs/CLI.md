@@ -1,6 +1,6 @@
 # Commands, modules and external tools
 
-[Overview](../README.md) · [Quickstart](QUICKSTART.md) · [中文版](CLI_CN.md)
+[Overview](../README.md) · [Quickstart](QUICKSTART.md) · [STEP process review](FACTORY_REVIEW_EN.md) · [中文版](CLI_CN.md)
 
 Run the examples individually with your own paths, dimensions and task IDs. Live cloud calls can upload inputs and use credits. The local workflows need no Tripo credentials.
 

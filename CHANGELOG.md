@@ -6,6 +6,22 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v1.3.0 (2026-12-19) – Mesh repair and factory review | 网格修复与工厂工艺评审
+
+[Quickstart](docs/QUICKSTART.md) · [Factory review](docs/FACTORY_REVIEW_EN.md) · [工厂评审](docs/FACTORY_REVIEW.md) · [Release](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.3.0)
+
+### Surface repair | 表面修复
+
+- Scan bends and freeform regions, repair local folds and punctures under movement limits, and check the exported mesh for thin areas. Targeted wall changes require a verified source and a selected side. The corner benchmark checks both tangencies, the arc, the adjacent flats and protected surfaces.
+- 增加圆角与自由曲面选区、限定移点范围的翻折及穿刺修复、导出件薄壁筛查和指定单侧补厚。补厚前核对源文件。圆角基准分别检查两条切线过渡区、圆弧、相邻平面和保护区。
+
+### Factory review | 工厂评审
+
+- Use `python -m tripo_prod.shop_review` to probe straight-pull access or concentric turning on one STEP solid. Compare the stock and finished parts separately. The controller example checks removable lugs, fastener access, tolerances and swept removal paths. It requires a matching input GLB.
+- `python -m tripo_prod.shop_review` 可检查单个 STEP 实体的直抽遮挡或同轴车削条件。毛坯与成品分工序评估。可拆控制器示例检查安装块、工具空间、公差及拆卸扫过的空间，需自备符合形态要求的 GLB。
+- `factory-dfm` records STEP representation, expected solid counts and volume differences. Unresolved process or resin choices can leave BOM tonnage empty. Ray failures stop the relevant check. Supplier drawings and reports remain subject to review. Production requires confirmed process data and physical trials.
+- `factory-dfm` 标明 STEP 表达方式、预期实体数和体积偏差。工艺或树脂未确定时，物料清单中的锁模吨位可能为空。射线求交失败会中止对应检查。图纸和报告仅供供应商评审，量产前需确认工艺并验证实物。
+
 ## v1.2.0 (2026-12-18) – Feature-preserving mesh repair and AI-assisted part design | 保留特征的网格修复与 AI 分件
 
 [Quickstart](docs/QUICKSTART.md) · [修复指南](docs/SURFACE_REPAIR.md) · [分件与机构](docs/AI_DESIGN.md) · [Release](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.2.0)

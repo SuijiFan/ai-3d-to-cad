@@ -24,7 +24,7 @@ def fit_checks(metrics):
                 dial_p95_under_1_mm=all(d["p95_mm"] < 1. for d in metrics["dials"].values()))
 
 
-def exterior(raw, meshes, params, details, source_hash, hashes, out):
+def exterior(raw, meshes, params, details, source_hash, hashes, out, *, counterbores=()):
     """Declare the actual cutter/clearance volumes from panel_rebuild.build."""
     cfg = params["construction"]
     zones = [
@@ -35,10 +35,11 @@ def exterior(raw, meshes, params, details, source_hash, hashes, out):
         zones.append(dict(name=name+"_seat", views=["+X", "-X", "+Y", "-Y", "+Z"], **pose,
                           radius_mm=params["controls"][name]["radius_mm"]+cfg["radial_margin_mm"],
                           axial_mm=[-cfg["recess_depth_mm"], cfg["under_knob_mm"]]))
+    zones.extend(counterbores)
     result = audit_exterior(raw, trimesh.util.concatenate(list(meshes.values())), declared=zones)
     result.update(source_sha256=source_hash, sha256=hashes,
                   declaration_rule="Report all over-budget samples. Attribute a ray only when every over-budget endpoint is in the same declared cylinder and view.",
-                  changes="Four bottom counterbores and pilot paths. Three recessed dial seats including the running gap. No dial tops or housing panels exempted.")
+                  changes=f"{len(details['bosses'])} boss paths and {len(counterbores)} service counterbores. Three recessed dial seats including the running gap. No dial tops or whole panels exempted.")
     (out/"exterior.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf8")
     return result
 

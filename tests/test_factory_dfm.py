@@ -215,7 +215,7 @@ def test_injection_ribs_volcano_bosses_and_snap_strain() -> None:
 
 def test_engineering_drawing_pdf_svg_dxf_and_parametric_script(tmp_path: Path) -> None:
     """#6: Full PDF + SVG + R2010 DXF layer verification + executable parametric CadQuery script."""
-    # Rotationally symmetric body -> triggers Tier A native revolved CadQuery script & OCCT HLR drawing
+    # The revolved CAD concept omits the added lip and reveal. Use the finished mesh for the drawing.
     ves_prof = m3d.CrossSection([[[0.0, 0.0], [32.0, 0.0], [38.0, 35.0], [30.0, 75.0], [0.0, 75.0]]])
     ves_mesh = from_manifold(m3d.Manifold.revolve(ves_prof, 64))
 
@@ -240,6 +240,13 @@ def test_engineering_drawing_pdf_svg_dxf_and_parametric_script(tmp_path: Path) -
     assert res.verification["all_watertight"] is True
     assert res.verification["collision_free"] is True
     assert res.verification["step_valid"] is True
+    assert res.report["ready_for_production"] is False and res.report["ready_for_tooling"] is False
+    assert res.verification["step_solids"] == res.verification["step_expected_solids"] == 2
+    assert res.verification["step_representation"] == "faceted_mesh_proxy"
+    assert set(res.verification["step_volume_comparison"]) == {"Upper_Housing", "Lower_Housing"}
+    assert res.verification["max_abs_step_volume_delta_pct"] is not None
+    assert res.drawing_files["upper_housing"]["projection_method"] != "ocp_hlr"
+    assert "SUPPLIER REVIEW ONLY" in Path(res.files["report_md"]).read_text(encoding="utf-8")
 
     # Verify PDF, SVG, DXF exist and ezdxf reads named layers cleanly
     up_dwg = res.drawing_files["upper_housing"]
@@ -260,6 +267,23 @@ def test_engineering_drawing_pdf_svg_dxf_and_parametric_script(tmp_path: Path) -
     assert proc.returncode == 0, f"Parametric script failed:\n{proc.stderr}"
     gen_step = script_p.parent / "test_vessel_parametric.step"
     assert gen_step.exists() and gen_step.stat().st_size > 2000
+
+
+def test_review_drawing_labels(tmp_path: Path) -> None:
+    from tripo_prod.drawing_2d import generate_engineering_drawing
+
+    mesh = from_manifold(m3d.Manifold.cube([48, 40, 35], True) - m3d.Manifold.cube([42, 34, 29], True))
+    result = generate_engineering_drawing(
+        mesh, out_prefix=tmp_path / "review", part_name="shell", part_number="SH1",
+        material=get_injection_material("ABS"), wall_mm=2.2,
+        dfm_summary={"lip_groove_applied": False, "snap_strain_pct": 4.2},
+    )
+    texts = [e.dxf.text for e in ezdxf.readfile(result["dxf"]).modelspace().query("TEXT")]
+    assert any("X WALL t=3.00" in t for t in texts)
+    assert any("SNAP STRAIN=4.20% > 2.5%" in t for t in texts)
+    assert not any("DETAIL B" in t for t in texts)
+    assert any("SUPPLIER REVIEW ONLY" in t for t in texts)
+    assert "SUPPLIER REVIEW ONLY" in Path(result["svg"]).read_text(encoding="utf-8")
 
 
 def test_dual_cone_b_side_draft_and_physical_slider_merging(tmp_path: Path) -> None:
@@ -481,6 +505,8 @@ def test_elongated_pcb_xy_orientation_and_non_z_pull_axis_packaging_sync(tmp_pat
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         tp = Path(td)
+        test_review_drawing_labels(tp)
+        print("PASS test_review_drawing_labels")
         test_draft_audit_and_envelope_reconstruction()
         print("PASS test_draft_audit_and_envelope_reconstruction")
         test_packaging_standoffs_ports_and_zero_collision()

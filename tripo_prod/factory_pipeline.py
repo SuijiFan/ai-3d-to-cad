@@ -18,8 +18,6 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.STEPControl import STEPControl_Reader
-from OCP.TopAbs import TopAbs_SOLID
-from OCP.TopExp import TopExp_Explorer
 from scipy.ndimage import binary_fill_holes, distance_transform_edt, gaussian_filter
 from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
@@ -70,6 +68,53 @@ from .parting_line import (
 )
 from .preprocess import from_manifold, to_manifold, vtk_isosurface, vtk_voxelize_solid
 from .primitives import PrimitiveModel
+
+
+_REVIEW_ONLY = "SUPPLIER REVIEW ONLY. Tooling and production release withheld."
+
+
+def _matches_resin(part, material: InjectionMaterial) -> bool:
+    """Only estimate clamp force for a single, matching injection resin."""
+    resin = "PC_ABS" if part.material == "ABS_PC" else part.material
+    return part.process == "injection_molding" and resin == material.name
+
+
+def _step_summary(checks: Dict[str, Any]) -> str:
+    if checks["step_expected_solids"] is None:
+        return "disabled"
+    delta = checks.get("max_abs_step_volume_delta_pct")
+    volume = f"Largest absolute mesh-to-STEP volume change {delta:.2f}%. " if delta is not None else ""
+    return (f"{checks['step_solids']}/{checks['step_expected_solids']} solids "
+            f"({checks['step_representation']}, validity and count check={checks['step_valid']}). "
+            f"{volume}Verify all features and dimensions against the design before reuse.")
+
+
+def _step_readback(path, assembly, sources):
+    """Record proxy drift separately from topological validity. Never attribute an unmatched body."""
+    reader = STEPControl_Reader()
+    if reader.ReadFile(str(path)) != 1 or not reader.TransferRoots():
+        return False, 0, {}
+    shape = reader.OneShape()
+    solids = cq.Shape.cast(shape).Solids()
+    count = len(solids)
+    rows = {}
+    for child in assembly.children:
+        ref = child.obj
+        found = next((i for i, s in enumerate(solids)
+                      if np.isclose(s.Volume(), ref.Volume(), rtol=1e-6)
+                      and (s.Center() - ref.Center()).Length < 1e-4), None)
+        if found is None:
+            continue
+        actual = solids.pop(found).Volume()
+        source = float(sources[child.name].volume)
+        rows[child.name] = dict(mesh_mm3=source, step_mm3=actual,
+                                delta_pct=100 * (actual / source - 1) if source > 0 else None)
+    valid = count == len(sources) and rows.keys() == sources.keys() and bool(BRepCheck_Analyzer(shape).IsValid())
+    return valid, count, rows
+
+
+def _max_volume_delta(rows):
+    return max((abs(r["delta_pct"]) for r in rows.values() if r["delta_pct"] is not None), default=None)
 
 
 @dataclass
@@ -296,7 +341,7 @@ def _render_factory_qa(
         f"[GATE PASS v{__version__}] Watertight={v['all_watertight']} | Shell Collision={v['max_collision_mm3']:.5f} mm³",
     ]
     ax6.text(0.03, 0.94, "\n".join(lines), va="top", ha="left", fontsize=9.0, family="monospace", color="#0F172A")
-    ax6.set_title(f"6. Factory DFM Verification Scorecard (v{__version__})", fontsize=10.5, fontweight="bold")
+    ax6.set_title(f"6. Factory DFM v{__version__} | SUPPLIER REVIEW ONLY", fontsize=10.5, fontweight="bold")
 
     plt.tight_layout(pad=1.0)
     fig.savefig(str(out_png), dpi=140)
@@ -478,6 +523,7 @@ def analyze_single_part_mold(
     files: Dict[str, str] = {"stl": str(stl_path)}
 
     ocp_sol = None
+    volumes = {}
     step_valid: Optional[bool] = None
     step_solids: Optional[int] = None
     if export_step:
@@ -490,15 +536,7 @@ def analyze_single_part_mold(
             asm.add(cq.Shape(ocp_sol), name=name, color=cq.Color(0.22, 0.50, 0.78, 1.0))
             asm.export(str(step_path), exportType="STEP")
             files["step"] = str(step_path)
-            rdr = STEPControl_Reader()
-            if rdr.ReadFile(str(step_path)) == 1:
-                rdr.TransferRoots()
-                sh = rdr.OneShape()
-                e = TopExp_Explorer(sh, TopAbs_SOLID)
-                while e.More():
-                    step_solids += 1
-                    e.Next()
-                step_valid = step_solids == 1 and bool(BRepCheck_Analyzer(sh).IsValid())
+            step_valid, step_solids, volumes = _step_readback(step_path, asm, {name: part_mesh})
 
     drawing_meta: Dict[str, Any] = {}
     if generate_drawings:
@@ -518,7 +556,7 @@ def analyze_single_part_mold(
             material=mat,
             wall_mm=wall,
             draft_audit=draft_audit,
-            ocp_shape=ocp_sol,
+            ocp_shape=None,
             dfm_summary=dfm_summary_txt,
             projection_angle=projection_angle,
         )
@@ -529,17 +567,24 @@ def analyze_single_part_mold(
     return {
         "name": name,
         "mode": "single_part_mold_analysis",
+        "analysis_scope": "injection_estimate" if injection_molding else "geometry_only",
+        "ready_for_production": False,
+        "ready_for_tooling": False,
         "pull_axis": sel_axis,
         "undercut_pct": round(float(draft_audit.undercut_pct), 2),
         "zero_draft_pct": round(float(draft_audit.zero_draft_pct), 2),
         "cavity_ok_pct": round(float(draft_audit.cavity_ok_pct), 2),
         "core_ok_pct": round(float(draft_audit.core_ok_pct), 2),
-        "slider_count": int(len(draft_audit.sliders)),
-        "sliders": draft_audit.to_summary_dict().get("sliders", []),
+        "slider_count": int(len(draft_audit.sliders)) if injection_molding else None,
+        "sliders": draft_audit.to_summary_dict().get("sliders", []) if injection_molding else None,
         "tonnage_t": tonnage,
         "projected_area_cm2": selected["projected_area_cm2"],
         "step_valid": step_valid,
         "step_solids": step_solids,
+        "step_expected_solids": 1 if export_step else None,
+        "step_volume_comparison": volumes,
+        "max_abs_step_volume_delta_pct": _max_volume_delta(volumes),
+        "step_representation": "faceted_mesh_proxy" if export_step else None,
         "watertight": bool(part_mesh.is_watertight),
         "single_component": single_component,
         "drawing": drawing_meta,
@@ -629,7 +674,7 @@ def _render_production_parts_qa(
     ax_txt = fig.add_subplot(122, facecolor="#FFFFFF")
     ax_txt.axis("off")
     lines = [
-        f"PRODUCT-SEMANTIC TRACK D SUMMARY",
+        "PRODUCT-SEMANTIC TRACK D | SUPPLIER REVIEW ONLY",
         f"Type: {product_type}    Mode: {factory_mode}    Parts: {len(prod_records)}",
         "-" * 88,
         f"{'Part':<20} {'Process':<26} {'Mode':<15} {'Pull':<13} {'UC%':>5} {'Sld':>3} {'Ton':>6}",
@@ -687,8 +732,11 @@ def _production_verification(
     packaged = [g.verification for g in groups if g.packaging_audit.get("component_count", 0) > 0]
     overmolded = [v for v in shells if v["overmold_pads"]]
     checks = shells + singles
-    step_valid = step_solids = None
+    step_valid = step_solids = step_expected = step_representation = None
     if export_step:
+        step_expected = len(singles)
+        kinds = {v.get("step_representation", "unknown") for v in checks}
+        step_representation = ", ".join(sorted(kinds))
         step_solids = sum(int(v.get("step_solids") or 0) for v in checks)
         step_valid = (
             bool(checks)
@@ -698,7 +746,8 @@ def _production_verification(
         for group in groups:
             v = group.verification
             expected = 2 + v["overmold_pads"] + group.packaging_audit.get("component_count", 0)
-            if (v.get("step_solids") or 0) < expected:
+            step_expected += expected
+            if v.get("step_solids") != expected:
                 step_valid = False
 
     verification = {
@@ -712,6 +761,10 @@ def _production_verification(
         "overmold_collision_free": all(v["overmold_collision_free"] for v in overmolded) if overmolded else None,
         "step_valid": step_valid,
         "step_solids": step_solids,
+        "step_expected_solids": step_expected,
+        "max_abs_step_volume_delta_pct": max((v["max_abs_step_volume_delta_pct"] for v in checks
+                                              if v.get("max_abs_step_volume_delta_pct") is not None), default=None),
+        "step_representation": step_representation,
         "drawings_count": sum(v["drawings_count"] for v in shells) + sum(bool(p["drawing"]) for p in singles),
     }
     if shells:
@@ -762,7 +815,8 @@ def _run_product_semantic_factory(
     out_dir.mkdir(parents=True, exist_ok=True)
     material = get_injection_material(material_name)
     notes: List[str] = list(sem_res.notes)
-    notes.append(f"DFM uses {material.name} as a proxy. Clamp tonnage applies only to injection molding.")
+    notes.append(f"Injection estimates use the {material.name} profile. Confirm the resin grade with the supplier.")
+    notes.append("Unmatched singles receive geometry checks only. Draft metrics use the same reference profile.")
     total_vol = max(sum(float(p.mesh.volume) for p in sem_res.parts), 1e-6)
 
     # Identify qualifying enclosure_groups (>=8% product volume, sorted largest first, cap at 3 groups)
@@ -799,6 +853,9 @@ def _run_product_semantic_factory(
     group_results: List[Tuple[str, List[Any], Tuple[float, float, float], Path, FactoryDFMResult]] = []
     group_records: List[Dict[str, Any]] = []
     for g_idx, (gname, gmembers, grp_mesh) in enumerate(selected_groups):
+        matched = all(_matches_resin(m, material) for m in gmembers)
+        if not matched:
+            notes.append(f"Group '{gname}' simulates injection with {material.name}. Confirm actual materials and processes.")
         grp_axis = tuple(float(v) for v in gmembers[0].pull_axis)
         grp_dir = out_dir / f"enclosure_{gname}"
         grp_stem = f"{stem}_{gname}"
@@ -838,10 +895,14 @@ def _run_product_semantic_factory(
                 "members": [m.name for m in gmembers],
                 "pull_axis": list(grp_axis),
                 "dir": str(grp_dir),
-                "tonnage_t": grp_res.report.get("mold_tonnage", {}).get("clamping_tonnage_t", 0.0),
+                "analysis_scope": "injection_estimate" if matched else "assumed_injection",
+                "tonnage_t": grp_res.report["mold_tonnage"]["clamping_tonnage_t"] if matched else None,
                 "world_pull_axis": grp_res.report.get("mold_tonnage", {}).get("world_pull_axis", list(grp_axis)),
                 "step_valid": grp_res.verification.get("step_valid"),
                 "step_solids": grp_res.verification.get("step_solids", 0),
+                "step_expected_solids": grp_res.verification["step_expected_solids"],
+                "step_volume_comparison": grp_res.verification["step_volume_comparison"],
+                "step_representation": grp_res.verification["step_representation"],
                 "drawings_count": grp_res.verification.get("drawings_count", 0),
             }
         )
@@ -854,7 +915,7 @@ def _run_product_semantic_factory(
     drawing_files_merged: Dict[str, Dict[str, Any]] = {}
     files_merged: Dict[str, str] = {}
 
-    group_result_by_name = {gname: (grp_axis, grp_res) for gname, _, grp_axis, _, grp_res in group_results}
+    group_result_by_name = {g["group"]: g for g in group_records}
     for sp in sem_res.parts:
         in_selected_group = bool(sp.track_d_eligible and sp.enclosure_group in selected_group_names)
         if sp.role == "foam_cushion":
@@ -865,6 +926,7 @@ def _run_product_semantic_factory(
                     "material": sp.material,
                     "process": sp.process,
                     "routing_mode": "purchased_cushion",
+                    "analysis_scope": "purchased",
                     "track_d_eligible": False,
                     "pull_axis": list(sp.pull_axis),
                     "undercut_pct": None,
@@ -878,7 +940,8 @@ def _run_product_semantic_factory(
             continue
 
         if in_selected_group:
-            grp_axis, grp_res = group_result_by_name[str(sp.enclosure_group)]
+            group = group_result_by_name[str(sp.enclosure_group)]
+            grp_axis = tuple(group["pull_axis"])
             d_part = analyze_draft_and_undercuts(sp.mesh, pull_axis=grp_axis, min_draft_deg=material.min_draft_deg)
             prod_records.append(
                 {
@@ -887,13 +950,14 @@ def _run_product_semantic_factory(
                     "material": sp.material,
                     "process": sp.process,
                     "routing_mode": "enclosure_group",
+                    "analysis_scope": group["analysis_scope"],
                     "enclosure_group": sp.enclosure_group,
                     "track_d_eligible": True,
                     "pull_axis": list(grp_axis),
                     "undercut_pct": round(float(d_part.undercut_pct), 2),
                     "zero_draft_pct": round(float(d_part.zero_draft_pct), 2),
-                    "slider_count": int(len(d_part.sliders)),
-                    "tonnage_t": grp_res.report.get("mold_tonnage", {}).get("clamping_tonnage_t", 0.0),
+                    "slider_count": int(len(d_part.sliders)) if group["tonnage_t"] is not None else None,
+                    "tonnage_t": group["tonnage_t"],
                 }
             )
             parts_render.append((sp, d_part))
@@ -911,7 +975,7 @@ def _run_product_semantic_factory(
             export_step=export_step,
             generate_drawings=generate_drawings,
             preferred_pull_axis=sp.pull_axis,
-            injection_molding="injection" in sp.process or sp.process.endswith("_molding"),
+            injection_molding=_matches_resin(sp, material),
         )
         d_aud = sp_meta.pop("_draft_audit")
         if single_largest_audit is None or sp.mesh.volume > single_largest_audit[0].volume:
@@ -966,6 +1030,10 @@ def _run_product_semantic_factory(
 
         merged_report = {
             **primary_res.report,
+            "mold_tonnage": {**primary_res.report["mold_tonnage"],
+                             "scope": group_records[0]["analysis_scope"],
+                             "group": group_records[0]["group"],
+                             "clamping_tonnage_t": group_records[0]["tonnage_t"]},
             "product": stem,
             "product_type": product_type,
             "factory_mode": factory_mode,
@@ -1002,6 +1070,8 @@ def _run_product_semantic_factory(
             "verification": merged_verif,
         }
 
+    merged_report.update(ready_for_tooling=False, ready_for_production=False, status=_REVIEW_ONLY,
+                         analysis_scope="per_part")
     if sem_res.auto_plan:
         merged_report["auto_plan"] = sem_res.auto_plan
         merged_report["split_volume_delta_mm3"] = sem_res.volume_delta_mm3
@@ -1009,23 +1079,24 @@ def _run_product_semantic_factory(
     rep_json.write_text(json.dumps(merged_report, indent=2, ensure_ascii=False), encoding="utf-8")
     files_merged["report_json"] = str(rep_json)
 
-    step_summary = f"{merged_verif['step_solids']} solids (valid={merged_verif['step_valid']})" if export_step else "disabled"
     md_lines = [
         f"# Factory DFM Engineering Report (`{stem}` — {product_type})",
         "",
+        _REVIEW_ONLY,
+        "",
         f"- **Factory Routing Mode**: `{factory_mode}`",
         f"- **Enclosure Groups Run**: `{len(group_records)}` | **Total Production Parts**: `{len(prod_records)}`",
-        f"- **STEP**: `{step_summary}` | **Drawings**: `{merged_verif['drawings_count']}`",
+        f"- **STEP** {_step_summary(merged_verif)} | **Drawings** `{merged_verif['drawings_count']}`",
         "",
-        "| Part | Role | Process | Routing Mode | Pull Axis | UC % | Sliders | Tonnage (t) |",
-        "| --- | --- | --- | --- | --- | ---: | ---: | ---: |",
+        "| Part | Role | Material | Process | Analysis | Pull Axis | UC % | Sliders | Tonnage (t) |",
+        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |",
     ]
     for r in prod_records:
         uc_s = f"{r['undercut_pct']:.1f}%" if r.get("undercut_pct") is not None else "-"
         sl_s = str(r.get("slider_count")) if r.get("slider_count") is not None else "-"
         tn_s = f"{r['tonnage_t']:.1f}" if r.get("tonnage_t") is not None else "-"
         md_lines.append(
-            f"| `{r['name']}` | `{r['role']}` | `{r['process']}` | `{r['routing_mode']}` | `{r.get('pull_axis')}` | {uc_s} | {sl_s} | {tn_s} |"
+            f"| `{r['name']}` | `{r['role']}` | `{r['material']}` | `{r['process']}` | `{r['analysis_scope']}` | `{r.get('pull_axis')}` | {uc_s} | {sl_s} | {tn_s} |"
         )
     if notes:
         md_lines.extend(["", "## Notes"] + [f"- {nt}" for nt in notes])
@@ -1579,7 +1650,7 @@ def run_factory_dfm_pipeline(
     files["assembled_glb"] = str(glb_a)
     files["exploded_glb"] = str(glb_e)
 
-    # Generate Parametric Script first so revolved analytical B-Rep halves can serve BOTH STEP & 2D HLR!
+    # The revolved fit represents only a plain housing with a planar split.
     parametric_meta: Dict[str, Any] = {}
     rev_prof_rz: Optional[List[Tuple[float, float]]] = None
     if export_parametric:
@@ -1605,7 +1676,9 @@ def run_factory_dfm_pipeline(
         rev_prof_rz = extract_revolved_profile_rz(skin_mesh, n_slices=32)
 
     ocp_upper, ocp_lower = None, None
-    if rev_prof_rz is not None and not comp_meshes:
+    if (rev_prof_rz is not None and spec is None and parting.mode == "planar"
+            and not lip_meta["lip_groove_applied"] and not reveal_meta["reveal_applied"]
+            and not (enable_ribs or enable_bosses or enable_snaps or overmold_parts)):
         ocp_upper, ocp_lower = build_revolved_ocp_halves(
             rev_prof_rz,
             (float(parting.center_xy[0]), float(parting.center_xy[1])),
@@ -1613,20 +1686,16 @@ def run_factory_dfm_pipeline(
             parting_z_mm=float(parting.z_mean),
         )
 
-    # Multi-Solid Named STEP (Analytical revolved Solids for axisymmetric shells; shared-edge exact solids otherwise)
+    # One expected solid per housing, packaging component and overmold pad.
     step_valid: Optional[bool] = None
     step_solids: Optional[int] = None
+    step_expected = 2 + len(comp_meshes) + len(overmold_parts) if export_step else None
+    volumes = {}
+    use_rev_step = ocp_upper is not None and ocp_lower is not None
     if export_step:
+        step_valid, step_solids = False, 0
         step_path = out_dir / f"{stem}_factory_dfm.step"
         asm = cq.Assembly(name=stem)
-        use_rev_step = (
-            ocp_upper is not None
-            and ocp_lower is not None
-            and not enable_ribs
-            and not enable_bosses
-            and not enable_snaps
-            and not overmold_parts
-        )
         if use_rev_step:
             asm.add(cq.Shape(ocp_upper), name="Upper_Housing", color=cq.Color(0.20, 0.48, 0.82, 1.0))
             asm.add(cq.Shape(ocp_lower), name="Lower_Housing", color=cq.Color(0.84, 0.50, 0.18, 1.0))
@@ -1650,20 +1719,9 @@ def run_factory_dfm_pipeline(
             asm.export(str(step_path), exportType="STEP")
             files["step"] = str(step_path)
 
-            rdr = STEPControl_Reader()
-            if rdr.ReadFile(str(step_path)) == 1:
-                rdr.TransferRoots()
-                sh = rdr.OneShape()
-                step_valid = bool(BRepCheck_Analyzer(sh).IsValid())
-                s_cnt = 0
-                e = TopExp_Explorer(sh, TopAbs_SOLID)
-                while e.More():
-                    s_cnt += 1
-                    e.Next()
-                step_solids = s_cnt
-        else:
-            step_valid = False
-            step_solids = 0
+            sources = {"Upper_Housing": upper_mesh, "Lower_Housing": lower_mesh,
+                       **{f"Comp_{n}": m for n, m in comp_meshes}, **dict(overmold_parts)}
+            step_valid, step_solids, volumes = _step_readback(step_path, asm, sources)
 
     # Automated A3 2D Engineering Drawings (#6A)
     drawing_files: Dict[str, Dict[str, Any]] = {}
@@ -1671,7 +1729,7 @@ def run_factory_dfm_pipeline(
         dwg_dir = out_dir / "drawings_2d"
         dfm_summary_txt = {
             "parting_mode": parting.mode,
-            "reveal_style": reveal_meta.get("style", "none"),
+            "reveal_style": reveal_meta["style"] if reveal_meta["reveal_applied"] else "none",
             "lip_groove_applied": bool(lip_meta.get("lip_groove_applied", False)),
             "lip_height_mm": float(lip_meta.get("lip_height_mm", 1.2)),
             "lip_xy_clearance_mm": float(lip_meta.get("xy_clearance_mm", 0.15)),
@@ -1731,6 +1789,10 @@ def run_factory_dfm_pipeline(
         "overmold_collision_free": bool(om_collision_mm3 < 0.05),
         "step_valid": step_valid,
         "step_solids": step_solids,
+        "step_expected_solids": step_expected,
+        "step_volume_comparison": volumes,
+        "max_abs_step_volume_delta_pct": _max_volume_delta(volumes),
+        "step_representation": ("revolved_profile_fit" if use_rev_step else "faceted_mesh_proxy") if export_step else None,
         "drawings_count": len(drawing_files),
     }
 
@@ -1751,6 +1813,10 @@ def run_factory_dfm_pipeline(
 
     report = {
         "product": stem,
+        "status": _REVIEW_ONLY,
+        "analysis_scope": "injection_scenario",
+        "ready_for_production": False,
+        "ready_for_tooling": False,
         "version": __version__,
         "material": {
             "name": material.name,
@@ -1799,6 +1865,10 @@ def run_factory_dfm_pipeline(
     md_lines = [
         f"# Factory DFM Engineering Report (`{stem}` — v{__version__})",
         "",
+        _REVIEW_ONLY,
+        "",
+        "Injection scenario only. Confirm the material, process and design with the supplier.",
+        "",
         f"- **Resin / Finish / Tolerance**: `{material.display_name}` | `{material.default_surface_finish}` | `{material.general_tolerance_std}` (Shrinkage `{material.shrinkage_pct}%`, Cavity `{material.cavity_pressure_mpa} MPa`)",
         f"- **Clamping Tonnage**: `{tonnage_meta.get('clamping_tonnage_t', 0.0):.2f} TON` (`Projected Area {tonnage_meta.get('projected_area_cm2', 0.0):.2f} cm²`, Pull Axis `{tonnage_meta.get('selected_axis')}`)",
         f"- **Nominal Wall Thickness**: `{wall:.2f} mm` (`{core_method}`) | **Cavities**: `{has_hollow_cavity}`",
@@ -1812,7 +1882,8 @@ def run_factory_dfm_pipeline(
             if overmold_meta.get("overmolding_applied")
             else f"- **#5.5 2K Overmolding**: `not enabled`"
         ),
-        f"- **#6 CAD & 2D Drawings**: Parametric Tier `{parametric_meta.get('parametric_tier', 'skipped')}`, STEP Solids `{step_solids}` (valid=`{step_valid}`), A3 Drawings (`{projection_angle}`, `{drawing_files.get('upper_housing', {}).get('projection_method', 'n/a')}`).",
+        f"- **#6 CAD & 2D Drawings** Parametric concept `{parametric_meta.get('parametric_tier', 'skipped')}`, A3 Drawings (`{projection_angle}`, `{drawing_files.get('upper_housing', {}).get('projection_method', 'n/a')}`).",
+        f"- **STEP** {_step_summary(verification)}",
     ]
     rep_md = out_dir / "factory_dfm_report.md"
     rep_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")

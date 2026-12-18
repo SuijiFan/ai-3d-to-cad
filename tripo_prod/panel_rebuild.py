@@ -154,12 +154,17 @@ def _polyhedron(planes, inside):
     return solid
 
 
-def _hull(p, bottom, *, inset=0., cap=None, outer=False):
+def _hull(p, bottom, *, inset=0., cap=None, outer=False, mirror_z=None):
     sides = np.array([[1., 0, p["side_draft"], -p["width_mm"]/2],
                       [-1., 0, p["side_draft"], -p["width_mm"]/2]])
     ends = np.array([[0., -1, p["front_draft"], -p["depth_mm"]/2],
                      [0., 1, p["rear_draft"], -p["depth_mm"]/2]])
     walls = [*sides, *ends]
+    if mirror_z is not None:
+        # Open the inside of the lip toward the core, keeping the root contour.
+        for plane in walls:
+            plane[3] += 2 * mirror_z * plane[2]
+            plane[2] *= -1
     roof = ([np.array([0., 0, 1, -cap])] if cap is not None else
             [np.array([0., -p[k+"_slope"], 1, -p[k+"_z_mm"]]) for k in ("panel","rear")])
     roof = [a / np.linalg.norm(a[:3]) for a in roof]
@@ -185,6 +190,12 @@ def _lathe(r, z0, z1, edge):
 
 def build(p):
     """User-editable assembly. Knob axes are normalized to the fitted panel normal."""
+    parts, details, _ = build_stages(p)
+    return parts, details
+
+
+def build_stages(p, *, bonded_lap=False):
+    """Keep the shell before angled panel cuts and the dials before blind D sockets."""
     import cadquery as cq
     if set(p["controls"]) != {"knob_left", "knob_mid", "knob_main"}:
         raise ValueError("Expected exactly three named controls")
@@ -201,13 +212,14 @@ def build(p):
     # Raise the cap by the inset so that the two lip contours terminate at a common Z.
     lip = _hull(p,base_z-.1,inset=gap,cap=base_z+lap+gap)
     inner = gap+cfg["lap_width_mm"]
-    lip = lip.cut(_hull(p,base_z-.2,inset=inner,cap=base_z+lap+1+inner))
+    lip = lip.cut(_hull(p,base_z-.2,inset=inner,cap=base_z+lap+1+inner,
+                        mirror_z=base_z if bonded_lap else None))
     details = dict(empty_shell_mm3=outer.Volume()-upper.Volume(), bosses=[], controls={})
 
     def cyl(radius, a, b, x=0, y=0):
         return cq.Solid.makeCylinder(radius,b-a,(x,y,a))
 
-    for sign in (-1,1):
+    for sign in (() if bonded_lap else (-1,1)):
         for side in (-1,1):
             x = sign*(p["width_mm"]/2-t-3.5)
             y = side*(p["depth_mm"]/2-t-8)
@@ -217,6 +229,7 @@ def build(p):
             base = base.cut(cyl(1.75,-1,base_z+1,x,y)).cut(cyl(3.2,-1,1.35,x,y))
             details["bosses"].append([x,y])
     parts = dict(base=base.fuse(lip).clean())
+    stages = {"upper": (upper, {})}
     slope = p["panel_slope"]
     angle = math.degrees(math.atan(slope))
     c = 1/math.hypot(1,slope)
@@ -232,15 +245,18 @@ def build(p):
         def place(shape):
             return shape.rotate((0,0,0),(1,0,0),angle).translate(center)
         stem = cfg["stem_radius_mm"]
-        upper = upper.cut(place(cyl(stem+cfg["stem_clearance_mm"], -t-2, 1)))
-        upper = upper.cut(place(cyl(r+cfg["radial_margin_mm"], -cfg["recess_depth_mm"],1)))
+        bore = place(cyl(stem+cfg["stem_clearance_mm"], -t-2, 1))
+        seat = place(cyl(r+cfg["radial_margin_mm"], -cfg["recess_depth_mm"],1))
+        stages["upper"][1].update({name+"_bore": bore, name+"_seat": seat})
+        upper = upper.cut(bore).cut(seat)
         handle = _lathe(r,cfg["under_knob_mm"],knob["height_mm"],knob["bevel_mm"])
         handle = handle.fuse(cyl(stem,-t-2,1))
         socket = cyl(2,-t-3,2.5).intersect(cq.Solid.makeBox(5,6,t+7,(-3.4,-3,-t-3)))
+        stages[name] = (place(handle), {"D_socket": place(socket)})
         parts[name] = place(handle.cut(socket).clean())
         details["controls"][name] = dict(center_mm=center, normal=[0,-slope*c,c])
     parts["upper"] = upper.clean()
-    return parts, details
+    return parts, details, stages
 
 
 def export(parts, out):

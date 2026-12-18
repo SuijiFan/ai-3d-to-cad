@@ -1,6 +1,6 @@
 # 命令、模块与外部工具
 
-[返回首页](../README_CN.md) · [表面修复](SURFACE_REPAIR.md) · [AI 分件](AI_DESIGN.md)
+[返回首页](../README_CN.md) · [表面修复](SURFACE_REPAIR.md) · [AI 分件](AI_DESIGN.md) · [工厂评审](FACTORY_REVIEW.md)
 
 下文各条命令独立使用。请先替换文件名、尺寸及任务编号。云端示例可能上传输入并产生费用。仅使用本地几何工具无需 Tripo 密钥。
 

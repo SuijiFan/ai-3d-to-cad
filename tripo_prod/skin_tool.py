@@ -256,7 +256,7 @@ def _build(source, mesh, spec, work):
 
 
 def _run(source, plan, out, build):
-    spec = json.loads(plan.read_bytes())
+    spec = plan if isinstance(plan, dict) else json.loads(plan.read_bytes())
     if digest(source) != spec["source_sha256"]:
         raise ValueError("plan_source_mismatch")
     mesh, removed = load_surface(source, spec["size_mm"])

@@ -12,7 +12,7 @@ permissions:
 jobs:
   offline:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       MPLBACKEND: Agg
       OPENBLAS_NUM_THREADS: "1"
@@ -25,9 +25,15 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - name: Install package with design tools
+      - name: Build source distribution and wheel
         run: |
-          python -m pip install ".[design]"
+          python -m pip install build
+          python -m build
+      - name: Install the built wheel with design tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
+          python -m pip install "${wheels[0]}[design]"
           python -m pip check
       - name: Check installed commands outside the checkout
         working-directory: ${{ runner.temp }}
@@ -36,6 +42,13 @@ jobs:
           python -c "import importlib.metadata, tripo_prod; assert importlib.metadata.version('ai-3d-to-cad') == tripo_prod.__version__"
           ai-3d-to-cad --help
           tripo-design --help
+          python -m tripo_prod.contact_repair --help
+          python -m tripo_prod.wall_scan --help
+          python -m tripo_prod.wall_repair --help
+          python -m tripo_prod.shop_review --help
+          python -m benchmarks.service_panel --help
+          python -m benchmarks.check_joint --help
+          python -c "from importlib.resources import files; assert files('benchmarks').joinpath('panel_plans/dac_corner.json').is_file()"
       - name: Test surface repair, design plans and mechanisms
         run: |
           python -m unittest -v tests.test_skin_fit tests.test_band_challenge \
@@ -43,6 +56,22 @@ jobs:
             tests.test_multiview_tool tests.test_multiview_challenge \
             tests.test_design_studio tests.test_design_repair tests.test_mechanism
           python -m tests.test_design_mcp
+      - name: Test curved surfaces, contacts and wall repairs
+        run: |
+          python -m unittest -v tests.test_corner_tool tests.test_corner_challenge \
+            tests.test_corner_scan tests.test_corner_scan_challenge \
+            tests.test_freeform_tool tests.test_freeform_challenge \
+            tests.test_collinear tests.test_contact_scan tests.test_contact_repair \
+            tests.test_fold_rebuild tests.test_local_repair tests.test_mirror_repair \
+            tests.test_puncture tests.test_puncture_cluster tests.test_puncture_reconstruction \
+            tests.test_section_guide tests.test_wall_repair
+      - name: Test STEP manufacturing reviews, service access and drawings
+        run: |
+          python -m unittest -v tests.test_draft_failure tests.test_step_pull tests.test_shop_review \
+            tests.test_panel_rebuild tests.test_service_joint tests.test_dial_drawing \
+            tests.test_lug_drawing tests.test_mount_drawing
+          python -m tests.test_product_dfm_flags
+          python -m tests.test_factory_dfm
       - name: Run synthetic geometry benchmarks
         run: |
           python -m benchmarks.panel_challenge

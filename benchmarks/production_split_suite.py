@@ -13,6 +13,7 @@ import fast_simplification
 import numpy as np
 import trimesh
 
+from tripo_prod import __version__
 from tripo_prod.assembly import design_and_verify_assembly
 from tripo_prod.factory_pipeline import run_factory_dfm_pipeline
 from benchmarks.real_world_stress_suite import DEFAULT_MODEL_SPECS
@@ -224,7 +225,7 @@ def run_suite(
         records.append(rec)
 
     payload = {
-        "version": "1.2.0",
+        "version": __version__,
         "start_idx": start_idx,
         "end_idx": hi,
         "models_count": len(records),
@@ -249,7 +250,7 @@ def merge_shards(out_dir: Path) -> Dict[str, Any]:
             by_stem[rec["stem"]] = rec
     ordered = [by_stem[s] for s, _, _ in MODEL_MAP if s in by_stem]
     merged = {
-        "version": "1.2.0",
+        "version": __version__,
         "models_count": len(ordered),
         "all_gates_pass": len(ordered) == len(MODEL_MAP) and all(r.get("gates_pass", False) for r in ordered),
         "models": ordered,
