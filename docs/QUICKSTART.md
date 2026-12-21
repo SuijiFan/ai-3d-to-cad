@@ -12,6 +12,26 @@ python -m pip install -e ".[design]"
 
 Choose fresh output directories for each run. To repeat an example, change its output path and update subsequent commands to match.
 
+## Reproduce the cover fit
+
+```sh
+python -m benchmarks.cover_demo runs/cover
+python -m benchmarks.joint_coupon runs/cover/registered runs/corner
+```
+
+This example generates a three-dial controller from analytic surfaces. It shifts the four through holes and their counterbores by +0.50 mm in X while keeping the screw axes fixed. Compare `bottom_nominal.csv` and `trial.csv` in `runs/cover`. Neither contains physical measurements.
+
+| Where to look under `runs/cover/registered/` | Expected result |
+| --- | --- |
+| `registration.json` → `holes_only_pose.pairs.lug_1.overlap_mm3` | About 0.986 mm³ at the centered position |
+| `registration.json` → `constrained.shift_mm` and `constrained.joint_margin_mm` | Approximately [−0.275, 0] and 0.175 mm |
+| `registration.json` → `stroke` and `assembly_verified` | A clear 25 mm downward stroke after removing the bottom screws and a verified assembly |
+| `assembly.step` and `checks.json` | 17 solids, 136 pairs, 25 expected contacts, no detected overlap |
+
+The second command extracts one corner into `runs/corner`. Open its `checks.json` to inspect five solids, ten part pairs and seven expected contacts. Cutting the housing changes its stiffness. This is a local joint trial.
+
+To explore a failure, copy `bottom_nominal.csv` into a new file and add 0.90 to `bore_x_mm` and `counter_x_mm` on all four rows. Run `python -m benchmarks.register_cover runs/cover YOUR_COPY.csv runs/blocked --travel-mm 0.7`. Centering by hole clearance alone looks feasible, but the locating walls block the fit. Expect exit code 1, a diagnostic `registration.json` and no assembly STEP. See the [input conventions](FACTORY_REVIEW_EN.md) before trying measured data.
+
 ## 1. Repair two faces of an enclosure
 
 ```sh

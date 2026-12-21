@@ -32,6 +32,9 @@ python -m unittest -v tests.test_design_studio tests.test_design_repair tests.te
 python -m tests.test_design_mcp
 python -m unittest tests.test_contact_repair tests.test_fold_rebuild tests.test_wall_repair
 python -m unittest tests.test_step_pull tests.test_shop_review tests.test_service_joint tests.test_panel_rebuild
+python -m unittest tests.test_pattern_fit tests.test_lip_stops tests.test_joint_coupon tests.test_register_cover
+python -m benchmarks.cover_demo runs/cover
+python -m benchmarks.joint_coupon runs/cover/registered runs/corner
 python -m tests.test_product_dfm_flags
 python -m tests.test_factory_dfm
 python -m benchmarks.panel_challenge

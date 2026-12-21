@@ -6,6 +6,19 @@ All notable releases of **AI-3D-to-CAD (`ai-3d-to-cad` / `tripo-prod`)** are doc
 
 ---
 
+## v1.4.0 (2026-12-21) – Cover fit and STEP assembly checks | 底盖定位与 STEP 装配复核
+
+[Run the example](docs/QUICKSTART.md#reproduce-the-cover-fit) · [工厂评审](docs/FACTORY_REVIEW.md) · [Release](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.4.0)
+
+- **One cover, one position.** `tripo_prod.pattern_fit` checks all parallel bores and counterbores at a shared XY shift. It reports signed seating gaps, radial margins and optional directional stops. `tripo_prod.lip_stops` extracts limits for supported polygonal lips and lugs.
+- **整组孔共用一个位置。** 固定转角后同步核对平行轴通孔、沉孔、螺钉和支承面。可输入方向限位，也可对支持的多边形止口和安装块提取限位。
+- **Replay the drilling error.** `benchmarks.register_cover` checks the proposed shift against the other 16 solids and tests removal before STEP read-back. When no position clears the modeled stops, it writes a diagnostic report and withholds the assembly. `benchmarks.joint_coupon` extracts a five-part corner for local trials.
+- **重放钻孔偏移。** 逐一检查底盖与其余 16 件的关系，验证下退路径，再回读装配 STEP。当限位使定位无解时，仅输出诊断，不导出装配。新增五件角部试件，便于局部试装。
+- **Try it offline.** Run `python -m benchmarks.cover_demo runs/cover`. For existing projects, rerun `benchmarks.service_panel` in a new directory to get separate nominal and inspection CSV files. Keep measured data separate. The solver assumes rigid translation with fixed rotation. Torque, warpage and process capability still require physical review.
+- **离线复现。** 使用上面的公开样例，或在新目录重跑 `benchmarks.service_panel`，分别保存名义尺寸表和首件实测表。求解仅涵盖固定转角的刚性平移，扭矩、翘曲和工艺能力仍需实物评审。
+
+---
+
 ## v1.3.0 (2026-12-19) – Mesh repair and factory review | 网格修复与工厂工艺评审
 
 [Quickstart](docs/QUICKSTART.md) · [Factory review](docs/FACTORY_REVIEW_EN.md) · [工厂评审](docs/FACTORY_REVIEW.md) · [Release](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.3.0)

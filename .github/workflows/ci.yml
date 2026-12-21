@@ -46,7 +46,12 @@ jobs:
           python -m tripo_prod.wall_scan --help
           python -m tripo_prod.wall_repair --help
           python -m tripo_prod.shop_review --help
+          python -m tripo_prod.pattern_fit --help
           python -m benchmarks.service_panel --help
+          python -m benchmarks.joint_coupon --help
+          python -m benchmarks.register_cover --help
+          python -m benchmarks.cover_demo runs/cover
+          python -m benchmarks.joint_coupon runs/cover/registered runs/corner
           python -m benchmarks.check_joint --help
           python -c "from importlib.resources import files; assert files('benchmarks').joinpath('panel_plans/dac_corner.json').is_file()"
       - name: Test surface repair, design plans and mechanisms
@@ -69,7 +74,8 @@ jobs:
         run: |
           python -m unittest -v tests.test_draft_failure tests.test_step_pull tests.test_shop_review \
             tests.test_panel_rebuild tests.test_service_joint tests.test_dial_drawing \
-            tests.test_lug_drawing tests.test_mount_drawing
+            tests.test_lug_drawing tests.test_mount_drawing tests.test_pattern_fit tests.test_joint_coupon \
+            tests.test_lip_stops tests.test_register_cover
           python -m tests.test_product_dfm_flags
           python -m tests.test_factory_dfm
       - name: Run synthetic geometry benchmarks

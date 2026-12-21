@@ -4,6 +4,16 @@
 
 下文各条命令独立使用。请先替换文件名、尺寸及任务编号。云端示例可能上传输入并产生费用。仅使用本地几何工具无需 Tripo 密钥。
 
+## 底盖定位与角部试件
+
+```sh
+python -m benchmarks.cover_demo runs/cover
+python -m tripo_prod.pattern_fit runs/cover/trial.csv --sites bottom_1 bottom_2 bottom_3 bottom_4 --travel-mm 0.6 --stops runs/cover/registered/stops.csv -o runs/fit.json
+python -m benchmarks.joint_coupon runs/cover/registered runs/corner
+```
+
+依次生成模拟钻孔样例、复算固定转角下的整组平移量、截取五件角部试件。实测 CSV 的填写方法、退出码和 `benchmarks.register_cover` 钻孔重放命令见[工厂评审](FACTORY_REVIEW.md)。
+
 ## 可选外部软件与环境变量配置
 
 系统会自动在 Windows、macOS、Linux 常见安装路径与 `PATH` 中探测 Blender 与 Bambu Studio。可通过环境变量指定程序路径。

@@ -14,7 +14,8 @@ from benchmarks.mount_drawing import draw_mounts
 from benchmarks.rebuild_dac import _sha, exterior, fit_checks
 from benchmarks.shop_panel import _inspection, _part, _process, _replay, _save, candidate
 from tripo_prod.panel_rebuild import build_stages, deviation, export, fit, inspect_exports, read_console
-from tripo_prod.service_joint import BORE, COUNTER, DEPTH, SCREW, SOURCE, add_joint, check_service, lug_stages
+from tripo_prod.pattern_fit import FIELDS, review_csv
+from tripo_prod.service_joint import BORE, COUNTER, DEPTH, HEAD, SCREW, SHANK, SOURCE, add_joint, check_service, lug_stages
 from tripo_prod.shop_review import read_part
 
 
@@ -45,6 +46,23 @@ def _tables(out, p, features, joints):
         rows.writerow(["孔位", "X mm", "Y mm", "Z mm", "向内 i", "向内 j", "向内 k", "板厚 mm", "进入连接块 mm"])
         for key, s in joints.items():
             rows.writerow([key, *s["origin_mm"], *s["axis"], s["thickness_mm"], s["penetration_mm"]])
+
+
+def _bottom_pattern(out, joints):
+    """Keep nominal design data separate from the blank first-article sheet."""
+    sites = [f"bottom_{i}" for i in range(1, 5)]
+    nominal = out/"bottom_nominal.csv"
+    with nominal.open("x", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(FIELDS)
+        for site in sites:
+            x, y, _ = joints[site]["origin_mm"]
+            writer.writerow([site, x, y, x, y, x, y, 2*BORE, 2*COUNTER, 2*SHANK, 2*HEAD, 0.])
+    with (out/"bottom_inspection.csv").open("x", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, FIELDS)
+        writer.writeheader()
+        writer.writerows(dict(site=name) for name in sites)
+    return review_csv(nominal, sites, 0.)
 
 
 def run(source, out, width):
@@ -80,6 +98,9 @@ def run(source, out, width):
         assembly.add(item, name=name)
     assembly.export(str(out/"assembly.step"))
     checks = verify(out)
+    nominal = _bottom_pattern(out, joints)
+    if not nominal["fit_at_datum"]:
+        raise ValueError("Bottom screw pattern fails at nominal registration")
     members = {name:read_part(out/"finished"/f"{name}.step") for name in (*parts, *hardware)}
     reviews["lug_1"] = dict(process="CNC", quantity=4, thread_model="major diameter only",
                             replay=_replay(out, "lug_1", lug_stages(p), members["lug_1"]))
@@ -99,6 +120,7 @@ def run(source, out, width):
     local = exterior(raw, meshes, p, features, digest, hashes, out, counterbores=zones)
     report = dict(source=source.name, source_sha256=digest, source_to_mm=matrix.tolist(), features=features,
                   processes=reviews, housing_and_dials=housing, service=motion, joints=joints,
+                  bottom_nominal=nominal,
                   fastener=SCREW, fastener_reference=SOURCE, nominal_threads_only=True,
                   geometry_checks=fit_checks(metrics), deviation=metrics, exterior_check=local["passed"],
                   ready_for_tooling=False, ready_for_production=False,

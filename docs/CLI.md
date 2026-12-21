@@ -4,6 +4,16 @@
 
 Run the examples individually with your own paths, dimensions and task IDs. Live cloud calls can upload inputs and use credits. The local workflows need no Tripo credentials.
 
+## Cover fit and service trials
+
+```sh
+python -m benchmarks.cover_demo runs/cover
+python -m tripo_prod.pattern_fit runs/cover/trial.csv --sites bottom_1 bottom_2 bottom_3 bottom_4 --travel-mm 0.6 --stops runs/cover/registered/stops.csv -o runs/fit.json
+python -m benchmarks.joint_coupon runs/cover/registered runs/corner
+```
+
+The first command generates the inputs. The second checks a common XY shift at fixed rotation. The third extracts a five-part corner. See [factory review](FACTORY_REVIEW_EN.md) for measured CSV fields, exit codes and how to rerun `benchmarks.register_cover` on changed hole geometry.
+
 ## Optional External Backends & Environment Variables
 
 Blender and Bambu Studio are auto-discovered across standard Windows, macOS, and Linux install locations and `PATH`. Use environment variables for custom paths.

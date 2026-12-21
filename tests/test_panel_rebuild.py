@@ -5,38 +5,8 @@ import unittest
 import numpy as np
 import trimesh
 
+from benchmarks.cover_demo import synthetic_console as _synthetic
 from tripo_prod.panel_rebuild import fit, build, build_stages
-
-
-def _synthetic(count=3):
-    # Analytic surface patches with different width, panel slope, break and dial layout.
-    rng = np.random.default_rng(72)
-    rand = rng.uniform
-    patches = []
-    w, d, m, b = 90., 64., .23, 57.
-    x, y = rand(-86,86,80000), rand(-60,60,80000)
-    z = np.minimum(b+m*y, 66.6+.01*y)
-    patches.append(np.c_[x,y,z])
-    for sign in (-1,1):
-        z = rand(0,39,12000)
-        patches.append(np.c_[sign*(w-.018*z),rand(-58,58,len(z)),z])
-        patches.append(np.c_[rand(-86,86,len(z)),sign*(d-.014*z),z])
-        for side in (-1,1):
-            arm = rand(.05,1.95,len(z))
-            patches.append(np.c_[sign*(w-.018*z-arm),side*(d-.014*z-2+arm),z])
-        y, cut = rand(-32,32,4000),rand(.05,1.75,4000)
-        z = b+y*m-(1.8-cut)*np.hypot(1,m)
-        patches.append(np.c_[sign*(w-.018*z-cut),y,z])
-    for cx,cy,r,h in [(-56,5,10,11),(-15,-6,13,8),(37,3,20,14)][:count]:
-        theta = rand(0,2*np.pi,30000)
-        wall = rng.random(len(theta))<.7
-        radius = np.where(wall, r, r*np.sqrt(rng.random(len(theta))))
-        height = np.where(wall, rand(.5,h,len(theta)), h)
-        along = cy+np.sin(theta)*radius
-        y = (along-m*height)/np.hypot(1,m)
-        z = b + (height+m*along)/np.hypot(1,m)
-        patches.append(np.c_[cx+np.cos(theta)*radius,y,z])
-    return np.vstack(patches)
 
 
 class PanelRebuildTest(unittest.TestCase):

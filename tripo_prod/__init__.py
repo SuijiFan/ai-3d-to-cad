@@ -1,6 +1,6 @@
 """tripo_prod: Production-grade Tripo 3D product model, 3D printing, DFA assembly & factory DFM engine."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from .blender_backend import run_blender_workbench_4views
 from .cad_exporter import audit_bezier_patch_continuity
