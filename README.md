@@ -1,4 +1,4 @@
-# AI-3D-to-CAD
+# From AI mesh to moving parts — will they fit?
 
 [简体中文](README_CN.md) · [Quickstart](docs/QUICKSTART.md) · [Factory review](docs/FACTORY_REVIEW_EN.md) · [CLI](docs/CLI.md) · [Download v1.4.0](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.4.0)
 
@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-286997)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-555)](LICENSE)
 
-**Can you build the part your 3D generator just imagined?** Repair a Tripo, Meshy or local mesh, split it into functional parts, then check the geometry that matters at the workbench. Will the cover fit? Can it come off again? Does the gripper hit anything between poses?
+**AI-3D-to-CAD** repairs meshes from Tripo, Meshy and other 3D generators, splits them into functional parts and checks assembly fit and motion. Run the [17-part enclosure demo](#reproduce-the-fit) or [find the collision between two robot poses](#design-and-test-a-moving-assembly). Both examples run offline.
 
 ## The holes line up. The cover still hits a lug.
 

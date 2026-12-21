@@ -1,4 +1,4 @@
-# AI-3D-to-CAD
+# AI 生成的 3D 模型，真能装起来、动起来吗？
 
 [English](README.md) · [网格修复](docs/SURFACE_REPAIR.md) · [AI 分件与机构](docs/AI_DESIGN.md) · [工厂评审](docs/FACTORY_REVIEW.md) · [命令手册](docs/CLI_CN.md) · [下载 v1.4.0](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.4.0)
 
@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-286997)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-555)](LICENSE)
 
-**AI 生成的 3D 模型，拆成零件后，真的装得起来吗？** 从 Tripo、Meshy 或本地网格出发，修整表面、保留孔槽、按用途分件。接下来可以查底盖能否装上、维修时能否拆下，甚至机械臂在两个姿态之间会不会撞上夹具。
+**AI-3D-to-CAD** 能修复 Tripo、Meshy 等工具生成的网格，按用途分件，再检查装配和运动。你可以[试装一台由 17 个零件组成的控制器](#在自己的电脑上复现)，也可以[找出机械臂在两个姿态之间的碰撞](#验证机构能否完成动作)。两个样例都能离线运行。
 
 ## 四个孔全对齐，底盖反而装不上
 
