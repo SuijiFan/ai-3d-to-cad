@@ -76,7 +76,7 @@ ai-3d-to-cad print-opt figure.glb -o out/print --preset organic --printer bambu_
 ai-3d-to-cad assemble sculpture.glb -o out/asm --strategy auto --seam-mode curved_valley --printer bambu_a1_mini --material PLA --joint-type auto
 
 # 6. 工厂注塑外壳 + 双色软胶包胶（2K TPE_65A 握柄让位 + 盲孔机械锚柱）-> 多实体 STEP 与 JIS 图纸
-ai-3d-to-cad factory-dfm grip_housing.glb -o out/factory --material PC_ABS --wall-mm 2.4 --pull-axis z --parting-mode nonplanar --overmold-grip --overmold-material TPE_65A --overmold-depth-mm 0.9
+ai-3d-to-cad factory-dfm grip_housing.glb -o out/factory --material PC_ABS --wall-mm 2.4 --pull-axis z --parting-mode silhouette --overmold-grip --overmold-material TPE_65A --overmold-depth-mm 0.9
 
 # 7. 运行内建基准测试集
 ai-3d-to-cad benchmark --suite synthetic

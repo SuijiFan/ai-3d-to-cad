@@ -76,7 +76,7 @@ ai-3d-to-cad print-opt figure.glb -o out/print --preset organic --printer bambu_
 ai-3d-to-cad assemble sculpture.glb -o out/asm --strategy auto --seam-mode curved_valley --printer bambu_a1_mini --material PLA --joint-type auto
 
 # 6. Factory DFM Injection Enclosure + 2K TPE-65A Overmolding Grips -> STEP & JIS A3 drawings
-ai-3d-to-cad factory-dfm grip_housing.glb -o out/factory --material PC_ABS --wall-mm 2.4 --pull-axis z --parting-mode nonplanar --overmold-grip --overmold-material TPE_65A --overmold-depth-mm 0.9
+ai-3d-to-cad factory-dfm grip_housing.glb -o out/factory --material PC_ABS --wall-mm 2.4 --pull-axis z --parting-mode silhouette --overmold-grip --overmold-material TPE_65A --overmold-depth-mm 0.9
 
 # 7. Run built-in benchmark suites
 ai-3d-to-cad benchmark --suite synthetic

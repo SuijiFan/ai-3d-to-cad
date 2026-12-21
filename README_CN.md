@@ -1,4 +1,4 @@
-# AI 生成的 3D 模型，真能装起来、动起来吗？
+# AI-3D-to-CAD · 网格修复、分件设计与制造工艺评审
 
 [English](README.md) · [网格修复](docs/SURFACE_REPAIR.md) · [AI 分件与机构](docs/AI_DESIGN.md) · [工厂评审](docs/FACTORY_REVIEW.md) · [命令手册](docs/CLI_CN.md) · [下载 v1.4.0](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.4.0)
 
@@ -7,125 +7,130 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-286997)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-555)](LICENSE)
 
-**AI-3D-to-CAD** 能修复 Tripo、Meshy 等工具生成的网格，按用途分件，再检查装配和运动。你可以[试装一台由 17 个零件组成的控制器](#在自己的电脑上复现)，也可以[找出机械臂在两个姿态之间的碰撞](#验证机构能否完成动作)。两个样例都能离线运行。
+AI-3D-to-CAD 是一套本地 Python 工具，用于处理 Tripo、Meshy 等工具生成的三维网格。它能检查和修复网格，按用途拆分零件，验证连接、拆装和运动，并为 3D 打印、注塑和车削提供几何检查结果。已有 STEP 零件也可以直接做单件工艺评审。
 
-## 四个孔全对齐，底盖反而装不上
+使用者提供实际尺寸、材料、工艺、装配关系和验收条件。分件方案可以由程序根据几何特征推断，也可以由设计师或外部 AI 编写。本地程序执行几何操作，记录尺寸偏差、干涉位置和未通过的检查项。
 
-[![控制器分解图和两张局部剖面，分别展示按螺钉孔对齐时的碰撞，以及同时考虑止口与安装块后的间隙。](docs/assets/cover-fit.png)](docs/FACTORY_REVIEW.md)
+**v1.4.0** 增加了[底盖孔组与止口联合定位](#底盖定位与拆卸验证)、名义尺寸与首件实测表、钻孔偏移重放和五件角部试件。该样例会生成控制器、零件和检查报告，无需下载原始产品模型。
 
-在 **v1.4** 的公开样例中，底盖上四个通孔和对应的沉孔一起向右偏了 **0.50 mm**。把底盖向左挪回同样的距离，螺钉正好对中，底盖内侧的止口却撞上了安装块。给螺钉留一点偏心，反倒能装进去。
+## 功能与输出
 
-| 底盖沿 X 方向平移 | 实体检查结果 |
-| --- | --- |
-| −0.500 mm，优先对准孔心 | 止口与第一块安装块横向干涉 **0.050 mm**，重叠体积 0.986 mm³ |
-| −0.275 mm，同时考虑孔、止口和安装块 | 最小联合余量 **0.175 mm**，拆除底部螺钉后可向下退出 25 mm |
+| 任务 | 输入与处理 | 主要输出 |
+| --- | --- | --- |
+| 网格诊断与整体优化 | 读取 GLB、glTF、OBJ、STL 或 3MF，检查拓扑、连通体、噪声和对称性，按设定进行尺度校准、对齐、降噪和外形修整 | 诊断 JSON、`report.json` 和 `report.md`，按选项导出 GLB、STL、3MF 或 STEP 等 |
+| 局部表面修复 | 指定视向、选区、保护区域和顶点移动上限，处理平面起伏、圆角过渡、局部翻折和穿刺，抽查薄壁 | 修复网格、改动范围、保护区对比和壁厚抽查记录 |
+| 分件与连接 | 保留原有部件或按几何拆分，按产品类型规划连接件、插入方向与装配顺序 | 分件 STL、装配与爆炸视图、物料清单和装配说明，取决于所用命令 |
+| 机构设计与验证 | 按计划构造孔槽、定位结构、转动或移动关节，检查禁入区、运动路径、拆卸顺序和指定载荷 | `design_plan.json`、`audit.json`、零件及运动预览 |
+| 打印准备 | 结合设备和材料配置评估摆放方向、成形空间、抽壳和排液孔，可选调用 Bambu Studio 切片 | 打印姿态 STL、`print_report.json` 与可选切片结果 |
+| CAD 与制造评审 | 拟合局部面板或回转带，检查单件 STEP 的脱模和旋转对称性，评估外壳分型、拔模及内部布置 | STEP 曲面或实体、工艺报告，以及特定流程的工程图、物料清单和检验表 |
 
-[演示脚本](benchmarks/cover_demo.py)会生成一台控制器，固定转角，允许在半径 0.60 mm 内平移。导出后重新读取 STEP，核对 **17 个实体、136 对零件和 25 处预期接触**。这些数字只针对本次模拟钻孔偏差，实物公差和承载能力仍需另验。
+**输出范围**　各工具可以单独使用。修复后的 STL 仍然是网格。通用 STEP 导出可能得到拟合曲面、面集合或带平面分片的近似体，需要检查封闭性和偏差。控制器示例按指定结构重建零件。项目无法从任意网格自动恢复原始 CAD 特征树、设计公差或完整制造图纸。
 
-## 在自己的电脑上复现
+## 安装与示例
 
-使用已激活的 Python 3.11 或更高版本虚拟环境。安装后，三个演示都能离线运行，无需账号、Blender 或切片软件。每次复跑请换一个新的输出目录。
+在已激活的 Python 3.11 或更高版本虚拟环境中运行。`design` 扩展包含设计计划校验和本地 MCP 服务所需的依赖。下面的公开样例安装后可离线运行，无需 Tripo 账号、Blender 或切片软件。
 
 ```sh
 git clone https://github.com/SuijiFan/ai-3d-to-cad.git
 cd ai-3d-to-cad
 python -m pip install ".[design]"
-python -m benchmarks.cover_demo runs/cover
+python -m pip check
+ai-3d-to-cad --version
 ```
 
-打开 `runs/cover/registered/registration.json`，对比 `holes_only_pose` 和 `constrained_pose`，再用 CAD 软件打开同目录下的 `assembly.step`。要先试装一个角，可以运行 `python -m benchmarks.joint_coupon runs/cover/registered runs/corner`。详见[工厂评审指南](docs/FACTORY_REVIEW.md)。
+也可以从[发行页](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.4.0)下载 wheel，在下载目录运行 `python -m pip install "ai_3d_to_cad-1.4.0-py3-none-any.whl[design]"`。源码包另含测试、文档与基准清单。每次复跑请使用新的输出目录。
 
-也可以从 [v1.4.0 发行页](https://github.com/SuijiFan/ai-3d-to-cad/releases/tag/v1.4.0) 下载 wheel，在下载目录运行 `python -m pip install "ai_3d_to_cad-1.4.0-py3-none-any.whl[design]"`。只跑底盖样例可省略 `[design]`。源码包另含测试与冻结的基准清单。
+| 可独立运行的样例 | 命令 | 首先查看 |
+| --- | --- | --- |
+| [多视向修复](#表面修复与壁厚检查) | `python -m benchmarks.multiview_challenge --out runs/enclosure` | `runs/enclosure/report.json` |
+| [机械臂与折叠机架](#分件计划与机构验证) | `python -m benchmarks.mechanism_suite runs/mechanisms` | `runs/mechanisms/suite.json` |
+| [控制器底盖](#底盖定位与拆卸验证) | `python -m benchmarks.cover_demo runs/cover` | `runs/cover/registered/registration.json` |
 
-## 从修网格开始
+## 处理自己的网格
 
-![程序生成的壳体。橙色标出通孔、盲口、凸筋和凹槽，右侧对比修复前后同一测区的高度误差。](docs/assets/multiview.png)
-
-**磨平起伏，保住孔槽。** 在这个 96 mm 的合成壳体上，顶面测区的均方根误差从 26.15 降至 **5.38 微米**，前面从 26.15 降至 **12.13 微米**。[独立评测](benchmarks/multiview_challenge.py)读回 STL，对照已知平面测量误差，并逐面核对保护区。图中灰色区域不计入误差。
+先用 `diagnose` 核对输入，再选择需要的命令。以下各行分别读取原文件。将文件名替换为自己的路径，STL 示例假设原始尺寸使用毫米。
 
 ```sh
-python -m benchmarks.multiview_challenge --out runs/enclosure
-```
-
-查看 `runs/enclosure/report.json` 和 `runs/enclosure/result/product.stl`。如何重放修复、检查孔位，见[修复指南](docs/SURFACE_REPAIR.md)和[分步演示](docs/QUICKSTART.md)。
-
-## 按任务选入口
-
-| 目标 | 命令或模块 | 首先核对 |
-| --- | --- | --- |
-| 检查和修复原始网格 | `ai-3d-to-cad diagnose`、`optimize` | 尺度、连通体、拓扑、外形偏差 |
-| 修复翻折与穿刺，定位薄壁 | `tripo_prod.contact_repair`、`tripo_prod.wall_scan` | 移点预算、保护区、相向短弦和无效测线 |
-| 跨圆角或自由曲面修整 | `tripo_prod.corner_scan`、`tripo_prod.freeform_scan` | 候选区域、过渡处、内壁和安装面 |
-| 保留孔槽和凸筋，修整多个方向的外壁 | `python -m tripo_prod.multiview_tool INPUT PLAN OUT` | `audit.json` 中各视向的误差、轮廓和保护区 |
-| 重建连续面板或回转带 | `tripo_prod.skin_tool`、`tripo_prod.band_tool` | 局部 STEP 曲面、校样实体及回读误差 |
-| 批量分件，暂不加接头 | `ai-3d-to-cad split` | `batch_report.json`、每件的 `split.json` 和 `assembled.glb` |
-| 按功能设计零件与运动机构 | `tripo-design inspect`、`probe`、`run` | 计划、拆卸顺序、运动间隙和导出审计 |
-| 装配、打印或注塑评估 | `assemble`、`print-opt`、`factory-dfm` | 零件清单、摆放尺寸、模具假设和工程图 |
-| 评估单件 STEP 和可拆结构 | `tripo_prod.shop_review`、`benchmarks.service_panel` | 毛坯与成品、工艺假设、接触和拆卸路径 |
-| 联合检查螺钉孔与止口 | `tripo_prod.pattern_fit`、`benchmarks.register_cover` | 共用位移、孔组余量、支承间隙、方向限位与拆卸路径 |
-
-<details>
-<summary>展开查看从修复到复核的流程</summary>
-
-```mermaid
-flowchart LR
-    A[标定网格] --> B[检查与修复]
-    B --> C[自动分件]
-    B --> D[人工或 AI 提交设计计划]
-    C --> E[核验零件与接口]
-    D --> E
-    E -->|记录失败原因| D
-    E -->|几何通过| F[复查导出物并制作样件]
-```
-
-</details>
-
-### 换成自己的模型
-
-```bash
 ai-3d-to-cad diagnose case.glb
+ai-3d-to-cad optimize case.stl -o runs/clean --input-units mm --exports glb,stl --no-blender
 ai-3d-to-cad split case.glb bracket.stl -o runs/parts
 ai-3d-to-cad assemble case.glb -o runs/assembly --no-slice
+ai-3d-to-cad print-opt case.glb -o runs/print --printer bambu_a1_mini --material PLA --no-slice
 ai-3d-to-cad factory-dfm case.glb -o runs/dfm --product-type auto
 ```
 
-自动分件优先保留原生节点和独立实体。一体网格缺乏明确接缝时，程序可能保留整件。屏幕、紧固件和受力区需要按实际功能复核。指定 `--target-parts` 可以要求件数，未达到时命令返回非零退出码。
+- **尺度与外形。** 用已知尺寸核对单位和方向。`diagnose` 输出原始网格信息。`optimize` 结合预设调整形状，查看 `report.json` 中的偏差和导出记录。需要 STEP 时显式指定 `--exports glb,stl,step`。STEP 拟合以外形网格为依据，须另行核对制造网格中的抽壳和排液孔。
+- **只拆分。** `split` 优先保留场景节点和独立实体，不添加接头。一体网格缺少明确分界时可能保持整件。对上面多视向样例的 `result/product.stl` 使用默认分件策略，结果为一件，报告记录 `single_solid`。查看批次的 `batch_report.json`、每个模型的 `split.json` 和 `assembled.glb`。指定 `--target-parts` 后，未达到件数会返回非零退出码。
+- **带接头的装配。** `assemble` 生成零件、连接结构、`assembly_bom.json` 和 `assembly_guide.md`。核查碰撞、插入方向、装配顺序和设备空间。默认保留按产品功能规划的零件，`--split-intent print` 允许为适应热床追加切分。
+- **打印与注塑。** `print-opt` 处理打印姿态和设备限制。`factory-dfm` 默认按外壳分析，`--product-type auto` 则按识别出的零件用途评估。查看 `factory_dfm_report.json` 中的 `analysis_scope`、`step_representation` 和 `step_volume_comparison`。工艺或树脂未确定时，锁模吨位可能留空。
 
-局部修复应先将[多向计划](benchmarks/panel_plans/station_multiview.json)中的文件散列、尺度、视向、选区与装配禁改框全部换成当前模型的数据。多个视向修改同一三角形时整组拒绝。修复计划与分件计划使用不同的散列及坐标系，得到新 STL 后先重新检查再做分件。
+## 表面修复与壁厚检查
 
-### 从网格修复到工厂评审
+![合成壳体上的通孔、盲槽、凸筋和凹槽，以及顶面与前面修复前后的误差图](docs/assets/multiview.png)
 
-先用合成弯壳复测圆角两侧与过渡区，再对修复后的 STL 抽查壁厚。1.2 mm 仅是这个例子的筛查值。
+多视向样例在同一件 96 mm 合成壳体上修复两个面。[独立评测](benchmarks/multiview_challenge.py)读回 `result/product.stl`，按已知平面计算测区内的均方根位置误差，并逐面核对保护区。顶面由 26.15 降至 5.38 微米，前面由 26.15 降至 12.13 微米。图中灰色区域不参与误差计算。以上数值仅表示数字模型与参考面的偏差。
 
-```bash
+在自己的模型上使用[多视向计划](benchmarks/panel_plans/station_multiview.json)时，需更新源文件摘要 `source_sha256`、尺度、坐标、选区和禁改区域。多个视向修改同一三角形时程序拒绝整组修改。另有 `corner_scan`、`freeform_scan` 和 `contact_repair` 模块分别处理圆角选区、自由曲面选区和局部接触缺陷，具体输入见[表面修复文档](docs/SURFACE_REPAIR.md)。
+
+```sh
 python -m benchmarks.corner_challenge --out runs/bend
 python -m tripo_prod.wall_scan runs/bend/result runs/walls --min-wall-mm 1.2
 ```
 
-下面的命令各自使用你提供的模型。前两条分别评估独立 STEP 实体的直抽和同轴车削条件。第三条仅适用于闭合、Y 向上、双斜面三旋钮的控制器 GLB，示例标定宽度为 165 mm。
+此例先生成带筋弯壳，检查圆弧、两侧过渡区和平面，再对通过审计的 STL 抽查壁厚。在 `runs/walls/wall.json` 中查看相向表面间的短弦和无效测线。1.2 mm 是样例阈值，抽样可能漏掉狭窄的薄区。
 
-```bash
+## 分件计划与机构验证
+
+对于有功能约束的产品，`tripo-design` 接收单个封闭、法向一致的 STL 或自包含 GLB。先指定单位、正面和右侧方向，再检查视图与关键截面。以下两行使用多视向样例的输出，最后一行重放机构样例中已有的机械臂计划。
+
+```sh
+tripo-design inspect runs/enclosure/result/product.stl runs/inspection --units mm --front 0 0 1 --right 1 0 0 --tolerance-mm 0
+tripo-design probe runs/inspection --xy 0 0 --xy -17 3
+tripo-design run runs/mechanisms/robot-inspection runs/mechanisms/robot/design_plan.json runs/replay
+```
+
+1. **检查输入。** `inspect` 保存 `inspection.json`、`model.npz` 和 `views.png`。`probe` 从指定 XY 位置沿负 Z 方向查询表面交点。此例在 (0, 0) 处测得两个交点相距约 6 mm，在孔内 (−17, 3) 处没有交点。分件计划绑定检查后的工作网格 `mesh_sha256`，修复网格后应重新检查。
+2. **编写计划。** 设计师或外部 AI 根据用途、工艺、载荷和保护区域，写明切面、接头、孔槽、关节轴、运动范围与拆卸顺序。仓库提供[示例计划](benchmarks/mechanism_suite.py)和[本地 MCP 服务](tripo_prod/design_mcp.py)。生成式模型由外部客户端提供，使用私有文件前应确认客户端的数据处理方式。
+3. **执行与复核。** 本地程序按 JSON 计划执行布尔运算，检查实体、禁入区和运动路径，回读导出的 STL。通过时可查看 `parts/`、`assembled.glb`、`exploded.glb` 与 `audit.json`。失败时先查看 `stage` 和 `error`。`repair_plan` 可以在原约束内试验有限的修改方案。详见[设计与机构文档](docs/AI_DESIGN.md)。
+
+| [机械臂 · 9 件](docs/assets/robot-motion.png) | [折叠机架 · 13 件](docs/assets/quad-motion.png) |
+| --- | --- |
+| ![夹爪沿计划路径移动](docs/assets/robot-motion.png) | ![抽出锁销后的四臂折叠过程](docs/assets/quad-motion.png) |
+
+机械臂原始路径的四个姿态与夹具都相距 18 mm 以上，夹爪在第二段中点与夹具碰撞。增加一个腕关节路点后，零件 STL 和终点保持不变，修订路径的计算间隙下界为 0.1537 mm，达到样例要求的 0.15 mm。详见 `route_trial.json`。折叠机架仅验证撤出锁销、移除桨盘占位后的收纳动作。载荷检查使用计划指定的质量和能力参数，未涵盖结构疲劳、动力学或飞行试验。
+
+## 底盖定位与拆卸验证
+
+[![17 件控制器分解图与底盖止口、安装块的两种定位剖面对比](docs/assets/cover-fit.png)](docs/FACTORY_REVIEW.md)
+
+[控制器样例](benchmarks/cover_demo.py)从合成曲面生成上壳、底盖、三个旋钮、四个安装块和八颗螺钉。将四个通孔和对应沉孔沿 X 同时偏移 +0.50 mm，固定转角，允许底盖在半径 0.60 mm 内平移。程序分别计算只考虑螺钉孔时的位置，以及同时考虑止口和安装块时的位置。
+
+| 定位条件 | 底盖 X 位移 | 复核结果 |
+| --- | --- | --- |
+| 按孔心对齐 | −0.500 mm | 止口与第一个安装块横向干涉 0.050 mm，重叠体积 0.986 mm³ |
+| 孔组与限位联合定位 | −0.275 mm | 最小联合余量 0.175 mm，撤去底钉后可向下退出 25 mm |
+
+在 `runs/cover/registered/` 中，`registration.json` 记录两种位置、逐件干涉及下退检查。`checks.json` 记录 `assembly.step` 的回读结果，核对 17 个实体、136 对零件和 25 处预期接触。对于没有可行位置的试验，程序保留诊断报告，不导出装配 STEP。
+
+```sh
+python -m benchmarks.joint_coupon runs/cover/registered runs/corner
+python -m tripo_prod.pattern_fit runs/cover/trial.csv --sites bottom_1 bottom_2 bottom_3 bottom_4 --travel-mm 0.6 --stops runs/cover/registered/stops.csv -o runs/fit.json
+```
+
+第一条截取一个角，只裁上壳和底盖，保留安装块及两颗螺钉。第二条用样例 CSV 复算整组平移量。实际首件须另填 `bottom_inspection.csv`，保留 `bottom_nominal.csv` 作名义尺寸对照。`benchmarks.register_cover` 适用于硬件和支承高度保持不变的钻孔试验。角部试件共五件，检查十对零件中的七处预期接触。切边会改变整体刚度，试件无法验证整壳翘曲与反复锁付。
+
+## STEP 与工厂工艺评审
+
+```sh
 python -m tripo_prod.shop_review housing.step --axis 0 0 1 --draft-deg 1 -o pull.json
 python -m tripo_prod.shop_review blank.step --axis 0 0 1 --origin-mm 0 0 0 -o turning.json
 python -m benchmarks.service_panel controller.glb runs/service --width 165
 python -m benchmarks.check_joint runs/service
 ```
 
-[可拆方案](docs/FACTORY_REVIEW.md)用四个相同的安装块和八颗螺钉固定壳体。独立复核对比 17 件成品与装配 STEP，检查 136 对零件中的 25 处预期接触。先看 `audit.json` 和 `checks.json`，再向供应商确认实际公差、紧固强度和工艺条件。
-
-### 验证机构能否完成动作
-
-```sh
-python -m benchmarks.mechanism_suite runs/mechanisms
-```
-
-| [机械臂 · 9 件](docs/assets/robot-motion.png) | [折叠机架 · 13 件](docs/assets/quad-motion.png) |
-| --- | --- |
-| ![机械臂沿四个姿态移动夹爪](docs/assets/robot-motion.png) | ![四臂从零度折叠至 68 度](docs/assets/quad-motion.png) |
-
-机械臂的四个路点与夹具都相距 18 mm 以上，夹爪却在第二段中途发生碰撞。保持零件和终点不变，增加一个腕关节路点后，计算得到的间隙下界达到 0.1537 mm，超过设定的 0.15 mm。过程见 `route_trial.json`。折叠机架样例在抽出锁销、移除桨盘占位后验证收纳动作，未进行动力或飞行验证。
-
-[本地 MCP 服务](tripo_prod/design_mcp.py)向外部 AI 客户端提供模型检查、计划执行和复核工具。先给出使用场景、工艺、关键接口、载荷和动作要求。使用私有模型前请核对所接客户端的数据传输设置。
+- **已有单件 STEP。** 前两条分别检查一个有效实体在指定方向上的直抽遮挡与低拔模角区域，以及绕给定主轴旋转 90°、37° 后的差体积。命令成功表示完成计算，需查看 `result`。两次旋转检查无法覆盖夹持、刀具可达性与加工顺序。
+- **局部曲面与实体。** `tripo_prod.skin_tool` 和 `tripo_prod.band_tool` 可针对指定面板或回转带生成局部 STEP 和校样。整体优化导出 STEP 后，应联合查看 `step_valid_raw`、`step_valid`、`is_closed_solid` 与 `roundtrip_p95_mm`，并复测关键接口。
+- **专用控制器重建。** 后两条需要用户提供闭合、Y 向上、双斜面三旋钮的控制器 GLB。165 mm 是样例标定宽度。程序分开保存毛坯、成品、装配 STEP、DXF 图纸和首件表。脱模评审用毛坯，装配评审用成品。见[工厂评审指南](docs/FACTORY_REVIEW.md)。
 
 ## 升级须知
 
@@ -136,10 +141,10 @@ python -m benchmarks.mechanism_suite runs/mechanisms
 - `--split-intent production` 默认保留生产分件。选择 `print` 后可以按热床尺寸补切。复用旧任务前请重新核对接缝和件数。
 - 分件设计与 MCP 需安装 `design` 扩展。此版本的设计工具使用 Manifold 3.x。升级后运行 `python -m pip check`。
 
-## 如何看待验证结果
+## 验证范围与生产前复核
 
-[持续集成和本地测试](CONTRIBUTING.md)覆盖合成曲面、分件规则、失败案例与 MCP 通信。更多本地实测见[网格修复](docs/SURFACE_REPAIR.md)和[机构设计](docs/AI_DESIGN.md)。[v1.1.0 归档](https://github.com/SuijiFan/ai-3d-to-cad/tree/1237f6df2042eccff6355c5d210ecba7079abaee)保留原 Tripo 压力测试表。私有源模型和制造文件不随发行包分发。
+[持续集成和本地测试](CONTRIBUTING.md)覆盖合成曲面、分件规则、失败案例与 MCP 通信。其他本地数字试验见[网格修复](docs/SURFACE_REPAIR.md)和[机构设计](docs/AI_DESIGN.md)。[v1.1.0 归档](https://github.com/SuijiFan/ai-3d-to-cad/tree/1237f6df2042eccff6355c5d210ecba7079abaee)保留原 Tripo 压力测试表。私有源模型和制造文件不随发行包分发。
 
-检查通过只覆盖输入的几何和工况。带特征的多向修复输出整件网格，STEP 路线另行验收曲面和实体。生产前仍需实物验证公差、材料、载荷和加工条件。
+检查结果仅覆盖输入的几何、工艺假设与载荷条件。例如，底盖报告中的 `assembly_verified` 可以为真，同时 `ready_for_production` 仍为假。生产前仍需核对实测公差、材料收缩与翘曲、紧固扭矩、载荷和设备能力，并完成试装与首件验收。
 
 [表面检查](docs/assets/surface_qa_comparison.png) · [装配](docs/assets/dfa_assembly_qa.png) · [注塑评估](docs/assets/factory_dfm_qa.png) · [工程图](docs/assets/jis_a3_drawing_preview.png) · [更新日志](CHANGELOG.md) · [MIT 许可](LICENSE)
